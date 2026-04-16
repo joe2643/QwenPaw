@@ -993,8 +993,13 @@ class TestStripBotMention:
     def test_mention_in_middle(self):
         ch = _make_channel()
         ch._bot_phone = "817000000001"
-        # Regex matches anywhere, not anchored — current impl strips any occurrence
-        assert ch._strip_bot_mention("hello @+817000000001 world").startswith("hello")
+        # Mentions are only stripped at the START of the message (so /commands
+        # after "@+bot" work). A mid-string mention is left untouched to avoid
+        # altering normal conversational text.
+        assert (
+            ch._strip_bot_mention("hello @+817000000001 world")
+            == "hello @+817000000001 world"
+        )
 
 
 # ===================================================================
