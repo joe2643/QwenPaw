@@ -302,6 +302,20 @@ async def reload_channel_service(
             )
             continue
         if applied_in_place:
+            # Per-channel render-filter flags (filter_tool_messages /
+            # filter_thinking) are read at render time via a renderer
+            # cached in __init__. An in-place update_config() returns True
+            # and skips clone(), so refresh the renderer here — otherwise
+            # toggling these in agent.json while running silently no-ops
+            # until a full restart (tool-call messages keep leaking).
+            try:
+                ch._apply_render_flags(new_ch_cfg)
+            except Exception:
+                _logger.exception(
+                    "channel_manager reload: failed to refresh render "
+                    "flags for %s",
+                    ch.channel,
+                )
             _logger.info(
                 "channel_manager reload: %s config updated in-place",
                 ch.channel,

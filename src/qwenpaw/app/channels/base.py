@@ -2010,6 +2010,65 @@ class BaseChannel(ABC):
         """
         return False
 
+    def _apply_render_flags(self, config) -> None:
+        """Refresh per-channel render-filter flags from a hot-reloaded
+        config and rebuild the cached renderer.
+
+        ``filter_tool_messages`` / ``filter_thinking`` are per-channel
+        config consumed at render time through ``self._render_style`` /
+        ``self._renderer``, both built once in ``__init__``. A channel's
+        in-place ``update_config()`` patches live transport state and
+        returns ``True``, which makes the reload orchestrator skip
+        ``clone()`` — the only other path that re-applies these flags.
+        Without this refresh, toggling ``filter_tool_messages`` in
+        ``agent.json`` while the service runs silently no-ops until a full
+        channel restart, so tool-call messages keep leaking to the channel.
+
+        ``show_tool_details`` is global config (not per-channel) and is
+        preserved from ``self``.
+        """
+        import dataclasses
+
+        if isinstance(config, dict):
+            ftm = bool(
+                config.get(
+                    "filter_tool_messages",
+                    self._filter_tool_messages,
+                ),
+            )
+            fth = bool(config.get("filter_thinking", self._filter_thinking))
+        else:
+            ftm = bool(
+                getattr(
+                    config,
+                    "filter_tool_messages",
+                    self._filter_tool_messages,
+                ),
+            )
+            fth = bool(
+                getattr(config, "filter_thinking", self._filter_thinking),
+            )
+
+        # Compare against the renderer's live values (the actual source of
+        # truth at render time), NOT self._filter_tool_messages — a
+        # subclass update_config() may already have mutated the latter,
+        # which would make a naive guard think nothing changed and skip
+        # the renderer rebuild (the WhatsApp case).
+        if (
+            ftm == self._render_style.filter_tool_messages
+            and fth == self._render_style.filter_thinking
+        ):
+            return
+
+        self._filter_tool_messages = ftm
+        self._filter_thinking = fth
+        self._render_style = dataclasses.replace(
+            self._render_style,
+            filter_tool_messages=ftm,
+            filter_thinking=fth,
+        )
+        self._renderer = MessageRenderer(self._render_style)
+
     async def health_check(self) -> Dict[str, Any]:
         """Return health status for this channel.
 

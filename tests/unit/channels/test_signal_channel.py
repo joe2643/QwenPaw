@@ -530,6 +530,42 @@ async def test_update_config_returns_false_when_subprocess_dead() -> None:
     assert res is False
 
 
+async def test_reload_refreshes_tool_filter_after_in_place_patch() -> None:
+    """Regression: toggling ``filter_tool_messages`` in agent.json while
+    the service is running must take effect on hot-reload.
+
+    Signal.update_config() soft-patches live state and returns True, so
+    the reload orchestrator skips clone() (the only path that re-applies
+    these flags). The renderer is cached in __init__, so unless the reload
+    explicitly refreshes it via ``_apply_render_flags``, tool-call messages
+    keep leaking to the channel until a full restart.
+    """
+    ch = _make_channel(filter_tool_messages=False)
+    ch.client.connected = True
+    assert ch._render_style.filter_tool_messages is False
+    assert ch._renderer.style.filter_tool_messages is False
+
+    new_cfg = {
+        "enabled": True,
+        "account": "+85200000001",  # same as fixture default
+        "signal_cli_path": "signal-cli",
+        "filter_tool_messages": True,
+    }
+
+    res = await ch.update_config(new_cfg)
+    assert res is True, "soft-patch path returns True (no full restart)"
+    # update_config alone does NOT rebuild the cached renderer — this stale
+    # renderer is exactly the leak the orchestrator must repair.
+    assert ch._renderer.style.filter_tool_messages is False
+
+    # What the reload orchestrator now does after an in-place patch:
+    ch._apply_render_flags(new_cfg)
+    assert ch._filter_tool_messages is True
+    assert ch._render_style.filter_tool_messages is True
+    # Cached renderer rebuilt — it now drops tool-call messages.
+    assert ch._renderer.style.filter_tool_messages is True
+
+
 # ───────────────────────────── inbound flow ──────────────────────────
 
 
