@@ -22,7 +22,10 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
-from qwenpaw.app.routers.config import router as config_router
+from qwenpaw.app.routers.config import (
+    _teardown_dead_whatsapp_channel,
+    router as config_router,
+)
 from qwenpaw.config.config import (
     ChannelConfig,
     ConsoleConfig,
@@ -198,3 +201,107 @@ def test_put_tool_guard_saves_and_reloads_engine(client):
     # The handler must flip the engine flag AND ask it to reload rules.
     assert engine_mock.enabled is True
     engine_mock.reload_rules.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# _teardown_dead_whatsapp_channel — zombie live-client guard for the Console
+# QR / pair flow (mirror of WhatsAppChannel.update_config's dead-client guard,
+# which only fires on Save).  A zombie holds the device socket + neonize.db
+# lock and starves the temporary pairing client of its QR handshake (502).
+# ---------------------------------------------------------------------------
+
+
+def _agent_with_wa_channel(channel):
+    """Agent stub whose channel_manager.get_channel('whatsapp') -> channel."""
+    agent = MagicMock(name="Agent")
+    manager = MagicMock(name="ChannelManager")
+    manager.get_channel = AsyncMock(return_value=channel)
+    agent.channel_manager = manager
+    return agent
+
+
+def _wa_channel(*, connected, is_connected):
+    """WhatsApp channel stub with a neonize client of the given liveness."""
+    channel = MagicMock(name="WhatsAppChannel")
+    channel._connected = connected
+    client = MagicMock(name="NeonizeClient")
+    client.is_connected = is_connected
+    channel._client = client
+    channel.stop = AsyncMock()
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_teardown_stops_zombie_client():
+    # _connected stuck True but the socket is dead -> the exact zombie.
+    channel = _wa_channel(connected=True, is_connected=False)
+    agent = _agent_with_wa_channel(channel)
+
+    torn_down = await _teardown_dead_whatsapp_channel(agent)
+
+    assert torn_down is True
+    channel.stop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_teardown_leaves_healthy_client_running():
+    channel = _wa_channel(connected=True, is_connected=True)
+    agent = _agent_with_wa_channel(channel)
+
+    torn_down = await _teardown_dead_whatsapp_channel(agent)
+
+    assert torn_down is False
+    channel.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_teardown_leaves_clean_waiting_for_auth_client():
+    # The normal pre-pair state where the QR flow already works: _connected
+    # is False even though the socket is live.  Must not be disturbed.
+    channel = _wa_channel(connected=False, is_connected=True)
+    agent = _agent_with_wa_channel(channel)
+
+    torn_down = await _teardown_dead_whatsapp_channel(agent)
+
+    assert torn_down is False
+    channel.stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_teardown_noop_when_channel_absent():
+    agent = _agent_with_wa_channel(None)
+
+    assert await _teardown_dead_whatsapp_channel(agent) is False
+
+
+@pytest.mark.asyncio
+async def test_teardown_noop_when_no_channel_manager():
+    agent = MagicMock(name="Agent")
+    agent.channel_manager = None
+
+    assert await _teardown_dead_whatsapp_channel(agent) is False
+
+
+@pytest.mark.asyncio
+async def test_teardown_swallows_stop_errors():
+    channel = _wa_channel(connected=True, is_connected=False)
+    channel.stop = AsyncMock(side_effect=RuntimeError("boom"))
+    agent = _agent_with_wa_channel(channel)
+
+    # Best-effort: a failing stop() must not propagate, and reports no
+    # successful teardown.
+    assert await _teardown_dead_whatsapp_channel(agent) is False
+
+
+@pytest.mark.asyncio
+async def test_teardown_treats_unanswerable_is_connected_as_dead():
+    channel = _wa_channel(connected=True, is_connected=True)
+    type(channel._client).is_connected = property(
+        lambda self: (_ for _ in ()).throw(RuntimeError("dead")),
+    )
+    agent = _agent_with_wa_channel(channel)
+
+    torn_down = await _teardown_dead_whatsapp_channel(agent)
+
+    assert torn_down is True
+    channel.stop.assert_awaited_once()

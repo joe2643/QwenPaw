@@ -1053,6 +1053,72 @@ async def _teardown_whatsapp_pair_client(agent_id: str) -> None:
     )
 
 
+async def _teardown_dead_whatsapp_channel(agent) -> bool:
+    """Stop the live WhatsApp channel client when it has gone zombie.
+
+    The Console QR / pair endpoints (``/channels/whatsapp/qrcode`` and
+    ``/channels/whatsapp/pair``) open a short-lived ``NewAClient`` against
+    the same ``neonize.db`` the live channel uses.  If the live channel's
+    client is a zombie — ``_connected`` stuck ``True`` after a server-forced
+    logout / websocket EOF that never fired a ``DisconnectedEv`` (the exact
+    state the dead-client guard in ``WhatsAppChannel.update_config`` exists
+    to catch) — it still holds the device's single websocket slot and the
+    SQLite lock, so the temporary pairing client can't complete its
+    handshake and the QR never arrives within the timeout (HTTP 502).
+    ``update_config`` only fires this guard on Save; without an equivalent
+    here, clicking *Show QR* on a zombie channel silently 502s and the user
+    has to restart the whole process to recover.
+
+    Mirror of that guard, but conservative: only stops a client that claims
+    to be connected (``_connected``) while the authoritative whatsmeow state
+    (``is_connected``) says the socket is dead.  A healthy connection is left
+    alone, and so is a clean ``waiting-for-auth`` client (``_connected``
+    False, socket live) — the normal pre-pair state where the QR flow
+    already works.  Best-effort and idempotent: never raises; returns
+    ``True`` only when a zombie was actually torn down.
+    """
+    channel_manager = getattr(agent, "channel_manager", None)
+    if channel_manager is None:
+        return False
+    try:
+        channel = await channel_manager.get_channel("whatsapp")
+    except Exception:
+        return False
+    if channel is None:
+        return False
+
+    client = getattr(channel, "_client", None)
+    if client is None:
+        return False
+    # Only a client that *claims* a live connection can be the zombie that
+    # blocks pairing.  A clean waiting-for-auth client reports
+    # ``_connected`` False and is harmless to leave running.
+    if not bool(getattr(channel, "_connected", False)):
+        return False
+    try:
+        live = bool(client.is_connected)
+    except Exception:
+        # Too broken to even answer is_connected — treat as dead.
+        live = False
+    if live:
+        return False
+
+    logger.info(
+        "whatsapp: QR/pair flow detected a zombie live client "
+        "(_connected=True, is_connected=False) — stopping it so the "
+        "temporary pairing client can own the device socket + neonize.db.",
+    )
+    try:
+        await channel.stop()
+    except Exception:
+        logger.warning(
+            "whatsapp: failed to stop zombie live channel before pairing",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def _get_wa_auth_dir(agent) -> str:
     """Resolve WhatsApp auth directory from agent config.
 
@@ -1118,6 +1184,12 @@ async def start_whatsapp_pair(request: Request, phone: str = "") -> dict:
 
     db_path = str(Path(auth_dir).expanduser() / "neonize.db")
     Path(auth_dir).expanduser().mkdir(parents=True, exist_ok=True)
+
+    # A zombie live channel client (server-forced logout with ``_connected``
+    # stuck True) still owns the device socket + neonize.db lock; stop it so
+    # the pairing client below can complete its handshake.  No-op when the
+    # channel is healthy or disabled.
+    await _teardown_dead_whatsapp_channel(agent)
 
     # Disconnect any existing pairing client + cancel its task for this agent
     # (two NewAClients against the same neonize.db fight over the SQLite lock
@@ -1262,6 +1334,13 @@ async def get_whatsapp_qrcode(request: Request) -> dict:
 
     db_path = str(Path(auth_dir).expanduser() / "neonize.db")
     Path(auth_dir).expanduser().mkdir(parents=True, exist_ok=True)
+
+    # If the live channel's client has gone zombie (server-forced logout
+    # that left ``_connected`` stuck True), it still holds the device socket
+    # + neonize.db lock and would starve the pairing client below of its QR
+    # handshake (HTTP 502).  Stop it first so the QR flow can recover without
+    # a full process restart.  No-op for a healthy / disabled channel.
+    await _teardown_dead_whatsapp_channel(agent)
 
     # Disconnect any existing pairing client for this agent (mirror of
     # start_whatsapp_pair()): two NewAClients against the same neonize.db
