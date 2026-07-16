@@ -478,3 +478,51 @@ def test_raw_input_used_for_repair_before_stripping():
         "raw_input",
         None,
     )
+
+
+def test_mid_history_system_demoted_for_anthropic():
+    """Anthropic rejects a system-role entry anywhere but index 0
+    (live 400: "messages.195: role 'system' must precede an
+    'assistant' message").  Scroll-compaction milestones append
+    system notes mid-history; they must be demoted to user for the
+    anthropic family and left untouched for openai.
+    """
+    from agentscope.message import Msg, TextBlock
+
+    def _msgs():
+        return [
+            Msg(name="sys", role="system", content=[
+                TextBlock(type="text", text="You are CoPaw."),
+            ]),
+            Msg(name="u", role="user", content=[
+                TextBlock(type="text", text="hi"),
+            ]),
+            Msg(name="scroll", role="system", content=[
+                TextBlock(type="text", text="[scroll milestone]"),
+            ]),
+            Msg(name="a", role="assistant", content=[
+                TextBlock(type="text", text="hello"),
+            ]),
+        ]
+
+    out = normalize_messages_for_model_request(
+        _msgs(),
+        supports_multimodal=True,
+        target_family="anthropic",
+    )
+    roles = [m.role for m in out]
+    # Head system survives (extracted into the system param downstream);
+    # the mid-history one is demoted.
+    assert roles[0] == "system"
+    assert "system" not in roles[1:]
+    # Content preserved verbatim on the demoted note.
+    demoted = [m for m in out if m.name == "scroll"][0]
+    assert demoted.get_text_content() == "[scroll milestone]"
+
+    # openai family: untouched (system allowed anywhere).
+    out_oai = normalize_messages_for_model_request(
+        _msgs(),
+        supports_multimodal=True,
+        target_family="openai",
+    )
+    assert [m.role for m in out_oai].count("system") == 2

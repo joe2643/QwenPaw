@@ -629,6 +629,25 @@ def _collapse_consecutive_user_messages(msgs: list[Msg]) -> list[Msg]:
     return collapsed
 
 
+def _demote_mid_history_system_for_anthropic(msgs: list[Msg]) -> None:
+    """Convert mid-history ``system``-role messages to ``user`` role.
+
+    Anthropic's /v1/messages rejects a ``system`` entry anywhere except
+    the head of the array (its content belongs in the top-level
+    ``system`` param, which the 2.0 ``_call_api`` extracts only from
+    index 0).  CoPaw features append system-role notes mid-history —
+    e.g. scroll-compaction milestones (``scroll/manager.py``) — which
+    produced live 400s (``messages.N: role 'system' must precede an
+    'assistant' message or end the array``).  The 1.x fork demoted
+    these inside its ``_format_anthropic_messages`` (dropped in the
+    2.0 merge); this restores that behaviour at the normalizer layer.
+    Mutates the (already-cloned) list in place.
+    """
+    for index, msg in enumerate(msgs):
+        if index != 0 and msg.role == "system":
+            msg.role = "user"
+
+
 def normalize_messages_for_model_request(
     msgs: list[Msg],
     *,
@@ -667,6 +686,7 @@ def normalize_messages_for_model_request(
     # Upstream: drop unsigned thinking blocks that Anthropic rejects.
     if target_family == "anthropic":
         _strip_unsigned_thinking_for_anthropic(normalized)
+        _demote_mid_history_system_for_anthropic(normalized)
 
     # First enforce the turn boundary regardless of model capability:
     # historical media becomes path placeholders, while current-turn media
