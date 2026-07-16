@@ -339,9 +339,9 @@ except ImportError:
     NEONIZE_AVAILABLE = False
     NewAClient = None
     logger.warning(
-        "neonize-qwenpaw not installed. WhatsApp channel unavailable. "
+        "neonize not installed. WhatsApp channel unavailable. "
         "Install: pip install qwenpaw[whatsapp] "
-        "(or explicitly: pip install neonize-qwenpaw)",
+        "(or explicitly: pip install 'neonize>=0.4.3')",
     )
 
 

@@ -1289,7 +1289,7 @@ async def start_whatsapp_pair(request: Request, phone: str = "") -> dict:
     except ImportError:
         raise HTTPException(
             status_code=500,
-            detail="neonize-qwenpaw not installed. "
+            detail="neonize not installed. "
             "Install: pip install qwenpaw[whatsapp]",
         )
 
@@ -1439,7 +1439,7 @@ async def get_whatsapp_qrcode(request: Request) -> dict:
     except ImportError:
         raise HTTPException(
             status_code=500,
-            detail="neonize-qwenpaw or segno not installed. "
+            detail="neonize or segno not installed. "
             "Install: pip install qwenpaw[whatsapp]",
         )
 
