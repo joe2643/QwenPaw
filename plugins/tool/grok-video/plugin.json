@@ -1,9 +1,9 @@
 {
   "id": "grok-video-tool",
   "name": "Grok Video Tool",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "type": "tool",
-  "description": "Generate short videos with xAI Grok Imagine (text-to-video and image-to-video).",
+  "description": "Generate short videos with xAI Grok Imagine (text-to-video via grok-imagine-video; image-to-video via grok-imagine-video-1.5). image_url accepts https URL, data URI, or local path.",
   "author": "QwenPaw",
   "entry": {
     "backend": "grok_video.py"
@@ -14,7 +14,7 @@
     "tools": [
       {
         "name": "generate_video_grok",
-        "description": "Generate a short video from a text prompt (or text + reference image) using xAI Grok Imagine. Generation typically takes 30-90 seconds; the tool blocks until the video is ready and returns a local file path.",
+        "description": "Generate a short video from a text prompt (or text + reference image) using xAI Grok Imagine. Auto-routes: no image → grok-imagine-video (t2v); with image_url → grok-imagine-video-1.5 (i2v). image_url accepts https URL, data URI, or local filesystem path (auto-inlined). Generation typically takes 30-90s+; the tool blocks until ready and returns a local file path.",
         "icon": "🎬",
         "requires_config": false,
         "config_fields": [
@@ -28,11 +28,11 @@
           },
           {
             "name": "model",
-            "label": "Model",
+            "label": "Model override (optional)",
             "type": "text",
             "required": false,
-            "placeholder": "grok-imagine-video",
-            "help": "xAI video model id. Default: grok-imagine-video."
+            "placeholder": "auto: t2v=grok-imagine-video / i2v=grok-imagine-video-1.5",
+            "help": "Leave empty for auto-route. grok-imagine-video supports t2v+i2v. grok-imagine-video-1.5 is i2v-only (requires image_url) and is the only model that accepts 1080p i2v."
           },
           {
             "name": "default_duration",
@@ -59,6 +59,6 @@
     ],
     "api_key_url": "https://console.x.ai/team/default/api-keys",
     "api_key_hint": "Optional — if not set, the tool uses your xAI OAuth login (run `qwenpaw xai login`). Get an API key from console.x.ai if you prefer.",
-    "model_url": "https://docs.x.ai/docs/models"
+    "model_url": "https://docs.x.ai/developers/model-capabilities/video/generation"
   }
 }

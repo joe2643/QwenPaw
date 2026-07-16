@@ -3,7 +3,10 @@
 
 Registers ``generate_video_grok`` into the Agent's toolkit.  One tool,
 two modes: pure text-to-video by default; image-to-video when the
-caller passes ``image_url``.
+caller passes ``image_url``.  Auto-routes models:
+
+* t2v → ``grok-imagine-video``
+* i2v → ``grok-imagine-video-1.5``
 """
 
 import importlib.util
@@ -39,8 +42,9 @@ class GrokVideoToolPlugin:
             tool_func=tool.generate_video_grok,
             description=(
                 "Generate a short video with xAI Grok Imagine. "
-                "Text-to-video by default; image-to-video when image_url "
-                "is provided. Generation typically takes 30-90 seconds."
+                "Text-to-video (grok-imagine-video) by default; "
+                "image-to-video (grok-imagine-video-1.5) when image_url "
+                "is provided. Generation typically takes 30-90+ seconds."
             ),
             icon="🎬",
         )
