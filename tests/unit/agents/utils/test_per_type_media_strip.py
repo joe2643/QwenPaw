@@ -375,3 +375,51 @@ def test_no_path_falls_back_to_generic_placeholder() -> None:
     )
     text = _btext(out[0].content[0])
     assert "Media content removed" in text
+
+
+def test_historical_document_datablock_is_placeholdered() -> None:
+    """A document ``DataBlock`` (non-media media_type like ``text/plain``)
+    in a PRIOR turn must be replaced by a path-preserving placeholder —
+    the historical replay guard strips regardless of kind.  Before the
+    fix, file/document DataBlocks slipped through both detectors
+    (``_is_media_block``/``_media_kind``) and got re-inlined on every
+    request — the exact 413 replay bloat this module exists to prevent.
+    Uses a fully multimodal-capable profile to prove the strip is the
+    *historical* guard, not a capability strip.
+    """
+    msgs = [
+        Msg(
+            name="user",
+            role="user",
+            content=[
+                TextBlock(type="text", text="here's the log"),
+                _data("text/plain", "file:///tmp/big.log"),
+            ],
+        ),
+        Msg(
+            name="assistant",
+            role="assistant",
+            content=[TextBlock(type="text", text="ok")],
+        ),
+        Msg(
+            name="user",
+            role="user",
+            content=[TextBlock(type="text", text="summarize it")],
+        ),
+    ]
+    out = normalize_messages_for_model_request(
+        msgs,
+        supports_multimodal=True,
+        supports_image=True,
+        supports_video=True,
+        supports_audio=True,
+    )
+    # The historical document block is gone — replaced by a text
+    # placeholder that preserves the path.
+    hist_types = _block_types(out[0])
+    assert "data" not in hist_types
+    assert "file" not in hist_types
+    placeholder = " ".join(
+        _btext(b) for b in out[0].content if _btype(b) == "text"
+    )
+    assert "/tmp/big.log" in placeholder

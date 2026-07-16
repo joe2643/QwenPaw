@@ -9,6 +9,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Callable
 
+from agentscope.message import ToolCallBlock
 from agentscope.model import OpenAIChatModel
 from agentscope.model._model_response import ChatResponse
 
@@ -843,14 +844,17 @@ class OpenAIChatModelCompat(OpenAIChatModel):
 
                     _bset(block, "thinking", think_parsed.text_before.strip())
 
+                    # Emit pydantic ToolCallBlock (not 1.x dict blocks):
+                    # agentscope 2.0's base ``__call__`` accumulator does
+                    # ``{_.id for _ in content}``, so a raw dict block (no
+                    # ``.id`` attribute) crashes the whole streamed call.
                     _think_tool_calls = {
-                        f"thinking_{i}": {
-                            "type": "tool_use",
-                            "id": f"think_call_{i}",
-                            "name": ptc.name,
-                            "input": ptc.arguments,
-                            "raw_input": ptc.raw_arguments,
-                        }
+                        f"thinking_{i}": ToolCallBlock(
+                            id=f"think_call_{i}",
+                            name=ptc.name,
+                            input=ptc.raw_arguments
+                            or json.dumps(ptc.arguments, ensure_ascii=False),
+                        )
                         for i, ptc in enumerate(think_parsed.tool_calls)
                     }
 
@@ -868,14 +872,17 @@ class OpenAIChatModelCompat(OpenAIChatModel):
                     _bset(block, "text", clean_text)
 
                     if text_parsed.tool_calls:
+                        # Pydantic ToolCallBlock (see thinking-path note).
                         _text_tool_calls = {
-                            f"text_{j}": {
-                                "type": "tool_use",
-                                "id": f"text_call_{j}",
-                                "name": ptc.name,
-                                "input": ptc.arguments,
-                                "raw_input": ptc.raw_arguments,
-                            }
+                            f"text_{j}": ToolCallBlock(
+                                id=f"text_call_{j}",
+                                name=ptc.name,
+                                input=ptc.raw_arguments
+                                or json.dumps(
+                                    ptc.arguments,
+                                    ensure_ascii=False,
+                                ),
+                            )
                             for j, ptc in enumerate(text_parsed.tool_calls)
                         }
 

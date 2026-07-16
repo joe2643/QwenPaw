@@ -850,8 +850,24 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                 "model": model_name,
                 "max_tokens": max_tokens,
                 "stream": self.stream,
-                **generate_kwargs,
             }
+            # Constructor-level generate_kwargs carry passthrough request
+            # fields that 1.x forwarded to ``messages.create`` — most
+            # importantly ``extra_body={"speed": "fast"}`` (fast mode), plus
+            # any provider-configured ``stop_sequences`` / ``metadata`` /
+            # ``temperature`` etc.  ``max_tokens`` / ``thinking_enable`` /
+            # ``thinking_budget`` are consumed into ``self.parameters`` and
+            # are NOT valid raw Anthropic API kwargs, so exclude them.
+            kwargs.update(
+                {
+                    k: v
+                    for k, v in self.generate_kwargs.items()
+                    if k
+                    not in ("max_tokens", "thinking_enable", "thinking_budget")
+                },
+            )
+            # Per-call kwargs win over the constructor-level defaults.
+            kwargs.update(generate_kwargs)
 
             if self.parameters.thinking_enable and "thinking" not in kwargs:
                 budget = self.parameters.thinking_budget or (max_tokens // 2)

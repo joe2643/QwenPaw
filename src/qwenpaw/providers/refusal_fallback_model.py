@@ -48,6 +48,7 @@ from __future__ import annotations
 import logging
 from typing import Any, AsyncGenerator, Callable
 
+from agentscope.message import TextBlock
 from agentscope.model import ChatModelBase
 
 from ..exceptions import ModelRefusalException
@@ -140,27 +141,57 @@ class RefusalFallbackChatModel(ChatModelBase):
         if not isinstance(msgs, list):
             return
         for msg in msgs:
-            if not isinstance(msg, dict):
-                continue
-            content = msg.get("content")
+            # agentscope 2.0 hands the model boundary ``list[Msg]`` whose
+            # ``content`` is a ``list[ContentBlock]`` (pydantic objects) —
+            # never dicts.  The 1.x dict path is kept for defensiveness.
+            is_dict = isinstance(msg, dict)
+            content = (
+                msg.get("content") if is_dict else getattr(msg, "content", None)
+            )
             if isinstance(content, str):
-                if needle in content:
+                # Only reachable for the legacy dict shape (a pydantic Msg
+                # cannot hold a bare string).
+                if is_dict and needle in content:
                     msg["content"] = content.replace(needle, "").strip() or "…"
-            elif isinstance(content, list):
-                kept = []
-                for block in content:
-                    if (
-                        isinstance(block, dict)
-                        and block.get("type") == "text"
-                        and needle in (block.get("text") or "")
-                    ):
-                        text = block["text"].replace(needle, "").strip()
-                        if not text:
-                            continue  # pure-notice block — drop it
-                        block = {**block, "text": text}
-                    kept.append(block)
-                if kept or content:
-                    msg["content"] = kept or [{"type": "text", "text": "…"}]
+                continue
+            if not isinstance(content, list):
+                continue
+            kept: list = []
+            changed = False
+            for block in content:
+                b_is_dict = isinstance(block, dict)
+                btype = (
+                    block.get("type")
+                    if b_is_dict
+                    else getattr(block, "type", None)
+                )
+                btext = (
+                    block.get("text")
+                    if b_is_dict
+                    else getattr(block, "text", None)
+                )
+                if btype == "text" and btext and needle in btext:
+                    new_text = btext.replace(needle, "").strip()
+                    changed = True
+                    if not new_text:
+                        continue  # pure-notice block — drop it
+                    if b_is_dict:
+                        block = {**block, "text": new_text}
+                    else:
+                        block.text = new_text
+                kept.append(block)
+            if not changed:
+                continue
+            if kept:
+                new_content: list = kept
+            elif is_dict:
+                new_content = [{"type": "text", "text": "…"}]
+            else:
+                new_content = [TextBlock(type="text", text="…")]
+            if is_dict:
+                msg["content"] = new_content
+            else:
+                msg.content = new_content
 
     def _embed_notice_for(self, args: tuple, kwargs: dict) -> bool:
         """Embed only on agent-facing calls: tools present, free-form
@@ -188,14 +219,26 @@ class RefusalFallbackChatModel(ChatModelBase):
             content = getattr(chunk, "content", None)
             if isinstance(content, list):
                 first = content[0] if content else None
+                first_is_dict = isinstance(first, dict)
+                first_type = (
+                    first.get("type")
+                    if first_is_dict
+                    else getattr(first, "type", None)
+                )
+                first_text = (
+                    first.get("text")
+                    if first_is_dict
+                    else getattr(first, "text", None)
+                )
                 already = (
-                    isinstance(first, dict)
-                    and first.get("type") == "text"
-                    and first.get("text") == self._notice_text
+                    first_type == "text" and first_text == self._notice_text
                 )
                 if not already:
+                    # Pydantic TextBlock (agentscope 2.0 ChatResponse.content
+                    # holds pydantic blocks; a raw dict would be inconsistent
+                    # and mis-read by attribute-based consumers).
                     chunk.content = [
-                        {"type": "text", "text": self._notice_text},
+                        TextBlock(type="text", text=self._notice_text),
                         *content,
                     ]
         except Exception:  # pragma: no cover — never break the reply path

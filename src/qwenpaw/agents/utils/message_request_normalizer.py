@@ -137,18 +137,14 @@ def _clone_messages(msgs: list[Msg]) -> list[Msg]:
 
 
 def _is_media_block(block: Any) -> bool:
-    """Check if a block is a media block (dict or Pydantic DataBlock)."""
-    if isinstance(block, dict):
-        return block.get("type") in _MEDIA_BLOCK_TYPES
-    btype = getattr(block, "type", None)
-    if btype in _MEDIA_BLOCK_TYPES:
-        return True
-    # 2.0 DataBlock: type="data", media type in source.media_type
-    if btype == "data":
-        source = getattr(block, "source", None)
-        mt = getattr(source, "media_type", "") or ""
-        return mt.startswith(_MEDIA_MIME_PREFIXES)
-    return False
+    """True for any media/document block — dict or 2.0 pydantic DataBlock.
+
+    Delegates to :func:`_media_kind` so the two detectors never diverge:
+    a raw ``type="data"`` dict block (and any non-image/video/audio
+    document DataBlock) used to slip through here while ``_media_kind``
+    recognised it, leaving historical documents un-placeholdered.
+    """
+    return _media_kind(block) is not None
 
 
 def _block_type(block: Any) -> Any:
@@ -189,6 +185,13 @@ def _media_kind(block: Any) -> str | None:
             return "video"
         if media_type.startswith("audio/"):
             return "audio"
+        # Any other non-empty media_type (text/plain, application/pdf,
+        # application/octet-stream, …) is a document/file DataBlock.  2.0
+        # dropped the 1.x ``type="file"`` shape, so without this a large
+        # historical document (e.g. an uploaded .txt/log) is re-inlined on
+        # every request — the exact replay bloat / 413 this module prevents.
+        if media_type:
+            return "file"
     return None
 
 

@@ -178,3 +178,58 @@ def test_sanitize_tool_call_normalizes_non_string_arguments() -> None:
     assert sanitized_missing_name_and_arguments is not None
     assert sanitized_missing_name_and_arguments.function.name == ""
     assert sanitized_missing_name_and_arguments.function.arguments == ""
+
+
+def _text_delta_chunk(text: str) -> Any:
+    delta = SimpleNamespace(
+        reasoning_content=None,
+        content=text,
+        tool_calls=None,
+    )
+    choice = SimpleNamespace(delta=delta, finish_reason=None)
+    return SimpleNamespace(usage=None, choices=[choice])
+
+
+async def test_xml_tool_call_in_text_yields_pydantic_toolcallblock() -> None:
+    """Regression: when a model streams a tool call as XML inside a text
+    block, the compat must recover it as a pydantic ``ToolCallBlock`` —
+    NOT a raw dict.  A dict block has no ``.id`` attribute and crashes
+    agentscope 2.0's base ``__call__`` accumulator
+    (``{_.id for _ in content}``), aborting the whole streamed call.
+    """
+    model = CompatHarnessOpenAIChatModel(
+        credential=OpenAICredential(
+            api_key="sk-test",
+            base_url="https://api.openai.com/v1",
+        ),
+        model="dummy",
+        stream=True,
+    )
+    xml = (
+        '<tool_call>{"name": "get_weather", '
+        '"arguments": {"city": "NYC"}}</tool_call>'
+    )
+    responses = await model.parse_stream_for_test(
+        datetime.now(),
+        FakeAsyncStream([_text_delta_chunk(xml)]),
+    )
+
+    # Find the recovered tool call across the yielded (cumulative) chunks.
+    tool_blocks = [
+        b
+        for r in responses
+        for b in r.content
+        if getattr(b, "type", None) == "tool_call"
+    ]
+    assert tool_blocks, "expected a recovered tool_call block"
+    tc = tool_blocks[-1]
+    # Pydantic block, not a dict — has the attributes the accumulator needs.
+    assert not isinstance(tc, dict)
+    assert tc.name == "get_weather"
+    assert hasattr(tc, "id") and tc.id
+    # Every block in every yielded chunk must carry ``.id`` so the base
+    # accumulator's ``{_.id for _ in content}`` never raises.
+    for r in responses:
+        for b in r.content:
+            assert not isinstance(b, dict), f"raw dict block leaked: {b!r}"
+            assert hasattr(b, "id")

@@ -725,6 +725,7 @@ class _FakeAuth:
 def _build_oauth_model(
     create_mock: AsyncMock,
     stream: bool,
+    generate_kwargs: dict | None = None,
 ) -> ClaudeOAuthChatModel:
     """Construct a ``ClaudeOAuthChatModel`` whose underlying anthropic
     client is a mock, so ``_install_wrappers`` wraps ``create_mock`` and
@@ -739,7 +740,7 @@ def _build_oauth_model(
             model_name="claude-opus-4-8",
             api_key=None,
             stream=stream,
-            generate_kwargs={"max_tokens": 1024},
+            generate_kwargs=generate_kwargs or {"max_tokens": 1024},
             client_kwargs={
                 "auth_token": "seed",
                 "base_url": "https://api.anthropic.com",
@@ -814,6 +815,41 @@ async def test_call_api_non_stream_round_trip():
     assert len(tool_calls) == 1
     # Prefix stripped back to the agent-facing name.
     assert tool_calls[0].name == "bash"
+
+
+@pytest.mark.asyncio
+async def test_call_api_forwards_constructor_generate_kwargs():
+    """Constructor-level generate_kwargs (fast-mode ``extra_body``,
+    ``stop_sequences`` …) must reach ``messages.create`` — 1.x forwarded
+    them and the OAuth dispatch branch relies on it (fast mode ships
+    ``extra_body={"speed":"fast"}``).  The Parameters-consumed control
+    keys (max_tokens / thinking_enable / thinking_budget) must NOT leak
+    through as raw Anthropic API kwargs.
+    """
+    create_mock = AsyncMock(return_value=_fake_tool_use_message())
+    model = _build_oauth_model(
+        create_mock,
+        stream=False,
+        generate_kwargs={
+            "max_tokens": 2048,
+            "thinking_enable": False,
+            "extra_body": {"speed": "fast"},
+            "stop_sequences": ["STOP"],
+        },
+    )
+
+    user = Msg(name="user", content=[TextBlock(text="hi")], role="user")
+    await model._call_api("claude-opus-4-8", [user], tools=_TOOLS)
+
+    sent = create_mock.await_args.kwargs
+    # Passthrough fields reached the wire.
+    assert sent["extra_body"] == {"speed": "fast"}
+    assert sent["stop_sequences"] == ["STOP"]
+    # max_tokens came from Parameters (2048), not duplicated/overwritten.
+    assert sent["max_tokens"] == 2048
+    # Control keys were consumed, not forwarded as invalid API kwargs.
+    assert "thinking_enable" not in sent
+    assert "thinking_budget" not in sent
 
 
 def _fake_stream_factory():

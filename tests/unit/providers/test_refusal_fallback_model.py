@@ -117,11 +117,17 @@ async def _drain(result: Any) -> list[Any]:
 
 
 def _texts(chunk: Any) -> list[str]:
-    return [
-        b.get("text")
-        for b in getattr(chunk, "content", [])
-        if isinstance(b, dict) and b.get("type") == "text"
-    ]
+    # The embedded notice is a pydantic ``TextBlock`` (2.0 ChatResponse
+    # content shape); the fake fallback chunks still use dict blocks —
+    # read both.
+    out: list[str] = []
+    for b in getattr(chunk, "content", []):
+        if isinstance(b, dict):
+            if b.get("type") == "text":
+                out.append(b.get("text"))
+        elif getattr(b, "type", None) == "text":
+            out.append(getattr(b, "text", None))
+    return out
 
 
 async def test_clean_stream_passes_through_and_skips_fallback() -> None:
@@ -282,7 +288,9 @@ async def test_notice_embedded_with_tool_use_only_chunks() -> None:
 
     out = await _drain(await model("msg", tools=[{"name": "t"}]))
 
-    assert out[0].content[0] == {"type": "text", "text": NOTICE}
+    # Notice is a pydantic TextBlock prepended ahead of the tool_use.
+    assert out[0].content[0].type == "text"
+    assert out[0].content[0].text == NOTICE
     assert out[0].content[1] == tool_use
 
 
@@ -390,6 +398,38 @@ async def test_outbound_string_content_stripped() -> None:
     await model(msgs, tools=[{"name": "t"}])
 
     assert primary.seen[0][0]["content"] == "context:  tail"
+
+
+async def test_outbound_history_strips_notice_from_pydantic_msg() -> None:
+    """agentscope 2.0 hands the model boundary pydantic ``Msg`` objects,
+    not dict payloads.  The strip must fire on those — the dict-only
+    ``isinstance(msg, dict)`` guard was a silent no-op that let the
+    mimicked notice keep bloating history."""
+    from agentscope.message import Msg, TextBlock
+
+    primary = _CapturingModel()
+    model, _ = _wrap(primary, None)
+    msgs = [
+        Msg(
+            name="a",
+            role="assistant",
+            content=[
+                TextBlock(type="text", text=NOTICE.strip()),
+                TextBlock(type="text", text="real answer"),
+            ],
+        ),
+    ]
+
+    await model(msgs, tools=[{"name": "t"}])
+
+    sent_msg = primary.seen[0][0]
+    texts = [
+        b.text
+        for b in sent_msg.content
+        if getattr(b, "type", None) == "text"
+    ]
+    # Pure-notice block dropped; real answer preserved.
+    assert texts == ["real answer"]
 
 
 async def test_outbound_untouched_without_notice_config() -> None:
