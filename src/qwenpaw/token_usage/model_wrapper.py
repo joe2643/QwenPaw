@@ -180,6 +180,18 @@ class TokenRecordingModelWrapper(ChatModelBase):
         # None when compaction is disabled/unknown.
         self._compact_threshold = compact_threshold
 
+    @property
+    def model_name(self) -> str:
+        """1.x compat alias — agentscope 2.0 renamed ``model_name`` to
+        ``model``.  Readers still on the old name include this class's own
+        ``__call__`` wire-dump and ``model_factory``'s refusal-fallback
+        gate (``getattr(wrapped_model, "model_name", "")``); without this
+        the former raised AttributeError on EVERY wrapped model call
+        (channels replied "Internal error") and the latter silently
+        disabled the claude-fable refusal fallback.
+        """
+        return self.model
+
     def _record_usage(self, usage: ChatUsage | None) -> None:
         """Enqueue a usage event synchronously — never blocks the caller."""
         if usage is None:

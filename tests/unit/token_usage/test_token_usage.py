@@ -664,3 +664,49 @@ class TestTokenRecordingModelWrapper:
             TokenRecordingModelWrapper.pop_usage_for_session("test-session")
             is None
         )
+
+
+class TestTokenRecordingModelWrapperCall:
+    """Regression: agentscope 2.0 renamed ``model_name`` → ``model``.
+    The wrapper's ``__call__`` reads ``self.model_name`` (wire-dump arg)
+    on EVERY call — without the compat property this raised
+    AttributeError for every wrapped model and channels replied
+    "Internal error".  ``model_factory``'s refusal-fallback gate also
+    reads ``wrapped_model.model_name`` via getattr and was silently
+    disabled (returned "").
+    """
+
+    def _wrapper(self):
+        from types import SimpleNamespace
+
+        from agentscope.model import ChatModelBase
+
+        class _Inner(ChatModelBase):
+            def __init__(self):
+                super().__init__(
+                    credential=None,
+                    model="grok-4.5",
+                    parameters=ChatModelBase.Parameters(),
+                    stream=False,
+                )
+                self.seen = []
+
+            async def __call__(self, **kwargs):
+                self.seen.append(kwargs)
+                return SimpleNamespace(content=[], usage=None)
+
+        inner = _Inner()
+        return TokenRecordingModelWrapper("xai-oauth", inner), inner
+
+    def test_model_name_property_resolves(self):
+        wrapper, _ = self._wrapper()
+        assert wrapper.model_name == "grok-4.5"
+        # The refusal-fallback gate's exact read pattern.
+        assert getattr(wrapper, "model_name", "") == "grok-4.5"
+
+    @pytest.mark.asyncio
+    async def test_call_does_not_raise_attributeerror(self):
+        wrapper, inner = self._wrapper()
+        result = await wrapper(messages=[], tools=None, tool_choice=None)
+        assert result is not None
+        assert inner.seen, "inner model was never called"
