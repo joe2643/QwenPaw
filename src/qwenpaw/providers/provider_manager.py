@@ -1182,6 +1182,12 @@ PROVIDER_CLAUDE_OAUTH = AnthropicProvider(
     api_key_prefix="",
     require_api_key=False,
     models=CLAUDE_OAUTH_MODELS,
+    # Live discovery via Anthropic GET /v1/models (OAuth bearer CAN
+    # introspect it — verified 2026-07-01).  The built-in CLAUDE_OAUTH_MODELS
+    # stays as the offline fallback; Discover refreshes it with new slugs
+    # (e.g. claude-sonnet-5) and their real image_input capability so vision
+    # isn't silently stripped for a model missing from the static list.
+    support_model_discovery=True,
     chat_model="AnthropicChatModel",
     freeze_url=True,
     # Raise the output floor — agentscope defaults to 2048 which

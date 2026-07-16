@@ -1038,16 +1038,75 @@ class AnthropicProvider(Provider):
             # contract as OAuth — empty list means "use configured".
             return []
         if self._is_oauth:
-            # Upstream ``GET /v1/models`` with OAuth auth is gated
-            # behind ``user:profile`` scope on some subscriptions and
-            # returns 403 otherwise.  Returning an empty list signals
-            # "discovery unsupported — use the configured model list"
-            # which is what openclaw and opencode-claude-auth do.
-            return []
+            # OAuth bearer CAN introspect ``GET /v1/models`` on
+            # subscriptions whose scope set includes it (verified
+            # 2026-07-01 — returns 200 with per-model capabilities).
+            # Older code assumed a blanket 403 and returned ``[]``, which
+            # left newer slugs (e.g. ``claude-sonnet-5``) out of the
+            # catalogue entirely — and a model absent from the list has
+            # no capability flags, so the agent treats it as text-only and
+            # strips inbound images before the request reaches Anthropic.
+            # Fetch live and read ``image_input`` so vision survives; any
+            # failure (a genuinely scope-gated 403 subscription) falls back
+            # to ``[]`` → the built-in CLAUDE_OAUTH_MODELS list.
+            try:
+                headers = await self._get_oauth().auth_headers()
+                return await self._fetch_models_via_rest(headers, timeout)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logging.getLogger(__name__).warning(
+                    "anthropic: OAuth /v1/models discovery failed — "
+                    "falling back to configured models",
+                    exc_info=True,
+                )
+                return []
         client = self._client(timeout=timeout)
         payload = await client.models.list()
         models = self._normalize_models_payload(payload)
         return models
+
+    async def _fetch_models_via_rest(
+        self,
+        headers: Dict[str, str],
+        timeout: float,
+    ) -> List[ModelInfo]:
+        """GET ``/v1/models`` and map each entry — with its real
+        ``image_input`` capability — to a :class:`ModelInfo`.
+
+        Used by the OAuth discovery path, where the anthropic SDK's
+        ``models.list()`` doesn't carry the OAuth beta headers.  A large
+        output ceiling (128K) is clamped in ``generate_kwargs`` so a
+        non-streaming request doesn't trip the SDK's timeout guard —
+        mirrors the conservative caps in ``CLAUDE_OAUTH_MODELS``.
+        """
+        url = self.base_url.rstrip("/") + "/v1/models?limit=1000"
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json().get("data", []) or []
+        out: List[ModelInfo] = []
+        for m in data:
+            mid = (m.get("id") or "").strip()
+            if not mid:
+                continue
+            caps = m.get("capabilities") or {}
+            img = bool((caps.get("image_input") or {}).get("supported"))
+            max_out = int(m.get("max_tokens") or 8192)
+            max_in = int(m.get("max_input_tokens") or 128 * 1024)
+            gen_max = min(max_out, 32000) or 8192
+            out.append(
+                ModelInfo(
+                    id=mid,
+                    name=m.get("display_name") or mid,
+                    supports_image=img,
+                    supports_multimodal=img,
+                    supports_video=False,
+                    probe_source="api",
+                    max_tokens=max_out,
+                    max_input_length=max_in,
+                    generate_kwargs={"max_tokens": gen_max},
+                )
+            )
+        return out
 
     async def check_model_connection(
         self,

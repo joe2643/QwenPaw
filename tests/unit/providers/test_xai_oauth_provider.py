@@ -367,6 +367,49 @@ class TestGetChatModelInstance:
 
 
 # ---------------------------------------------------------------- #
+# _probe_client                                                    #
+# ---------------------------------------------------------------- #
+
+
+class TestProbeClient:
+    def test_routes_through_xai_oauth_chat_model(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Image/video probes must not use the stored api_key sentinel.
+
+        Regression: inherited OpenAIProvider probes called ``_client()``
+        with placeholder/encrypted api_key → xAI 400 Incorrect API key
+        → false ``supports_image=false`` for vision models like grok-4.5.
+        """
+        auth = _FakeAuth()
+        _patch_auth(monkeypatch, auth)
+
+        import qwenpaw.providers.xai_oauth_model as xom_module
+
+        captured: dict[str, Any] = {}
+        original = xom_module.XaiOAuthChatModel
+
+        def _spy(**kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return original(**kwargs)
+
+        monkeypatch.setattr(xom_module, "XaiOAuthChatModel", _spy)
+
+        provider = _make_provider()
+        client = provider._probe_client("grok-4.5", timeout=12.0)
+
+        assert captured["model_name"] == "grok-4.5"
+        assert captured["stream"] is False
+        assert captured["auth"] is auth
+        assert captured["client_kwargs"] == {"timeout": 12.0}
+        # Client must be the OAuth-wrapped chat model client, not a
+        # bare AsyncOpenAI built from self.api_key="oauth".
+        assert client is not None
+        assert hasattr(client, "chat")
+
+
+# ---------------------------------------------------------------- #
 # _bearer_client                                                   #
 # ---------------------------------------------------------------- #
 

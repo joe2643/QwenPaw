@@ -33,12 +33,17 @@ logger = logging.getLogger(__name__)
 class XaiOAuthProvider(OpenAIProvider):
     """xAI OAuth provider.
 
-    Overrides only the four entry points that need to inject a fresh
-    Bearer token (``check_connection``, ``fetch_models``,
-    ``check_model_connection``, ``get_chat_model_instance``).  Probe
-    helpers and ``_client`` are inherited unchanged — probes against an
-    OAuth provider can 401 harmlessly, leaving the capability flags
-    "untested" rather than introducing a sync/async impedance mismatch.
+    Overrides the entry points that need a fresh Bearer token
+    (``check_connection``, ``fetch_models``, ``check_model_connection``,
+    ``get_chat_model_instance``) **and** ``_probe_client`` so multimodal
+    capability probes use the same OAuth path as real chat.
+
+    Without the probe override, inherited ``OpenAIProvider`` probes call
+    ``_client()`` with the stored ``api_key`` (placeholder / encrypted
+    sentinel for xai-oauth).  xAI then returns HTTP 400
+    ``Incorrect API key provided``, and the probe mis-classifies that as
+    "image not supported" — caching a false negative for models that
+    officially support vision (e.g. ``grok-4.5``).
     """
 
     def _get_auth(self) -> "XaiAuth":
@@ -51,6 +56,27 @@ class XaiOAuthProvider(OpenAIProvider):
         from .xai_auth import XaiAuth
 
         return XaiAuth()
+
+    def _probe_client(self, model_id: str, timeout: float) -> AsyncOpenAI:
+        """Return an OAuth-refreshed client for image/video probes.
+
+        Mirrors the codex-oauth special-case in
+        :meth:`OpenAIProvider._probe_client`: probe traffic must not use
+        the stored ``api_key`` sentinel.  Hand back
+        :class:`XaiOAuthChatModel`'s client so each
+        ``chat.completions.create`` refreshes the bearer first.
+        """
+        from .xai_oauth_model import XaiOAuthChatModel
+
+        model = XaiOAuthChatModel(
+            auth=self._get_auth(),
+            model_name=model_id,
+            stream=False,
+            stream_tool_parsing=False,
+            client_kwargs={"timeout": timeout},
+            generate_kwargs={},
+        )
+        return model.client
 
     def _bearer_client(self, bearer: str, timeout: float) -> AsyncOpenAI:
         """Build an AsyncOpenAI client bound to a specific bearer."""
