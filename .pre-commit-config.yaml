@@ -41,6 +41,7 @@ repos:
           | \.html$
           | .*/skills/.*
           | ^e2e/
+          | ^plugins/
           )
         args: [
           --ignore-missing-imports,

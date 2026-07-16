@@ -138,8 +138,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from datetime import datetime
 from typing import Any, AsyncIterator
 
+import openai
+from agentscope.credential import OpenAICredential
 from agentscope.model import OpenAIChatModel
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
@@ -283,14 +286,44 @@ class ClaudeAcpxChatModel(OpenAIChatModel):
         # :class:`CodexOAuthChatModel` (codex_oauth_model.py:212-214).
         if not api_key:
             api_key = "claude-acpx-unused"
+        generate_kwargs = dict(generate_kwargs or {})
+        client_kwargs = dict(client_kwargs or {})
+
+        # agentscope 2.0 moved the 1.x top-level ``model_name`` /
+        # ``api_key`` / ``max_tokens`` kwargs onto a ``credential`` +
+        # ``parameters`` pair.  Build those from what the dispatch branch
+        # in ``AnthropicProvider.get_chat_model_instance`` still passes so
+        # the public constructor signature is unchanged.
+        # ``stream_tool_parsing`` is a dead 1.x kwarg with no 2.0
+        # equivalent; we accept and ignore it.
+        params_kwargs: dict[str, Any] = {}
+        max_tokens = generate_kwargs.get("max_tokens")
+        if max_tokens is not None:
+            params_kwargs["max_tokens"] = max_tokens
         super().__init__(
-            model_name=model_name,
+            credential=OpenAICredential(api_key=api_key),
+            model=model_name,
+            parameters=OpenAIChatModel.Parameters(**params_kwargs),
             stream=stream,
-            api_key=api_key,
-            stream_tool_parsing=stream_tool_parsing,
-            client_kwargs=client_kwargs or {},
-            generate_kwargs=generate_kwargs or {},
+            client_kwargs=client_kwargs,
         )
+
+        # Fork-body attributes the daemon wrapper / env-hash path read.
+        # 2.0's base exposes ``self.model`` (not ``model_name``) and
+        # ``self.parameters`` (not ``generate_kwargs``); keep the 1.x
+        # names alive so the wrapper closure below stays untouched.
+        self.model_name = model_name
+        self.generate_kwargs = generate_kwargs
+        self._stream_tool_parsing = stream_tool_parsing
+
+        # 2.0's ``OpenAIChatModel`` no longer holds a persistent client —
+        # it mints a throwaway ``openai.AsyncClient`` inside ``_call_api``.
+        # The ACP bridge is built entirely around wrapping a stable
+        # ``self.client.chat.completions.create``, so recreate that client
+        # here.  It is never used for real HTTP: ``_install_wrapper``
+        # replaces ``create`` with the daemon coroutine and our
+        # ``_call_api`` override routes agentscope's own calls through it.
+        self.client = openai.AsyncOpenAI(api_key=api_key, **client_kwargs)
         self._install_wrapper()
 
     def _install_wrapper(self) -> None:
@@ -465,6 +498,48 @@ class ClaudeAcpxChatModel(OpenAIChatModel):
                         pass
 
         self.client.chat.completions.create = _wrapped_create  # type: ignore[method-assign]
+
+    async def _call_api(  # type: ignore[override]
+        self,
+        model_name: str,
+        messages: Any,
+        tools: list[dict] | None = None,
+        tool_choice: Any = None,
+        **generate_kwargs: Any,
+    ) -> Any:
+        """Route agentscope's own model calls through the daemon-backed
+        ``self.client.chat.completions.create`` wrapper.
+
+        agentscope 2.0's base ``_call_api`` builds a fresh
+        ``openai.AsyncClient`` per call and would bypass our wrapper —
+        hitting the real OpenAI endpoint with the sentinel key.  We mirror
+        its request assembly but delegate to the wrapped client so the ACP
+        subprocess bridge stays on the call path, then reuse the base
+        response parsers (the wrapper returns real ``ChatCompletion`` /
+        ``ChatCompletionChunk`` objects, so parsing is unchanged).
+        """
+        formatted_messages = await self.formatter.format(messages)
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": formatted_messages,
+            "stream": self.stream,
+        }
+        if self.parameters.max_tokens is not None:
+            kwargs["max_tokens"] = self.parameters.max_tokens
+        # Provider-level generate_kwargs carry ``reasoning_effort`` etc.
+        # that the daemon effort-delta sync reads off the call kwargs.
+        kwargs.update(self.generate_kwargs)
+        kwargs.update(generate_kwargs)
+        fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
+        if fmt_tools:
+            kwargs["tools"] = fmt_tools
+        if fmt_tool_choice is not None:
+            kwargs["tool_choice"] = fmt_tool_choice
+        start_datetime = datetime.now()
+        response = await self.client.chat.completions.create(**kwargs)
+        if self.stream:
+            return self._parse_stream_response(start_datetime, response)
+        return self._parse_completion_response(start_datetime, response)
 
 
 # =========================================================================

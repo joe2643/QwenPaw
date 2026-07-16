@@ -3,7 +3,9 @@
 PyInstaller spec file for QwenPaw Desktop (Tauri sidecar).
 
 Shared spec for both macOS and Windows. Builds an onedir backend bundle so the
-desktop startup can load Python directly without onefile extraction.
+desktop startup can load Python directly without onefile extraction. The same
+bundle also includes a qwenpaw CLI executable for the Windows installer PATH
+option.
 """
 
 import os
@@ -53,6 +55,7 @@ _data_dirs = [
     ("security/tool_guard/rules", "qwenpaw/security/tool_guard/rules"),
     ("security/skill_scanner/rules", "qwenpaw/security/skill_scanner/rules"),
     ("security/skill_scanner/data", "qwenpaw/security/skill_scanner/data"),
+    ("app/channels/yuanbao/proto", "qwenpaw/app/channels/yuanbao/proto"),
 ]
 datas = [
     (str(SRC / src), dst) for src, dst in _data_dirs if (SRC / src).is_dir()
@@ -62,6 +65,15 @@ datas += collect_tree(CONSOLE_DIST, "qwenpaw/console")
 # Include reme package data files (configs, tool yamls, etc.)
 datas += collect_data_files("reme")
 datas += collect_data_files("whisper")
+datas += collect_data_files("agentscope")
+datas += collect_data_files(
+    "agentscope.tool._builtin._scripts",
+    include_py_files=True,
+)
+datas += collect_data_files(
+    "agentscope.workspace._mcp_gateway",
+    include_py_files=True,
+)
 
 # Collect package metadata for packages that use importlib.metadata at runtime.
 # Keep this allowlist in sync when adding runtime dependencies that query
@@ -94,58 +106,60 @@ for _pkg in _metadata_pkgs:
     except Exception:
         pass
 
-hiddenimports = [
-    # uvicorn internals (not auto-discovered by PyInstaller)
-    "uvicorn.logging",
-    "uvicorn.loops",
-    "uvicorn.loops.auto",
-    "uvicorn.protocols",
-    "uvicorn.protocols.http",
-    "uvicorn.protocols.http.auto",
-    "uvicorn.protocols.websockets",
-    "uvicorn.protocols.websockets.auto",
-    "uvicorn.lifespan",
-    "uvicorn.lifespan.on",
-    # All CLI sub-commands (dynamically loaded by Click)
-    *collect_submodules("qwenpaw.cli"),
-    # All channel adapters (imported on-demand at runtime)
-    *collect_submodules("qwenpaw.app.channels"),
-    # ASGI app entry points
-    "qwenpaw.app._app",
-    "qwenpaw.app.api",
-    "qwenpaw.app.middleware",
-    "qwenpaw.app.multi_agent_manager",
-    "qwenpaw.app.runner",
-    # Backup modules are exposed through qwenpaw.backup.__getattr__, which
-    # PyInstaller cannot discover from static imports.
-    *collect_submodules("qwenpaw.backup"),
-    # Third-party packages that use dynamic imports. Use
-    # collect_submodules() for packages that load many submodules by name;
-    # keep the bare package string when runtime code imports only the
-    # package root or when PyInstaller needs the top-level module anchor.
-    *collect_submodules("dotenv"),
-    "dotenv",
-    "a2a",
-    "a2a.types",
-    *collect_submodules("acp"),
-    "acp",
-    "agentscope_runtime",
-    "psutil",
-    "multipart",
-    "websockets",
-    "modelscope",
-    "modelscope.hub.api",
-    "modelscope.hub.snapshot_download",
-    *collect_submodules("whisper"),
-    *collect_submodules("chromadb"),
-]
-
-backend = Analysis(
-    [str(SRC / "tauri" / "entry.py")],
+a = Analysis(
+    [
+        str(SRC / "tauri" / "entry.py"),
+        str(SRC / "tauri" / "cli_entry.py"),
+    ],
     pathex=[str(REPO_ROOT), str(REPO_ROOT / "src")],
     binaries=[],
     datas=datas,
-    hiddenimports=hiddenimports,
+    hiddenimports=[
+        # uvicorn internals (not auto-discovered by PyInstaller)
+        "uvicorn.logging",
+        "uvicorn.loops",
+        "uvicorn.loops.auto",
+        "uvicorn.protocols",
+        "uvicorn.protocols.http",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets",
+        "uvicorn.protocols.websockets.auto",
+        "uvicorn.lifespan",
+        "uvicorn.lifespan.on",
+        # All CLI sub-commands (dynamically loaded by Click)
+        *collect_submodules("qwenpaw.cli"),
+        # All channel adapters (imported on-demand at runtime)
+        *collect_submodules("qwenpaw.app.channels"),
+        # ACP runner support is lazily imported by delegate_external_agent.
+        *collect_submodules("qwenpaw.agents.acp"),
+        # ASGI app entry points
+        "qwenpaw.app._app",
+        "qwenpaw.app.multi_agent_manager",
+        "qwenpaw.app.chats",
+        "qwenpaw.app.task_tracker",
+        "qwenpaw.runtime.commands",
+        # Backup modules are exposed through qwenpaw.backup.__getattr__, which
+        # PyInstaller cannot discover from static imports.
+        *collect_submodules("qwenpaw.backup"),
+        # Third-party packages that use dynamic imports. Use
+        # collect_submodules() for packages that load many submodules by name;
+        # keep the bare package string when runtime code imports only the
+        # package root or when PyInstaller needs the top-level module anchor.
+        *collect_submodules("dotenv"),
+        "dotenv",
+        *collect_submodules("acp"),
+        "acp",
+        "psutil",
+        "multipart",
+        "websockets",
+        "modelscope",
+        "modelscope.hub.api",
+        "modelscope.hub.snapshot_download",
+        *collect_submodules("agentscope.tool._builtin._scripts"),
+        *collect_submodules("agentscope.workspace._mcp_gateway"),
+        *collect_submodules("whisper"),
+        *collect_submodules("chromadb"),
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -153,25 +167,18 @@ backend = Analysis(
     noarchive=False,
 )
 
-cli = Analysis(
-    [str(SRC / "tauri" / "cli_entry.py")],
-    pathex=[str(REPO_ROOT), str(REPO_ROOT / "src")],
-    binaries=[],
-    datas=datas,
-    hiddenimports=hiddenimports,
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[],
-    noarchive=False,
-)
+pyz = PYZ(a.pure)
 
-backend_pyz = PYZ(backend.pure)
-cli_pyz = PYZ(cli.pure)
+def script_entry(file_name):
+    for item in a.scripts:
+        if Path(item[1]).name == file_name:
+            return [item]
+    raise SystemExit(f"script entry not found: {file_name}")
+
 
 backend_exe = EXE(
-    backend_pyz,
-    backend.scripts,
+    pyz,
+    script_entry("entry.py"),
     [],
     name="qwenpaw-backend",
     debug=False,
@@ -188,8 +195,8 @@ backend_exe = EXE(
 )
 
 cli_exe = EXE(
-    cli_pyz,
-    cli.scripts,
+    pyz,
+    script_entry("cli_entry.py"),
     [],
     name="qwenpaw",
     debug=False,
@@ -207,10 +214,8 @@ cli_exe = EXE(
 coll = COLLECT(
     backend_exe,
     cli_exe,
-    backend.binaries,
-    backend.datas,
-    cli.binaries,
-    cli.datas,
+    a.binaries,
+    a.datas,
     strip=False,
     upx=False,
     name="qwenpaw-backend",

@@ -49,12 +49,22 @@ class _FakeModel(ChatModelBase):
         raise_exc: Exception | None = None,
         streaming: bool = True,
     ) -> None:
-        super().__init__(model_name=name, stream=streaming)
+        # agentscope 2.0 ChatModelBase takes credential/model/parameters.
+        super().__init__(
+            credential=None,
+            model=name,
+            parameters=ChatModelBase.Parameters(),
+            stream=streaming,
+        )
         self._chunks = chunks or []
         self._raise_refusal = raise_refusal
         self._raise_exc = raise_exc
         self._streaming = streaming
         self.calls = 0
+
+    @property
+    def model_name(self) -> str:
+        return self.model
 
     async def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self.calls += 1
@@ -308,8 +318,17 @@ class _CapturingModel(ChatModelBase):
     """Records the messages payload it was called with."""
 
     def __init__(self) -> None:
-        super().__init__(model_name="claude-fable-5", stream=False)
+        super().__init__(
+            credential=None,
+            model="claude-fable-5",
+            parameters=ChatModelBase.Parameters(),
+            stream=False,
+        )
         self.seen: list[Any] = []
+
+    @property
+    def model_name(self) -> str:
+        return self.model
 
     async def __call__(self, *args: Any, **kwargs: Any) -> Any:
         self.seen.append(args[0] if args else kwargs.get("messages"))

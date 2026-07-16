@@ -2,11 +2,18 @@
 """Tests for the v2.1 snapshot-based decision path.
 
 The decision step now mirrors the action step's session-snapshot
-pattern: a transient ReActAgent runs with the main agent's
-``sys_prompt`` + ``name`` and a snapshot of the chat's persisted
+pattern: a transient 2.0 ``agentscope.agent.Agent`` runs with the main
+agent's ``sys_prompt`` + ``name`` and a snapshot of the chat's persisted
 memory.  Persona / past exchanges arrive through memory instead of a
 text-rendered prompt slot, which was emitting ``agent_name="Default"``
 when ``load_agent_config`` returned the fallback.
+
+2.0 port note: agentscope 2.0 dropped ``ReActAgent`` (and its
+``memory`` / ``max_iters`` constructor kwargs).  Transient agents are
+now built with ``Agent`` + ``ReActConfig(max_iters=...)`` and seeded
+with the snapshot via ``agent.state.context`` after construction — so
+these tests monkeypatch ``listen_responder.Agent`` and assert on
+``system_prompt`` / ``react_config`` / injected ``state.context``.
 
 These tests verify the snapshot branch directly, without going through
 the bare-agent fallback that legacy callers still hit.
@@ -52,6 +59,8 @@ async def test_ask_with_workspace_uses_main_agent_persona(monkeypatch):
     """When ``workspace.agent`` exists, the decision sub-agent must be
     built with main_agent.name and main_agent.sys_prompt — NOT with the
     load_agent_config fallback that gave us 'Default'."""
+    from agentscope.message import Msg, TextBlock
+    from agentscope.state import AgentState
 
     main_agent = SimpleNamespace(
         name="範例",  # 範例 (BotA1) – verifying CJK passes through
@@ -59,16 +68,34 @@ async def test_ask_with_workspace_uses_main_agent_persona(monkeypatch):
             "You are 範例, a peer in this chat. You speak with warmth."
         ),
     )
+    # Non-empty snapshot so we can assert it reaches the sub-agent's 2.0
+    # ``state.context`` (the replacement for the 1.x ``memory`` kwarg).
+    snap = AgentState(
+        context=[
+            Msg(
+                name="user",
+                role="user",
+                content=[TextBlock(type="text", text="past question")],
+            ),
+        ],
+    ).model_dump(mode="json")
     workspace = SimpleNamespace(
         agent=main_agent,
-        runner=SimpleNamespace(session=_FakeSessionService()),
+        runner=SimpleNamespace(
+            session=_FakeSessionService({"agent": {"state": snap}}),
+        ),
     )
 
     captured: dict[str, Any] = {}
+    built: list[Any] = []
 
-    class _CapturingReActAgent:
+    class _CapturingAgent:
         def __init__(self, **kwargs):
             captured.update(kwargs)
+            # 2.0 ``Agent`` seeds its conversation post-construction via
+            # ``agent.state.context`` (see ``_inject_context``).
+            self.state = SimpleNamespace(context=[], summary="")
+            built.append(self)
 
         async def reply(self, msg):
             class _Resp:
@@ -79,8 +106,8 @@ async def test_ask_with_workspace_uses_main_agent_persona(monkeypatch):
 
     monkeypatch.setattr(
         listen_responder,
-        "ReActAgent",
-        _CapturingReActAgent,
+        "Agent",
+        _CapturingAgent,
     )
     # Avoid real model creation.
     monkeypatch.setattr(
@@ -97,16 +124,20 @@ async def test_ask_with_workspace_uses_main_agent_persona(monkeypatch):
     assert raw == "PASS"
     # Main agent's name and sys_prompt reached the sub-agent.
     assert captured["name"] == "範例"
-    assert "範例" in captured["sys_prompt"]
+    assert "範例" in captured["system_prompt"]
     # No tools on the decision agent.
     from agentscope.tool import Toolkit
 
     assert isinstance(captured["toolkit"], Toolkit)
-    # Memory came from the snapshot (an InMemoryMemory, even if empty).
-    from agentscope.memory import InMemoryMemory
+    # 2.0: reasoning-loop budget rides on ReActConfig, not a bare kwarg.
+    from agentscope.agent import ReActConfig
 
-    assert isinstance(captured["memory"], InMemoryMemory)
-    assert captured["max_iters"] == 1
+    assert isinstance(captured["react_config"], ReActConfig)
+    assert captured["react_config"].max_iters == 1
+    # Snapshot memory was injected onto the sub-agent's 2.0 state.context.
+    injected = built[0].state.context
+    assert len(injected) == 1
+    assert injected[0].get_text_content() == "past question"
 
 
 async def test_ask_without_workspace_uses_text_render_fallback(monkeypatch):
@@ -116,12 +147,14 @@ async def test_ask_without_workspace_uses_text_render_fallback(monkeypatch):
 
     captured: dict[str, Any] = {}
 
-    class _CapturingReActAgent:
+    class _CapturingAgent:
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
         async def reply(self, msg):
-            captured["user_msg_content"] = getattr(msg, "content", "")
+            # 2.0 ``Msg.content`` is a list of blocks; read the rendered
+            # text via the public accessor rather than the raw list.
+            captured["user_msg_content"] = msg.get_text_content()
 
             class _Resp:
                 def get_text_content(self):
@@ -131,8 +164,8 @@ async def test_ask_without_workspace_uses_text_render_fallback(monkeypatch):
 
     monkeypatch.setattr(
         listen_responder,
-        "ReActAgent",
-        _CapturingReActAgent,
+        "Agent",
+        _CapturingAgent,
     )
     monkeypatch.setattr(
         listen_responder,
@@ -154,8 +187,9 @@ async def test_ask_without_workspace_uses_text_render_fallback(monkeypatch):
     assert raw == "CHIME"
     # Fallback uses ListenDecider name + generic sys_prompt.
     assert captured["name"] == "ListenDecider"
-    # No memory in fallback (decision step is bare).
-    assert captured["memory"] is None
+    # 2.0: the bare decision Agent takes no ``memory`` constructor kwarg
+    # (the fallback path injects nothing — it's memory-less by design).
+    assert "memory" not in captured
     # Persona block is synthesised into the user-turn content.
     user_content = captured.get("user_msg_content", "")
     assert "StubBot" in user_content
@@ -213,9 +247,10 @@ async def test_ask_with_workspace_but_no_main_agent_falls_back_gracefully(
 
     captured: dict[str, Any] = {}
 
-    class _CapturingReActAgent:
+    class _CapturingAgent:
         def __init__(self, **kwargs):
             captured.update(kwargs)
+            self.state = SimpleNamespace(context=[], summary="")
 
         async def reply(self, msg):
             class _Resp:
@@ -226,8 +261,8 @@ async def test_ask_with_workspace_but_no_main_agent_falls_back_gracefully(
 
     monkeypatch.setattr(
         listen_responder,
-        "ReActAgent",
-        _CapturingReActAgent,
+        "Agent",
+        _CapturingAgent,
     )
     monkeypatch.setattr(
         listen_responder,
@@ -243,7 +278,7 @@ async def test_ask_with_workspace_but_no_main_agent_falls_back_gracefully(
     assert raw == "PASS"
     assert captured["name"] == "Assistant"
     # Falls back to a minimal sys_prompt rather than empty string.
-    assert "peer in a group chat" in captured["sys_prompt"].lower()
+    assert "peer in a group chat" in captured["system_prompt"].lower()
 
 
 pytestmark = pytest.mark.asyncio

@@ -44,7 +44,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.10"
+          python-version: "3.11"
 
       - name: Install dependencies
         run: pip install pyyaml requests
@@ -243,11 +243,11 @@ jobs:
             ## Docker — ${mention('docker')}
 
             \`\`\`bash
-            docker run --rm -p 7860:7860 agentscope/qwenpaw:${tag}
+            docker run --rm -p 8088:8088 agentscope/qwenpaw:${tag}
             \`\`\`
 
             - [ ] Image pulled successfully
-            - [ ] Container starts, \`http://localhost:7860\` reachable
+            - [ ] Container starts, \`http://localhost:8088\` reachable
             - [ ] Model configured (API key + model saved without error)
             - [ ] Basic chat works (message sent, normal reply received)
 

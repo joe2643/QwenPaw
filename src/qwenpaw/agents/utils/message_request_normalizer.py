@@ -10,8 +10,9 @@ stored conversation state.
 from __future__ import annotations
 
 from copy import deepcopy
+from typing import Any
 
-from agentscope.message import Msg
+from agentscope.message import Msg, TextBlock
 
 from ...constant import MEDIA_UNSUPPORTED_PLACEHOLDER
 from .tool_message_utils import _sanitize_tool_messages
@@ -32,7 +33,14 @@ from .tool_message_utils import _sanitize_tool_messages
 # so the agent can still reason about "there is a video at X" and
 # call other tools (ffmpeg frames + view_image, transcribe) against
 # the same file.
+#
+# ``file`` is included in the set below so the OpenAI/Anthropic strip
+# path matches the model-rejection fallback in QwenPawAgent.  Note:
+# ``model_factory._fixup_media_list`` converts ``file`` blocks to text
+# placeholders rather than stripping them — that path preserves
+# user-facing history; this one prepares retryable requests.
 _MEDIA_BLOCK_TYPES = {"image", "audio", "video", "file"}
+_MEDIA_MIME_PREFIXES = ("image/", "audio/", "video/")
 
 # Fields that are provider-specific and should not leak across families.
 # Gemini: extra_content carries thought_signature.
@@ -71,12 +79,21 @@ def _clean_provider_specific_fields(
         if not isinstance(msg.content, list):
             continue
         for block in msg.content:
-            if not isinstance(block, dict):
-                continue
-            if block.get("type") != "tool_use":
+            btype = (
+                block.get("type")
+                if isinstance(block, dict)
+                else getattr(block, "type", None)
+            )
+            if btype not in ("tool_use", "tool_call"):
                 continue
             for field in strip_fields:
-                block.pop(field, None)
+                if isinstance(block, dict):
+                    block.pop(field, None)
+                elif hasattr(block, field):
+                    try:
+                        delattr(block, field)
+                    except (AttributeError, ValueError):
+                        pass
 
 
 def _strip_unsigned_thinking_for_anthropic(msgs: list[Msg]) -> None:
@@ -90,20 +107,28 @@ def _strip_unsigned_thinking_for_anthropic(msgs: list[Msg]) -> None:
     for msg in msgs:
         if not isinstance(msg.content, list):
             continue
-        msg.content = [
-            block
-            for block in msg.content
-            if not (
-                isinstance(block, dict)
-                and block.get("type") == "thinking"
-                and not block.get("signature")
+
+        def _is_unsigned_thinking(block: Any) -> bool:
+            btype = (
+                block.get("type")
+                if isinstance(block, dict)
+                else getattr(block, "type", None)
             )
-        ]
+            if btype != "thinking":
+                return False
+            sig = (
+                block.get("signature")
+                if isinstance(block, dict)
+                else getattr(block, "signature", None)
+            )
+            return not sig
+
+        msg.content = [b for b in msg.content if not _is_unsigned_thinking(b)]
 
 
 def _clone_msg(msg: Msg) -> Msg:
     """Return a deep copy of an AgentScope message."""
-    return Msg.from_dict(deepcopy(msg.to_dict()))
+    return Msg.model_validate(deepcopy(msg.model_dump(mode="json")))
 
 
 def _clone_messages(msgs: list[Msg]) -> list[Msg]:
@@ -111,11 +136,74 @@ def _clone_messages(msgs: list[Msg]) -> list[Msg]:
     return [_clone_msg(msg) for msg in msgs]
 
 
-def _extract_media_path(block: dict) -> str | None:
+def _is_media_block(block: Any) -> bool:
+    """Check if a block is a media block (dict or Pydantic DataBlock)."""
+    if isinstance(block, dict):
+        return block.get("type") in _MEDIA_BLOCK_TYPES
+    btype = getattr(block, "type", None)
+    if btype in _MEDIA_BLOCK_TYPES:
+        return True
+    # 2.0 DataBlock: type="data", media type in source.media_type
+    if btype == "data":
+        source = getattr(block, "source", None)
+        mt = getattr(source, "media_type", "") or ""
+        return mt.startswith(_MEDIA_MIME_PREFIXES)
+    return False
+
+
+def _block_type(block: Any) -> Any:
+    """Return a block's ``type`` for dict or Pydantic-object blocks."""
+    if isinstance(block, dict):
+        return block.get("type")
+    return getattr(block, "type", None)
+
+
+def _media_kind(block: Any) -> str | None:
+    """Resolve a block to its logical media kind — ``"image"`` /
+    ``"video"`` / ``"audio"`` / ``"file"`` — or ``None`` for non-media.
+
+    2.0 ``DataBlock``s carry ``type="data"`` with the real media type in
+    ``source.media_type``.  The legacy strip decision keyed on
+    ``block.type`` being ``image`` / ``video`` / ``audio`` never fired for
+    them, so a video could reach a vision-only endpoint unstripped (the
+    Claude OAuth 413 this module guards against).  Resolve ``data`` blocks
+    to the kind the strip decision needs.
+    """
+    btype = _block_type(block)
+    if btype in _MEDIA_BLOCK_TYPES:
+        return btype
+    if btype == "data":
+        source = (
+            block.get("source")
+            if isinstance(block, dict)
+            else getattr(block, "source", None)
+        )
+        media_type = (
+            source.get("media_type")
+            if isinstance(source, dict)
+            else getattr(source, "media_type", None)
+        ) or ""
+        if media_type.startswith("image/"):
+            return "image"
+        if media_type.startswith("video/"):
+            return "video"
+        if media_type.startswith("audio/"):
+            return "audio"
+    return None
+
+
+def _extract_media_path(block: Any) -> str | None:
     """Best-effort recovery of the file path / URL a media block
     refers to, so the path-preserving placeholder can keep pointing
     the agent at the file it just lost.
     """
+    if not isinstance(block, dict):
+        # 2.0 object block: coerce to a plain dict so the dict-based
+        # source/url lookups below apply uniformly.
+        dump = getattr(block, "model_dump", None)
+        block = dump(mode="json") if callable(dump) else {}
+        if not isinstance(block, dict):
+            return None
     source = block.get("source")
     if isinstance(source, dict):
         # Prefer durable local paths over signed/remote URLs.  Chat-log
@@ -143,7 +231,10 @@ def _extract_media_path(block: dict) -> str | None:
     return None
 
 
-def _path_preserving_placeholder(block_type: str, path: str | None) -> dict:
+def _path_preserving_placeholder(
+    block_type: str,
+    path: str | None,
+) -> TextBlock:
     """Text block that replaces a stripped media block because the
     current target model cannot decode that media type.  Includes
     the original path when we could recover one — the agent can
@@ -159,9 +250,9 @@ def _path_preserving_placeholder(block_type: str, path: str | None) -> dict:
     and lets any actual description in adjacent blocks win.
     """
     if path:
-        return {
-            "type": "text",
-            "text": (
+        return TextBlock(
+            type="text",
+            text=(
                 f"[Note: raw {block_type} file at {path} isn't inlined "
                 f"in this turn — the current model doesn't decode "
                 f"{block_type} directly.  If another block carries a "
@@ -169,11 +260,14 @@ def _path_preserving_placeholder(block_type: str, path: str | None) -> dict:
                 f"itself is still at the path and can be reopened with "
                 f"a compatible tool / fallback model.]"
             ),
-        }
-    return {"type": "text", "text": MEDIA_UNSUPPORTED_PLACEHOLDER}
+        )
+    return TextBlock(type="text", text=MEDIA_UNSUPPORTED_PLACEHOLDER)
 
 
-def _historical_media_placeholder(block_type: str, path: str | None) -> dict:
+def _historical_media_placeholder(
+    block_type: str,
+    path: str | None,
+) -> TextBlock:
     """Text block replacing a media block from a previous conversation
     turn.  Unlike ``_path_preserving_placeholder`` this is **not** a
     capability downgrade: even image-capable models should not receive
@@ -185,23 +279,23 @@ def _historical_media_placeholder(block_type: str, path: str | None) -> dict:
     """
     label = "media file" if block_type == "file" else f"{block_type} file"
     if path:
-        return {
-            "type": "text",
-            "text": (
+        return TextBlock(
+            type="text",
+            text=(
                 f"[Note: historical raw {label} is available "
                 f"at {path}, but it is not re-inlined in this request "
                 f"to avoid replaying old media. Reopen that path with "
                 f"a compatible tool if the current user explicitly asks "
                 f"about it.]"
             ),
-        }
-    return {
-        "type": "text",
-        "text": (
+        )
+    return TextBlock(
+        type="text",
+        text=(
             f"[Note: historical raw {block_type} content was present "
             f"in session history but is not re-inlined in this request.]"
         ),
-    }
+    )
 
 
 def _iter_text_fragments(value) -> list[str]:
@@ -327,8 +421,8 @@ def _replace_media_in_tool_result_output(
     new_output: list = []
     replaced = 0
     for item in output:
-        if isinstance(item, dict) and item.get("type") in _MEDIA_BLOCK_TYPES:
-            block_type = item["type"]
+        block_type = _media_kind(item) if _is_media_block(item) else None
+        if block_type:
             if historical:
                 new_output.append(
                     _historical_media_placeholder(
@@ -375,10 +469,10 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
         new_content: list = []
         replaced_this_message = 0
         for block in msg.content:
-            if isinstance(block, dict) and block.get("type") in _MEDIA_BLOCK_TYPES:
+            if _is_media_block(block):
                 new_content.append(
                     _historical_media_placeholder(
-                        block["type"],
+                        _media_kind(block),
                         _extract_media_path(block),
                     ),
                 )
@@ -386,17 +480,21 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
                 replaced_this_message += 1
                 continue
 
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_result"
-                and isinstance(block.get("output"), list)
-            ):
+            output = (
+                block.get("output")
+                if isinstance(block, dict)
+                else getattr(block, "output", None)
+            )
+            if _block_type(block) == "tool_result" and isinstance(output, list):
                 new_output, replaced = _replace_media_in_tool_result_output(
-                    block["output"],
+                    output,
                     historical=True,
                 )
                 if replaced:
-                    block["output"] = new_output
+                    if isinstance(block, dict):
+                        block["output"] = new_output
+                    else:
+                        block.output = new_output
                     total_replaced += replaced
                     replaced_this_message += replaced
 
@@ -404,14 +502,14 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
 
         if not new_content and replaced_this_message > 0:
             new_content.append(
-                {
-                    "type": "text",
-                    "text": (
+                TextBlock(
+                    type="text",
+                    text=(
                         "[Note: historical raw media content was present "
                         "in session history but is not re-inlined in this "
                         "request.]"
                     ),
-                },
+                ),
             )
 
         msg.content = new_content
@@ -442,44 +540,90 @@ def _strip_media_blocks_in_place(
         new_content = []
         stripped_this_message = 0
         for block in msg.content:
-            if (
-                isinstance(block, dict)
-                and block.get("type") in _MEDIA_BLOCK_TYPES
-                and _should_strip(block["type"], support)
-            ):
-                path = _extract_media_path(block)
-                new_content.append(
-                    _path_preserving_placeholder(block["type"], path),
-                )
-                total_stripped += 1
-                stripped_this_message += 1
-                continue
+            if _is_media_block(block):
+                block_type = _media_kind(block)
+                if block_type and _should_strip(block_type, support):
+                    path = _extract_media_path(block)
+                    new_content.append(
+                        _path_preserving_placeholder(block_type, path),
+                    )
+                    total_stripped += 1
+                    stripped_this_message += 1
+                    continue
 
-            if (
-                isinstance(block, dict)
-                and block.get("type") == "tool_result"
-                and isinstance(block.get("output"), list)
-            ):
+            # Handle tool_result with nested media (dict or object block).
+            btype = _block_type(block)
+            output = (
+                block.get("output")
+                if isinstance(block, dict)
+                else getattr(block, "output", None)
+            )
+            if btype == "tool_result" and isinstance(output, list):
                 new_output, local_stripped = _replace_media_in_tool_result_output(
-                    block["output"],
+                    output,
                     historical=False,
                     support=support,
                 )
                 total_stripped += local_stripped
                 stripped_this_message += local_stripped
                 if local_stripped:
-                    block["output"] = new_output
+                    if isinstance(block, dict):
+                        block["output"] = new_output
+                    else:
+                        block.output = new_output
 
             new_content.append(block)
 
         if not new_content and stripped_this_message > 0:
             new_content.append(
-                {"type": "text", "text": MEDIA_UNSUPPORTED_PLACEHOLDER},
+                TextBlock(type="text", text=MEDIA_UNSUPPORTED_PLACEHOLDER),
             )
 
         msg.content = new_content
 
     return total_stripped
+
+
+def _collapse_consecutive_user_messages(msgs: list[Msg]) -> list[Msg]:
+    """Merge runs of consecutive ``user`` messages into a single message.
+
+    Why this exists: virtually every LLM API (Anthropic, OpenAI, DashScope's
+    anthropic-compat, ...) requires strict ``user``/``assistant``
+    alternation.  CoPaw's state can drift into broken shapes when a prior
+    reply failed mid-stream (the user input was already appended to
+    ``state.context`` but no assistant message followed); the next user
+    message then sits next to the orphan, and the request 400s with
+    ``"Request body format invalid"``.
+
+    Strategy: for any run of ``N`` consecutive user messages, concat their
+    text-block content into the first one and drop the rest.  Non-text
+    blocks (images, etc.) on the later messages are preserved.  We **do
+    not** drop information — duplicate "hello" runs become a single
+    multi-line "hello\\nhello..." which is ugly but unblocks the chat
+    instead of failing it.
+
+    Only ``user`` is collapsed; assistant message runs are rarer and
+    usually meaningful (different tool-call rounds), so they're left
+    alone — if the API really rejects them, that surfaces a different
+    upstream bug worth seeing.
+    """
+    if not msgs:
+        return msgs
+
+    collapsed: list[Msg] = []
+    for msg in msgs:
+        if collapsed and msg.role == "user" and collapsed[-1].role == "user":
+            prev = collapsed[-1]
+            prev_content = (
+                list(prev.content) if isinstance(prev.content, list) else []
+            )
+            this_content = (
+                list(msg.content) if isinstance(msg.content, list) else []
+            )
+            prev.content = prev_content + this_content
+        else:
+            collapsed.append(msg)
+    return collapsed
 
 
 def normalize_messages_for_model_request(
@@ -515,6 +659,7 @@ def normalize_messages_for_model_request(
     # that raw_input (and other provider artefacts) are stripped only once
     # the repair has had its chance.
     normalized = _sanitize_tool_messages(normalized)
+    normalized = _collapse_consecutive_user_messages(normalized)
     _clean_provider_specific_fields(normalized, target_family)
     # Upstream: drop unsigned thinking blocks that Anthropic rejects.
     if target_family == "anthropic":

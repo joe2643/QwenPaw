@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Modal, Tooltip } from "antd";
 import { Code, FlaskConical, MessageSquare } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -6,8 +6,13 @@ import { useCodingMode, useProjectDir } from "../../stores/codingModeStore";
 import { useAgentStore } from "../../stores/agentStore";
 import { getApiUrl } from "../../api/config";
 import { buildAuthHeaders } from "../../api/authHeaders";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import ProjectSelectModal from "../ProjectSelectModal";
+import {
+  buildSessionPath,
+  getSessionIdFromPath,
+} from "../../utils/sessionRoute";
+import { useSidebarModeStore } from "../../stores/sidebarModeStore";
 import styles from "./index.module.less";
 
 const CONFIRMED_KEY = "qwenpaw-coding-mode-confirmed";
@@ -17,10 +22,14 @@ export default function CodingModeToggle() {
   const { codingMode, initialized, setCodingMode } = useCodingMode();
   const { selectedAgent } = useAgentStore();
   const navigate = useNavigate();
+  const location = useLocation();
   const { projectDir } = useProjectDir();
+  const { setMode: setSidebarMode } = useSidebarModeStore();
   const [loading, setLoading] = useState(false);
   const [showConfirm, setShowConfirm] = useState(false);
   const [showProjectSelect, setShowProjectSelect] = useState(false);
+  /** Remember sidebar mode before switching to coding, so we can restore on exit */
+  const previousSidebarModeRef = useRef<"simple" | "full" | null>(null);
 
   const activate = useCallback(async () => {
     if (loading) return;
@@ -36,13 +45,22 @@ export default function CodingModeToggle() {
         body: JSON.stringify({ enabled: true }),
       });
       setCodingMode(true);
-      navigate("/coding");
+      setSidebarMode("simple");
+      const currentSessionId = getSessionIdFromPath(location.pathname);
+      navigate(buildSessionPath("coding", currentSessionId));
     } catch {
       // Silently ignore
     } finally {
       setLoading(false);
     }
-  }, [loading, selectedAgent, setCodingMode, navigate]);
+  }, [
+    loading,
+    selectedAgent,
+    setCodingMode,
+    setSidebarMode,
+    navigate,
+    location.pathname,
+  ]);
 
   const deactivate = useCallback(async () => {
     if (loading) return;
@@ -58,13 +76,26 @@ export default function CodingModeToggle() {
         body: JSON.stringify({ enabled: false }),
       });
       setCodingMode(false);
-      navigate("/chat");
+      // Restore sidebar mode to what it was before entering coding mode
+      if (previousSidebarModeRef.current) {
+        setSidebarMode(previousSidebarModeRef.current);
+        previousSidebarModeRef.current = null;
+      }
+      const currentSessionId = getSessionIdFromPath(location.pathname);
+      navigate(buildSessionPath("chat", currentSessionId));
     } catch {
       // Silently ignore
     } finally {
       setLoading(false);
     }
-  }, [loading, selectedAgent, setCodingMode, navigate]);
+  }, [
+    loading,
+    selectedAgent,
+    setCodingMode,
+    setSidebarMode,
+    navigate,
+    location.pathname,
+  ]);
 
   const toggle = useCallback(async () => {
     if (codingMode) {
@@ -72,6 +103,8 @@ export default function CodingModeToggle() {
       await deactivate();
       return;
     }
+    // Remember current sidebar mode before switching to coding
+    previousSidebarModeRef.current = useSidebarModeStore.getState().mode;
     // First-time activation: show experimental warning
     const confirmed = localStorage.getItem(CONFIRMED_KEY);
     if (!confirmed) {

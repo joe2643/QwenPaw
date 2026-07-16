@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from agentscope_runtime.engine.schemas.agent_schemas import ContentType
+from qwenpaw.schemas import ContentType
 
 from qwenpaw.app.channels.signal.channel import (
     SignalChannel,
@@ -2078,7 +2078,7 @@ async def test_send_content_parts_routes_text_and_media_separately(
     so the image went out twice (once as regex-extracted attachment,
     once as native).  Our override sends one text msg + one media
     msg, full stop."""
-    from agentscope_runtime.engine.schemas.agent_schemas import (
+    from qwenpaw.schemas import (
         ImageContent as ImgC,
         TextContent as TxtC,
     )
@@ -2112,7 +2112,7 @@ async def test_send_content_parts_routes_text_and_media_separately(
 async def test_send_media_records_outbound_to_cache(tmp_path) -> None:
     """After send_media, a later quote-lookup keyed on the returned
     timestamp must find the embedded copy."""
-    from agentscope_runtime.engine.schemas.agent_schemas import (
+    from qwenpaw.schemas import (
         ImageContent as ImgC,
     )
 
@@ -2227,7 +2227,7 @@ async def test_outbound_image_then_inbound_quote_resolves_local_path(
     This is what was previously surfacing as 'Media: image/jpeg'
     with no path because signal-cli's quote envelope can't be
     re-downloaded for outbound parents."""
-    from agentscope_runtime.engine.schemas.agent_schemas import (
+    from qwenpaw.schemas import (
         ImageContent as ImgC,
     )
 

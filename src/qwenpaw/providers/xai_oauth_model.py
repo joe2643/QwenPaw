@@ -7,10 +7,20 @@ contract.  So unlike the Codex OAuth bridge (which translates
 chat→Responses), this wrapper only needs to inject a fresh Bearer
 token before each outbound request.
 
-We do this by subclassing :class:`OpenAIChatModelCompat`, wrapping
-``self.client.chat.completions.create`` so it ``await``-refreshes
-the OAuth token via :class:`XaiAuth` before delegating to the real
-SDK call with the freshly minted bearer.
+agentscope 2.0 rebuilds a throwaway ``openai.AsyncClient`` from
+``self.credential`` on *every* ``_call_api`` (there is no persistent
+``self.client`` on the base model anymore).  So the bearer is injected
+by overriding :meth:`_call_api`: refresh the OAuth token, rebuild
+``self.credential`` with the fresh access_token, then delegate to the
+parent — which builds its client from that credential and puts the
+real bearer on the wire.  The placeholder ``api_key`` used at
+construction never reaches the network.
+
+A persistent ``self.client`` (an ``AsyncOpenAI`` with a wrapped
+``chat.completions.create``) is still constructed so the provider's
+image/video probe and 1-token connection-check paths — which call
+``model.client.chat.completions.create`` directly, bypassing
+``_call_api`` — also get a fresh bearer per call.
 """
 
 from __future__ import annotations
@@ -18,19 +28,29 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from openai import AsyncOpenAI
+
+from agentscope.credential import OpenAICredential
+from agentscope.model import OpenAIChatModel
+
 from .openai_chat_model_compat import OpenAIChatModelCompat
 from .xai_auth import DEFAULT_XAI_BASE_URL, XaiAuth
 
 logger = logging.getLogger(__name__)
 
+# The OpenAI SDK constructor refuses an empty ``api_key``; this
+# placeholder is only ever live between construction and the first
+# call edge, at which point the real OAuth bearer is swapped in (both
+# on the persistent client and, for the agent data path, on the
+# rebuilt credential).  It never reaches the wire.
+_OAUTH_PLACEHOLDER_KEY = "oauth-placeholder"
+
 
 class XaiOAuthChatModel(OpenAIChatModelCompat):
-    """Drop-in chat model that swaps in OAuth-refreshed bearer per call.
+    """Drop-in chat model that swaps in an OAuth-refreshed bearer per call.
 
     ``auth`` owns the credential file and refresh schedule — we just
-    pull a fresh access_token off it on every call edge.  The
-    underlying ``AsyncOpenAI`` client is constructed with a placeholder
-    ``api_key`` that gets overwritten before each request.
+    pull a fresh access_token off it on every call edge.
     """
 
     def __init__(
@@ -45,18 +65,41 @@ class XaiOAuthChatModel(OpenAIChatModelCompat):
     ) -> None:
         ck = dict(client_kwargs or {})
         ck.setdefault("base_url", auth.base_url)
-        # api_key is required by the OpenAI SDK constructor.  We pass
-        # a placeholder that's immediately overwritten by ``_install``
-        # on each call edge — never reaches the wire.
+        self._effective_base_url: str = ck["base_url"]
+
+        # Map the neutral ``generate_kwargs`` dict onto agentscope 2.0's
+        # ``Parameters`` (sampling knobs) + ``extra_generate_kwargs``
+        # (everything else — reasoning_effort, disable_thinking, etc.).
+        gen = dict(generate_kwargs or {})
+        params_kwargs: dict[str, Any] = {}
+        for key in ("max_tokens", "temperature", "top_p"):
+            if key in gen:
+                value = gen.pop(key)
+                if value is not None:
+                    params_kwargs[key] = value
+
+        # A placeholder credential is required for construction; the real
+        # bearer is injected in ``_call_api`` (data path) and on the
+        # persistent client's wrapped ``create`` (probe path).
         super().__init__(
-            model_name=model_name,
+            credential=OpenAICredential(
+                api_key=_OAUTH_PLACEHOLDER_KEY,
+                base_url=self._effective_base_url,
+            ),
+            model=model_name,
+            parameters=OpenAIChatModel.Parameters(**params_kwargs),
             stream=stream,
-            api_key="oauth-placeholder",
-            stream_tool_parsing=stream_tool_parsing,
             client_kwargs=ck,
-            generate_kwargs=dict(generate_kwargs or {}),
+            extra_generate_kwargs=gen or None,
         )
         self._auth = auth
+        self._stream_tool_parsing = stream_tool_parsing
+
+        # Persistent client for the provider probe / connection-check
+        # paths that reach ``model.client.chat.completions.create``
+        # directly.  Its placeholder key is overwritten by the wrapper
+        # before every call.
+        self.client = AsyncOpenAI(api_key=_OAUTH_PLACEHOLDER_KEY, **ck)
         self._install_wrapper()
 
     def _install_wrapper(self) -> None:
@@ -71,6 +114,36 @@ class XaiOAuthChatModel(OpenAIChatModelCompat):
             return await original_create(*args, **kwargs)
 
         self.client.chat.completions.create = _wrapped  # type: ignore[method-assign]
+
+    async def _call_api(
+        self,
+        model_name: str,
+        messages: Any,
+        tools: list[dict] | None = None,
+        tool_choice: Any | None = None,
+        **generate_kwargs: Any,
+    ) -> Any:
+        """Inject a fresh OAuth bearer before delegating to the parent.
+
+        agentscope 2.0 builds a throwaway ``openai.AsyncClient`` from
+        ``self.credential`` at the top of the parent ``_call_api``
+        (synchronously, before any ``await``), so rebuilding the
+        credential here places the fresh bearer on the client that
+        actually makes the request.  We rebuild rather than mutate to
+        avoid sharing a bearer string across concurrent instances.
+        """
+        creds = await self._auth.ensure_fresh()
+        self.credential = OpenAICredential(
+            api_key=creds.access_token,
+            base_url=self._effective_base_url,
+        )
+        return await super()._call_api(
+            model_name,
+            messages,
+            tools,
+            tool_choice,
+            **generate_kwargs,
+        )
 
     @property
     def base_url(self) -> str:

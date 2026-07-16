@@ -10,7 +10,6 @@ export interface ContextCompactConfig {
   enabled: boolean;
   compact_threshold_ratio: number;
   reserve_threshold_ratio: number;
-  compact_with_thinking_block: boolean;
 }
 
 export interface ToolResultPruningConfig {
@@ -23,7 +22,10 @@ export interface ToolResultPruningConfig {
   exempt_tool_names: string[];
 }
 
+export type ContextStrategy = "native" | "scroll";
+
 export interface LightContextConfig {
+  strategy: ContextStrategy;
   dialog_path: string;
   token_count_estimate_divisor: number;
   context_compact_config: ContextCompactConfig;
@@ -33,7 +35,6 @@ export interface LightContextConfig {
 export interface AutoMemorySearchConfig {
   enabled: boolean;
   max_results: number;
-  min_score: number;
 }
 
 export interface EmbeddingModelConfig {
@@ -56,7 +57,6 @@ export interface ReMeLightMemoryConfig {
   auto_memory_search_config: AutoMemorySearchConfig;
   embedding_model_config: EmbeddingModelConfig;
   rebuild_memory_index_on_start: boolean;
-  recursive_file_watcher: boolean;
 }
 
 export interface AutoTitleConfig {
@@ -65,25 +65,42 @@ export interface AutoTitleConfig {
 }
 
 export interface ADBPGMemoryConfig {
-  host: string;
-  port: number;
-  user: string;
-  password: string;
-  dbname: string;
-  llm_model: string;
-  llm_api_key: string;
-  llm_base_url: string;
-  embedding_model: string;
-  embedding_api_key: string;
-  embedding_base_url: string;
-  embedding_dims: number;
-  api_mode: string;
-  rest_api_key: string;
   rest_base_url: string;
+  rest_api_key: string;
   memory_isolation: boolean;
   search_timeout: number;
-  pool_minconn: number;
-  pool_maxconn: number;
+  auto_memory_search_config: AutoMemorySearchConfig;
+}
+
+export interface DoomLoopStageConfig {
+  after: number;
+  action: string;
+  prompt: string;
+}
+
+export interface DoomLoopConfig {
+  enabled: boolean;
+  window_size: number;
+  similarity_threshold: number;
+  stages: DoomLoopStageConfig[];
+}
+
+export interface IterationGateConfig {
+  enabled: boolean;
+  max_iterations?: number | null;
+}
+
+export interface RubricGateConfig {
+  enabled: boolean;
+  prompt: string;
+  max_interventions: number;
+  in_loop_modes: boolean;
+}
+
+export interface LoopConfig {
+  iteration?: IterationGateConfig;
+  doom_loop: DoomLoopConfig;
+  rubric?: RubricGateConfig;
 }
 
 export interface AgentsRunningConfig {
@@ -92,6 +109,7 @@ export interface AgentsRunningConfig {
   allow_cross_channel_signal_tools: boolean;
   same_session_mode: "parallel" | "steer";
   same_session_parallel_max_runs: number;
+  loop: LoopConfig;
   shell_command_timeout: number;
   shell_command_executable: string;
   llm_retry_enabled: boolean;

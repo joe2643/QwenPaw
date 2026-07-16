@@ -43,7 +43,7 @@ from qwenpaw.app.channels.whatsapp import channel as _wa_mod
 _wa_mod.NEONIZE_AVAILABLE = True
 _wa_mod.NewAClient = MagicMock
 
-from agentscope_runtime.engine.schemas.agent_schemas import (
+from qwenpaw.schemas import (
     TextContent,
     ImageContent,
     AudioContent,

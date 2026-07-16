@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from qwenpaw.app.mcp.stateful_client import (
+from qwenpaw.drivers.handlers.mcp_stateful_client import (
     HttpStatefulClient,
     StdIOStatefulClient,
 )
@@ -222,51 +222,12 @@ async def test_arguments_preserved_through_wrapper() -> None:
     assert sess.last_call["arguments"] == {"foo": 1, "bar": "baz"}
 
 
-# ---------------------------------------------------------------- #
-# get_callable_function plumbs the timeout into MCPToolFunction    #
-# ---------------------------------------------------------------- #
-
-
-class _MinimalTool:
-    """Duck-type stand-in for ``mcp.types.Tool`` — MCPToolFunction
-    only needs ``name``, ``description``, ``inputSchema``."""
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-        self.description = ""
-        self.inputSchema = {"type": "object", "properties": {}}
-
-
-@pytest.mark.asyncio
-async def test_get_callable_function_propagates_configured_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Toolkit.register_mcp_client calls ``get_callable_function``
-    with ``execution_timeout=None``; our override must substitute
-    the configured value so the returned ``MCPToolFunction``'s
-    ``self.timeout`` is set.  Without this, agentscope-registered
-    tools bypass the timeout entirely.
-    """
-    sess = _HangingSession()
-    client = _connected_client(sess, timeout=12.0)
-    # Pretend we've already listed tools.
-    client._cached_tools = [_MinimalTool("ping")]  # type: ignore[attr-defined]
-
-    # Helper: agentscope stores ``timeout`` as either a float or a
-    # ``timedelta`` depending on version; normalise for the assert.
-    def _secs(t: Any) -> float:
-        if hasattr(t, "total_seconds"):
-            return t.total_seconds()
-        return float(t)
-
-    # Call the override with no explicit timeout (Toolkit's code path).
-    fn = await client.get_callable_function("ping", wrap_tool_result=True)
-    assert _secs(fn.timeout) == 12.0
-
-    # Explicit override at call-site still wins.
-    fn2 = await client.get_callable_function(
-        "ping",
-        wrap_tool_result=True,
-        execution_timeout=3.0,
-    )
-    assert _secs(fn2.timeout) == 3.0
+# NOTE: The former
+# ``test_get_callable_function_propagates_configured_timeout`` was removed
+# in the agentscope-2.0 port. 1.x overrode ``get_callable_function`` to
+# stamp the configured timeout onto a returned ``MCPToolFunction``. 2.0
+# changed the toolkit tool-registration API — neither
+# ``get_callable_function`` nor ``MCPToolFunction`` exists on the stateful
+# clients any more. The kept timeout support now lives entirely on
+# ``call_tool`` (forwarded as ``read_timeout_seconds``), which the tests
+# above already cover.

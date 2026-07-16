@@ -3,9 +3,11 @@
 
 These tests cover the pure helpers — tool-name prefix transform,
 identity-preamble injection, haiku kwarg stripping — plus the subclass
-MRO resolution that CoPaw's ``model_factory`` depends on.  We stay
-away from exercising a real ``client.messages.create`` call here; the
-live OAuth round-trip is already covered by the smoke test in
+MRO resolution that CoPaw's ``model_factory`` depends on, and an
+end-to-end ``_call_api`` round-trip against a stubbed anthropic client
+(the agentscope-2.0 wire path: outbound tool-name prefix + identity
+injection + bearer refresh, inbound tool-name strip).  The *live* OAuth
+round-trip against Anthropic is covered by the smoke test in
 ``claude_auth.py``'s ``_smoke``.
 """
 
@@ -13,8 +15,11 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
+
+from agentscope.message import Msg, TextBlock, ToolCallBlock
 
 from qwenpaw.providers.anthropic_provider import (
     ClaudeOAuthChatModel,
@@ -27,6 +32,7 @@ from qwenpaw.providers.anthropic_provider import (
     _mark_messages_cache,
     _prefix_tool_name,
     _read_cache_into_buf,
+    _recover_text_tool_calls_inplace,
     _record_tool_name_mapping,
     _rewrite_history_tool_names_outbound,
     _strip_haiku_incompatible_kwargs,
@@ -326,10 +332,20 @@ class TestStripHaikuIncompatibleKwargs:
 
 
 class TestFormatterMROResolution:
-    def test_subclass_inherits_anthropic_formatter(self):
-        # Without the MRO fix, the dict ``.get`` returns OpenAI default
-        # for any AnthropicChatModel subclass — which silently broke
-        # tool-calling agents under claude-oauth.
+    def test_subclass_resolves_to_anthropic_formatter(self):
+        # agentscope 2.0 dropped the class→formatter map that
+        # ``_get_formatter_for_chat_model`` walked; ``model_factory`` now
+        # derives the request formatter from the *instance's*
+        # ``model.formatter`` (each model sets its native formatter in
+        # ``__init__``) via ``_create_formatter_instance``, then wraps it
+        # with file-block support.  The load-bearing property is
+        # unchanged: an Anthropic-family model must resolve to an
+        # Anthropic-wire formatter, never the OpenAI default, or
+        # tool-calling agents under claude-oauth silently break.
+        from agentscope.credential import (
+            AnthropicCredential,
+            OpenAICredential,
+        )
         from agentscope.model import (
             AnthropicChatModel,
             OpenAIChatModel,
@@ -340,23 +356,33 @@ class TestFormatterMROResolution:
         )
 
         from qwenpaw.agents.model_factory import (
-            _get_formatter_for_chat_model,
+            _create_formatter_instance,
         )
 
-        assert (
-            _get_formatter_for_chat_model(OpenAIChatModel)
-            is OpenAIChatFormatter
+        # ClaudeOAuthChatModel subclasses AnthropicChatModel and does not
+        # override the formatter, so its instances inherit the Anthropic
+        # formatter default — the structural guarantee behind the fix.
+        assert issubclass(ClaudeOAuthChatModel, AnthropicChatModel)
+        assert "formatter" not in ClaudeOAuthChatModel.__dict__
+
+        openai_model = OpenAIChatModel(
+            credential=OpenAICredential(api_key="unused"),
+            model="gpt-4.1",
         )
-        assert (
-            _get_formatter_for_chat_model(AnthropicChatModel)
-            is AnthropicChatFormatter
+        anthropic_model = AnthropicChatModel(
+            credential=AnthropicCredential(api_key="unused"),
+            model="claude-opus-4-8",
         )
-        # The load-bearing assertion — without the MRO walk this
-        # would return OpenAIChatFormatter and break message shape.
-        assert (
-            _get_formatter_for_chat_model(ClaudeOAuthChatModel)
-            is AnthropicChatFormatter
-        )
+        # The wrapped formatter subclasses its native base, so isinstance
+        # discriminates the wire family (and NOT the other family).
+        openai_fmt = _create_formatter_instance(openai_model)
+        anthropic_fmt = _create_formatter_instance(anthropic_model)
+        assert isinstance(openai_fmt, OpenAIChatFormatter)
+        assert not isinstance(openai_fmt, AnthropicChatFormatter)
+        # The load-bearing assertion — an Anthropic-family model must
+        # resolve to the Anthropic wire formatter, not the OpenAI default.
+        assert isinstance(anthropic_fmt, AnthropicChatFormatter)
+        assert not isinstance(anthropic_fmt, OpenAIChatFormatter)
 
 
 # ---------------------------------------------------------------- #
@@ -634,3 +660,226 @@ def test_mcp_prefix_value():
     # adapter (openclaw, opencode-claude-auth) uses is ``mcp_`` +
     # upper-first.  Don't drift from that.
     assert MCP_TOOL_PREFIX == "mcp_"
+
+
+# ---------------------------------------------------------------- #
+# agentscope-2.0 pydantic response blocks (not 1.x wire dicts)     #
+# ---------------------------------------------------------------- #
+
+
+class TestStripPydanticBlocks:
+    """The live 2.0 response path carries pydantic ``ToolCallBlock``
+    objects (``type == "tool_call"``, attribute access), not the 1.x
+    wire dicts the other tests use.  The strip pass must handle them."""
+
+    def test_strips_prefix_off_2_0_tool_call_block(self):
+        reverse = {"mcp_Edit": "Edit"}
+        resp = SimpleNamespace(
+            content=[
+                TextBlock(text="ok"),
+                ToolCallBlock(id="1", name="mcp_Bash", input="{}"),
+                ToolCallBlock(id="2", name="mcp_Edit", input="{}"),
+            ],
+        )
+        _strip_tool_use_names_inplace(resp, reverse)
+        names = [b.name for b in resp.content if b.type == "tool_call"]
+        # mcp_Bash → bash (heuristic); mcp_Edit → Edit (reverse map).
+        assert names == ["bash", "Edit"]
+
+    def test_recover_short_circuits_on_native_2_0_tool_call(self):
+        # A native pydantic ``tool_call`` block means the model produced
+        # a structured call — recovery must not touch content (no
+        # double-dispatch, no crash on attribute-access blocks).
+        original = [
+            TextBlock(text="<invoke>ignored</invoke>"),
+            ToolCallBlock(id="1", name="bash", input="{}"),
+        ]
+        resp = SimpleNamespace(content=list(original))
+        _recover_text_tool_calls_inplace(resp)
+        assert resp.content == original
+
+
+# ---------------------------------------------------------------- #
+# End-to-end _call_api round-trip against a stubbed anthropic client #
+# ---------------------------------------------------------------- #
+
+
+class _FakeCreds:
+    access_token = "fresh-token-xyz"
+
+
+class _FakeAuth:
+    """Minimal ``ClaudeAuth`` stand-in."""
+
+    def __init__(self) -> None:
+        self.ensure_fresh_calls = 0
+
+    async def ensure_fresh(self) -> "_FakeCreds":
+        self.ensure_fresh_calls += 1
+        return _FakeCreds()
+
+    def default_headers(self) -> dict:
+        return {}
+
+
+def _build_oauth_model(
+    create_mock: AsyncMock,
+    stream: bool,
+) -> ClaudeOAuthChatModel:
+    """Construct a ``ClaudeOAuthChatModel`` whose underlying anthropic
+    client is a mock, so ``_install_wrappers`` wraps ``create_mock`` and
+    ``_call_api`` dispatches through it without touching the network."""
+    fake_auth = _FakeAuth()
+    with patch("anthropic.AsyncAnthropic") as MockClient:
+        inst = MockClient.return_value
+        inst.messages.create = create_mock
+        model = ClaudeOAuthChatModel(
+            auth=fake_auth,
+            identity=CLAUDE_CODE_IDENTITY,
+            model_name="claude-opus-4-8",
+            api_key=None,
+            stream=stream,
+            generate_kwargs={"max_tokens": 1024},
+            client_kwargs={
+                "auth_token": "seed",
+                "base_url": "https://api.anthropic.com",
+            },
+        )
+    model._fake_auth = fake_auth  # type: ignore[attr-defined]
+    return model
+
+
+def _fake_tool_use_message() -> SimpleNamespace:
+    """Anthropic SDK ``Message`` shape with one *prefixed* tool_use block
+    (the server echoes back whatever wire name we sent)."""
+    return SimpleNamespace(
+        id="msg_1",
+        model="claude-opus-4-8",
+        stop_reason="tool_use",
+        content=[
+            SimpleNamespace(
+                type="tool_use",
+                id="t1",
+                name="mcp_Bash",
+                input={"cmd": "ls"},
+            ),
+        ],
+        usage=SimpleNamespace(
+            input_tokens=10,
+            output_tokens=5,
+            cache_creation_input_tokens=0,
+            cache_read_input_tokens=0,
+        ),
+    )
+
+
+_TOOLS = [
+    {
+        "function": {
+            "name": "bash",
+            "description": "run a shell command",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_call_api_non_stream_round_trip():
+    create_mock = AsyncMock(return_value=_fake_tool_use_message())
+    model = _build_oauth_model(create_mock, stream=False)
+
+    user = Msg(name="user", content=[TextBlock(text="list files")], role="user")
+    resp = await model._call_api(
+        "claude-opus-4-8",
+        [user],
+        tools=_TOOLS,
+        tool_choice=None,
+    )
+
+    # --- outbound leg ------------------------------------------------
+    assert create_mock.await_count == 1
+    sent = create_mock.await_args.kwargs
+    # Tool schema name prefixed for the OAuth billing validator.
+    assert sent["tools"][0]["name"] == "mcp_Bash"
+    assert sent["max_tokens"] == 1024
+    # Identity injected as the byte-exact first system block.
+    assert sent["system"][0]["text"] == CLAUDE_CODE_IDENTITY
+    # Fresh bearer pushed onto the live client before the call.
+    assert model.client.auth_token == "fresh-token-xyz"
+    assert model._fake_auth.ensure_fresh_calls == 1  # type: ignore[attr-defined]
+
+    # --- inbound leg -------------------------------------------------
+    tool_calls = [b for b in resp.content if b.type == "tool_call"]
+    assert len(tool_calls) == 1
+    # Prefix stripped back to the agent-facing name.
+    assert tool_calls[0].name == "bash"
+
+
+def _fake_stream_factory():
+    async def _gen():
+        yield SimpleNamespace(
+            type="message_start",
+            message=SimpleNamespace(
+                id="msg_1",
+                model="claude-opus-4-8",
+                usage=SimpleNamespace(
+                    input_tokens=10,
+                    output_tokens=0,
+                    cache_creation_input_tokens=0,
+                    cache_read_input_tokens=0,
+                ),
+            ),
+        )
+        yield SimpleNamespace(
+            type="content_block_start",
+            index=0,
+            content_block=SimpleNamespace(
+                type="tool_use",
+                id="t1",
+                name="mcp_Bash",
+            ),
+        )
+        yield SimpleNamespace(
+            type="content_block_delta",
+            index=0,
+            delta=SimpleNamespace(
+                type="input_json_delta",
+                partial_json='{"cmd": "ls"}',
+            ),
+        )
+        yield SimpleNamespace(
+            type="message_delta",
+            usage=SimpleNamespace(output_tokens=5),
+            delta=SimpleNamespace(stop_reason="tool_use"),
+        )
+
+    return _gen()
+
+
+@pytest.mark.asyncio
+async def test_call_api_stream_round_trip_strips_prefix():
+    create_mock = AsyncMock(return_value=_fake_stream_factory())
+    model = _build_oauth_model(create_mock, stream=True)
+
+    user = Msg(name="user", content=[TextBlock(text="list files")], role="user")
+    gen = await model._call_api(
+        "claude-opus-4-8",
+        [user],
+        tools=_TOOLS,
+        tool_choice=None,
+    )
+
+    seen_names: list[str] = []
+    async for chunk in gen:
+        for block in chunk.content:
+            if getattr(block, "type", None) == "tool_call":
+                seen_names.append(block.name)
+
+    # Outbound tool schema prefixed; bearer refreshed.
+    sent = create_mock.await_args.kwargs
+    assert sent["tools"][0]["name"] == "mcp_Bash"
+    assert model.client.auth_token == "fresh-token-xyz"
+    # Every streamed tool_call name is stripped — never leaks the prefix.
+    assert seen_names, "expected at least one tool_call chunk"
+    assert all(n == "bash" for n in seen_names)

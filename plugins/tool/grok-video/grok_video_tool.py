@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Optional
 
 import httpx
-from agentscope.message import TextBlock, VideoBlock
+from agentscope.message import DataBlock, TextBlock, URLSource
 from agentscope.tool import ToolResponse
 
 from qwenpaw.constant import DEFAULT_MEDIA_DIR
@@ -357,9 +357,14 @@ async def generate_video_grok(
 
         return ToolResponse(
             content=[
-                VideoBlock(
-                    type="video",
-                    source={"type": "url", "url": str(local_path)},
+                DataBlock(
+                    source=URLSource(
+                        url=f"file://{local_path}",
+                        media_type=(
+                            mimetypes.guess_type(str(local_path))[0]
+                            or "video/mp4"
+                        ),
+                    ),
                 ),
                 TextBlock(
                     type="text",

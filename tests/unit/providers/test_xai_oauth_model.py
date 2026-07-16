@@ -172,15 +172,15 @@ class TestBearerRefresh:
         assert auth.ensure_fresh_calls == 2
 
     async def test_generate_kwargs_propagated_to_parent(self) -> None:
-        # generate_kwargs feeds the parent OpenAIChatModelCompat layer
-        # — confirm construction accepts it and the parent stashed it.
+        # generate_kwargs feeds the parent OpenAIChatModelCompat layer —
+        # confirm construction accepts it and maps the sampling knobs onto
+        # agentscope 2.0's ``Parameters`` (which is where max_tokens /
+        # temperature / top_p live in the new API).
         auth = _FakeAuth()
         model = XaiOAuthChatModel(
             auth=auth,
             model_name="grok-4",
             generate_kwargs={"temperature": 0.7, "max_tokens": 512},
         )
-        # The exact attribute name lives on the parent; just check it's
-        # reachable as a non-None value so we know construction wired it
-        # through.
-        assert getattr(model, "generate_kwargs", None) is not None
+        assert model.parameters.temperature == 0.7
+        assert model.parameters.max_tokens == 512

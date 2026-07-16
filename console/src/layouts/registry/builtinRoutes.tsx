@@ -37,7 +37,6 @@ const MemPalacePage = lazyImportWithRetry("../../pages/Settings/MemPalace");
 const AgentConfigPage = lazyImportWithRetry("../../pages/Agent/Config");
 const SkillsPage = lazyImportWithRetry("../../pages/Agent/Skills");
 const SkillPoolPage = lazyImportWithRetry("../../pages/Settings/SkillPool");
-const MarketPage = lazyImportWithRetry("../../pages/Settings/Market");
 const ToolsPage = lazyImportWithRetry("../../pages/Agent/Tools");
 const WorkspacePage = lazyImportWithRetry("../../pages/Agent/Workspace");
 const MCPPage = lazyImportWithRetry("../../pages/Agent/MCP");
@@ -85,7 +84,7 @@ function ACPRedirect() {
 export const BUILTIN_ROUTES: Route[] = [
   { id: "core.root", path: "/", component: DefaultRedirect },
   { id: "core.chat", path: "/chat/*", component: Chat },
-  { id: "core.coding", path: "/coding", component: CodingPage },
+  { id: "core.coding", path: "/coding/*", component: CodingPage },
   { id: "core.channels", path: "/channels", component: ChannelsPage },
   { id: "core.sessions", path: "/sessions", component: SessionsPage },
   { id: "core.inbox", path: "/inbox", component: InboxPage },
@@ -99,7 +98,6 @@ export const BUILTIN_ROUTES: Route[] = [
   { id: "core.mempalace", path: "/mempalace", component: MemPalacePage },
   { id: "core.skills", path: "/skills", component: SkillsPage },
   { id: "core.skill-pool", path: "/skill-pool", component: SkillPoolPage },
-  { id: "core.market", path: "/market", component: MarketPage },
   { id: "core.tools", path: "/tools", component: ToolsPage },
   { id: "core.mcp", path: "/mcp", component: MCPPage },
   { id: "core.acp", path: "/acp", component: ACPPage },

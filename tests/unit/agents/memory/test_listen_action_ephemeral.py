@@ -146,7 +146,7 @@ async def test_execute_chime_action_self_aborts_on_pass(monkeypatch):
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _FakeAgent(),
+        lambda workspace, cfg, ctx, summary="": _FakeAgent(),
     )
 
     out = await listen_responder.execute_chime_action(ws, _make_cfg())
@@ -181,7 +181,7 @@ async def test_execute_chime_action_dispatches_and_appends_on_real_reply(
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _FakeAgent(),
+        lambda workspace, cfg, ctx, summary="": _FakeAgent(),
     )
 
     out = await listen_responder.execute_chime_action(ws, _make_cfg())
@@ -189,7 +189,9 @@ async def test_execute_chime_action_dispatches_and_appends_on_real_reply(
     assert ch.sent[0][0] == "12345@g.us"
     assert ch.sent[0][1] == "邊間？我都肚餓"
     assert len(svc.update_calls) == 1
-    assert svc.update_calls[0]["key"] == "agent.memory"
+    # 2.0 persists the chat's memory under the ``agent.state`` sub-key
+    # (an ``AgentState`` dump), not the 1.x ``agent.memory`` blob.
+    assert svc.update_calls[0]["key"] == "agent.state"
 
 
 async def test_execute_chime_action_skips_append_when_dispatch_fails(
@@ -222,7 +224,7 @@ async def test_execute_chime_action_skips_append_when_dispatch_fails(
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _FakeAgent(),
+        lambda workspace, cfg, ctx, summary="": _FakeAgent(),
     )
 
     out = await listen_responder.execute_chime_action(ws, _make_cfg())
@@ -252,7 +254,7 @@ async def test_execute_chime_action_times_out(monkeypatch):
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _HangingAgent(),
+        lambda workspace, cfg, ctx, summary="": _HangingAgent(),
     )
 
     # 10s timeout (the dispatcher's minimum) is enough — we'll send
@@ -282,198 +284,51 @@ async def test_execute_chime_action_skips_when_buffer_emptied(monkeypatch):
     assert svc.update_calls == []
 
 
-async def test_maybe_compact_snapshot_runs_when_threshold_exceeded(monkeypatch):
-    """When the snapshot's token count crosses the main agent's
-    compaction threshold, ``_maybe_compact_snapshot`` must call the
-    main agent's context manager and mutate the snapshot's content +
-    summary in place.  The transient action agent has no
-    pre_reasoning hook, so this is the only compaction opportunity."""
-
-    from types import SimpleNamespace
-    from agentscope.memory import InMemoryMemory
-    from agentscope.message import Msg, TextBlock
-
-    # Build a fake snapshot with 5 turns.
-    snap = InMemoryMemory()
-    msgs = [
-        Msg(
-            name="alice",
-            role="user",
-            content=[TextBlock(type="text", text=f"msg {i}")],
-        )
-        for i in range(5)
-    ]
-    for m in msgs:
-        await snap.add(m)
-
-    # Fake context manager: _check_context picks first 3 to compact,
-    # last 2 to keep; compact_context returns a summary.
-    cm_calls: list[str] = []
-
-    class _FakeCM:
-        async def _check_context(self, messages, **kwargs):
-            cm_calls.append("check")
-            return (messages[:3], messages[3:], 1000, 200)
-
-        async def compact_context(self, messages, previous_summary="", **kw):
-            cm_calls.append("compact")
-            return {
-                "success": True,
-                "history_compact": "SUMMARY",
-                "before_tokens": 1000,
-                "after_tokens": 100,
-            }
-
-    main_agent = SimpleNamespace(
-        sys_prompt="sys",
-        context_manager=_FakeCM(),
-    )
-    ws = SimpleNamespace(agent=main_agent)
-
-    # Stub the agent_config loader + token counter to keep the test
-    # hermetic.
-    class _FakeRunning:
-        max_input_length = 100  # tight: forces compaction path
-        light_context_config = SimpleNamespace(
-            context_compact_config=SimpleNamespace(
-                compact_threshold_ratio=0.5,
-                reserve_threshold_ratio=0.2,
-                enabled=True,
-                compact_with_thinking_block=False,
-            ),
-        )
-
-    class _FakeAgentConfig:
-        running = _FakeRunning()
-
-    monkeypatch.setattr(
-        listen_responder,
-        "load_agent_config",
-        lambda agent_id: _FakeAgentConfig(),
-    )
-
-    class _FakeCounter:
-        async def count(self, messages, text=""):
-            return 10
-
-    monkeypatch.setattr(
-        "qwenpaw.agents.utils.token_counter.get_token_counter",
-        lambda cfg: _FakeCounter(),
-    )
-
-    result = await listen_responder._maybe_compact_snapshot(
-        ws,
-        _make_cfg(),
-        snap,
-    )
-    # Same object back, mutated.
-    assert result is snap
-    # Both context-manager methods were called.
-    assert cm_calls == ["check", "compact"]
-    # Content trimmed to the kept tail.
-    assert len(snap.content) == 2
-    # Summary applied to the snapshot (base InMemoryMemory exposes the
-    # underlying attribute, not the qwenpaw getter).
-    assert snap._compressed_summary == "SUMMARY"
+# NOTE: The three ``test_maybe_compact_snapshot_*`` tests that lived here
+# were DELETED in the 2.0 port.  They exercised
+# ``listen_responder._maybe_compact_snapshot``, which the port removed:
+# under agentscope 2.0 the transient action ``Agent`` compresses its own
+# context during reasoning (via ``ContextConfig``), so there is no longer
+# a separate pre-compaction step to reuse the main agent's context
+# manager.  With the internal gone there is nothing to test.
 
 
-async def test_maybe_compact_snapshot_noop_when_no_main_agent():
-    """No workspace.agent → no context manager to reuse → return the
-    snapshot untouched.  This is the unit-test / partial-workspace
-    path and must not blow up."""
-    from agentscope.memory import InMemoryMemory
+async def test_append_preserves_existing_context_and_summary():
+    """2.0 analog of the old ``_compressed_msg_ids`` tombstone-merge test.
 
-    snap = InMemoryMemory()
-    ws = SimpleNamespace(agent=None)
-    result = await listen_responder._maybe_compact_snapshot(
-        ws,
-        _make_cfg(),
-        snap,
-    )
-    assert result is snap
+    The 1.x version guarded against listen append dropping
+    qwenpaw-specific ``InMemoryMemory`` keys (``_compressed_msg_ids`` /
+    ``_compressed_msg_evicted_count``) during a merge-overlay onto the
+    ``agent.memory`` blob.  That whole mechanism is gone in 2.0: the
+    port persists an ``AgentState`` dump under ``agent.state`` and only
+    touches that sub-key, so there are no tombstones to preserve.
 
-
-async def test_maybe_compact_snapshot_swallows_check_context_error(monkeypatch):
-    """If the context manager's _check_context blows up (config drift,
-    etc.) we must NOT crash the listen tick — return the original
-    snapshot and let the action LLM call do its best."""
-
-    from agentscope.memory import InMemoryMemory
-    from agentscope.message import Msg, TextBlock
-
-    snap = InMemoryMemory()
-    await snap.add(
-        Msg(
-            name="x",
-            role="user",
-            content=[TextBlock(type="text", text="hi")],
-        ),
-    )
-
-    class _BoomCM:
-        async def _check_context(self, **kwargs):
-            raise RuntimeError("check_context blew up")
-
-    ws = SimpleNamespace(
-        agent=SimpleNamespace(sys_prompt="sys", context_manager=_BoomCM()),
-    )
-
-    class _FakeRunning:
-        max_input_length = 100
-        light_context_config = SimpleNamespace(
-            context_compact_config=SimpleNamespace(
-                compact_threshold_ratio=0.5,
-                reserve_threshold_ratio=0.2,
-                enabled=True,
-                compact_with_thinking_block=False,
-            ),
-        )
-
-    class _FakeAgentConfig:
-        running = _FakeRunning()
-
-    monkeypatch.setattr(
-        listen_responder,
-        "load_agent_config",
-        lambda agent_id: _FakeAgentConfig(),
-    )
-
-    class _FakeCounter:
-        async def count(self, messages, text=""):
-            return 10
-
-    monkeypatch.setattr(
-        "qwenpaw.agents.utils.token_counter.get_token_counter",
-        lambda cfg: _FakeCounter(),
-    )
-
-    result = await listen_responder._maybe_compact_snapshot(
-        ws,
-        _make_cfg(),
-        snap,
-    )
-    assert result is snap
-
-
-async def test_append_preserves_qwenpaw_specific_memory_keys():
-    """Regression for the 18:48-18:53 resurrection: listen append used
-    to drop ``_compressed_msg_ids`` and ``_compressed_msg_evicted_count``
-    because base ``agentscope.memory.InMemoryMemory`` doesn't know
-    those keys.  Without tombstones, a concurrent reply's pre-compact
-    baseline can resurrect 200+ compacted messages on save.
-
-    The fix: merge-overlay onto the existing agent.memory dict so any
-    qwenpaw-specific (or future) keys survive the listen write.
+    What still matters — and what this test now covers — is that the
+    append does a proper read-modify-write: the existing context +
+    summary round-trip untouched and the chime is appended as exactly
+    one new turn, never clobbering prior memory.
     """
+    from agentscope.message import Msg, TextBlock
+    from agentscope.state import AgentState
+
+    prior = [
+        Msg(
+            name="user",
+            role="user",
+            content=[TextBlock(type="text", text="earlier turn")],
+        ),
+        Msg(
+            name="assistant",
+            role="assistant",
+            content=[TextBlock(type="text", text="earlier reply")],
+        ),
+    ]
     initial_state = {
         "agent": {
-            "memory": {
-                "content": [],
-                "_compressed_summary": "summary text",
-                "_compressed_msg_ids": ["m1", "m2", "m3"],
-                "_compressed_msg_evicted_count": 4,
-                "future_unknown_key": "preserve me",
-            },
+            "state": AgentState(
+                context=prior,
+                summary="summary text",
+            ).model_dump(mode="json"),
         },
     }
     svc = _FakeSessionService(initial_state)
@@ -490,18 +345,19 @@ async def test_append_preserves_qwenpaw_specific_memory_keys():
     )
     assert ok is True
     assert len(svc.update_calls) == 1
+    assert svc.update_calls[0]["key"] == "agent.state"
     persisted = svc.update_calls[0]["value"]
 
-    # The qwenpaw-specific keys must survive the listen append, NOT
-    # be wiped by base InMemoryMemory.state_dict() which only knows
-    # about content + _compressed_summary.
-    assert persisted.get("_compressed_msg_ids") == ["m1", "m2", "m3"]
-    assert persisted.get("_compressed_msg_evicted_count") == 4
-    assert persisted.get("future_unknown_key") == "preserve me"
-    # And the agentscope-level fields land too.
-    assert persisted.get("_compressed_summary") == "summary text"
-    # content grew by exactly one (the chime).
-    assert len(persisted.get("content", [])) == 1
+    # Prior summary survives the append untouched.
+    assert persisted.get("summary") == "summary text"
+    # content grew by exactly one (the chime); prior turns preserved in
+    # order.
+    context = persisted.get("context", [])
+    assert len(context) == 3
+    assert context[0]["content"][0]["text"] == "earlier turn"
+    tagged = context[-1]["content"][0]["text"]
+    assert tagged.startswith(listen_responder._LISTEN_REPLY_MEMORY_PREFIX)
+    assert tagged.endswith("hello")
 
 
 async def test_append_re_reads_fresh_state_before_writing():
@@ -533,9 +389,14 @@ async def test_append_re_reads_fresh_state_before_writing():
 
 async def test_snapshot_returns_empty_memory_when_session_unreadable():
     """If session.json can't be read at action start, the snapshot
-    returns an empty memory instead of raising — the action still
-    runs, just without persona context.  Better than failing the tick
-    silently."""
+    returns empty context instead of raising — the action still runs,
+    just without persona context.  Better than failing the tick
+    silently.
+
+    2.0 port: ``_snapshot_session_memory`` was renamed
+    ``_snapshot_session_context`` and now returns a ``(messages,
+    summary)`` tuple (seeded onto the transient agent's
+    ``state.context``) instead of an ``InMemoryMemory`` object."""
 
     class _BoomSessionService:
         async def get_session_state_dict(self, *a, **kw):
@@ -547,13 +408,12 @@ async def test_snapshot_returns_empty_memory_when_session_unreadable():
         agent=None,
     )
 
-    memory = await listen_responder._snapshot_session_memory(
+    context_msgs, summary = await listen_responder._snapshot_session_context(
         ws,
         _make_cfg(),
     )
-    # Empty InMemoryMemory exposes get_memory() returning [].
-    msgs = await memory.get_memory()
-    assert msgs == []
+    assert context_msgs == []
+    assert summary == ""
 
 
 async def test_execute_chime_action_strips_listen_prefix_from_reply(monkeypatch):
@@ -586,7 +446,7 @@ async def test_execute_chime_action_strips_listen_prefix_from_reply(monkeypatch)
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _FakeAgent(),
+        lambda workspace, cfg, ctx, summary="": _FakeAgent(),
     )
 
     out = await listen_responder.execute_chime_action(ws, _make_cfg())
@@ -653,7 +513,7 @@ async def test_execute_chime_action_wraps_typing_indicator(monkeypatch):
     monkeypatch.setattr(
         listen_responder,
         "_build_action_agent",
-        lambda workspace, cfg, mem: _FakeAgent(),
+        lambda workspace, cfg, ctx, summary="": _FakeAgent(),
     )
 
     out = await listen_responder.execute_chime_action(ws, _make_cfg())

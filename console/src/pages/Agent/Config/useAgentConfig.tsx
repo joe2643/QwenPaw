@@ -8,6 +8,7 @@ import { useAgentStore } from "../../../stores/agentStore";
 import {
   CONTEXT_MANAGER_BACKEND_MAPPINGS,
   MEMORY_MANAGER_BACKEND_MAPPINGS,
+  MEMORY_MANAGER_BACKEND_OPTIONS,
 } from "../../../constants/backendMappings";
 import type { ToolExecutionLevel } from "./components/ToolExecutionLevelCard";
 
@@ -45,11 +46,13 @@ export function useAgentConfig() {
           ? config.context_manager_backend
           : "light";
       const memoryBackend =
-        config.memory_manager_backend in MEMORY_MANAGER_BACKEND_MAPPINGS
+        config.memory_manager_backend in MEMORY_MANAGER_BACKEND_MAPPINGS ||
+        MEMORY_MANAGER_BACKEND_OPTIONS.some(
+          (o) => o.value === config.memory_manager_backend,
+        )
           ? config.memory_manager_backend
           : "remelight";
       form.setFieldsValue({
-        max_iters: config.max_iters,
         auto_continue_on_text_only: config.auto_continue_on_text_only ?? false,
         allow_cross_channel_signal_tools:
           config.allow_cross_channel_signal_tools ?? false,
@@ -58,6 +61,14 @@ export function useAgentConfig() {
           config.same_session_parallel_max_runs ?? 3,
         shell_command_timeout: config.shell_command_timeout ?? 60.0,
         shell_command_executable: config.shell_command_executable ?? "",
+        loop: {
+          ...config.loop,
+          iteration: {
+            ...config.loop?.iteration,
+            max_iterations:
+              config.loop?.iteration?.max_iterations ?? config.max_iters ?? 100,
+          },
+        },
         llm_retry_enabled: config.llm_retry_enabled,
         llm_max_retries: config.llm_max_retries,
         llm_backoff_base: config.llm_backoff_base,
@@ -102,10 +113,60 @@ export function useAgentConfig() {
       const values = await form.validateFields();
       setSaving(true);
 
-      // Merge form values with original config to ensure complete config
+      // Deep-merge nested config objects so that collapsed (unrendered)
+      // Collapse panels don't lose their saved values.  Shallow spread
+      // would overwrite the entire nested object with only the rendered
+      // fields, dropping anything inside a collapsed panel.
+      const original = originalConfigRef.current!;
+      const formValues = values as AgentsRunningConfig;
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const deepMergeConfig = <T,>(
+        base: T | undefined | null,
+        override: T | undefined | null,
+      ): T | undefined => {
+        if (!base) return override ?? undefined;
+        if (!override) return base;
+        const result = { ...(base as any) };
+        for (const key of Object.keys(override as any)) {
+          const overrideVal = (override as any)[key];
+          const baseVal = (base as any)[key];
+          if (
+            overrideVal != null &&
+            typeof overrideVal === "object" &&
+            !Array.isArray(overrideVal) &&
+            baseVal != null &&
+            typeof baseVal === "object" &&
+            !Array.isArray(baseVal)
+          ) {
+            result[key] = deepMergeConfig(baseVal, overrideVal);
+          } else {
+            result[key] = overrideVal;
+          }
+        }
+        return result as T;
+      };
+
       const configToSave: AgentsRunningConfig = {
-        ...originalConfigRef.current!,
-        ...(values as AgentsRunningConfig),
+        ...original,
+        ...formValues,
+        // Deep-merge nested config sections to preserve collapsed fields
+        reme_light_memory_config: deepMergeConfig(
+          original.reme_light_memory_config,
+          formValues.reme_light_memory_config,
+        ) as typeof original.reme_light_memory_config,
+        light_context_config: deepMergeConfig(
+          original.light_context_config,
+          formValues.light_context_config,
+        ) as typeof original.light_context_config,
+        adbpg_memory_config: deepMergeConfig(
+          original.adbpg_memory_config,
+          formValues.adbpg_memory_config,
+        ) as typeof original.adbpg_memory_config,
+        auto_title_config: deepMergeConfig(
+          original.auto_title_config,
+          formValues.auto_title_config,
+        ) as typeof original.auto_title_config,
         approval_level: approvalLevel,
       };
 

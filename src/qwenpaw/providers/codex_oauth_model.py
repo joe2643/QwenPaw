@@ -26,12 +26,16 @@ import asyncio
 import json
 import logging
 import re
+from datetime import datetime
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 import httpx
-from agentscope.model import OpenAIChatModel
+from openai import AsyncOpenAI
 from openai.types.chat import ChatCompletion, ChatCompletionChunk
+
+from agentscope.credential import OpenAICredential
+from agentscope.model import OpenAIChatModel
 
 from .codex_translate import (
     StreamState,
@@ -278,18 +282,115 @@ class CodexOAuthChatModel(OpenAIChatModel):
         self,
         *,
         auth: "object",  # CodexAuth
-        **kwargs: Any,
+        model_name: str,
+        stream: bool = True,
+        api_key: str | None = None,
+        stream_tool_parsing: bool = False,
+        client_kwargs: dict[str, Any] | None = None,
+        generate_kwargs: dict[str, Any] | None = None,
     ) -> None:
         # OpenAI SDK refuses to construct without an ``api_key`` (even
         # though we're about to redirect every request away from its
         # default baseUrl).  Seed with a harmless sentinel — it never
         # reaches the wire since ``_install_wrapper`` replaces
-        # ``client.chat.completions.create`` wholesale.
-        if kwargs.get("api_key") in (None, ""):
-            kwargs["api_key"] = "codex-oauth-unused"
-        super().__init__(**kwargs)
+        # ``client.chat.completions.create`` wholesale and the real
+        # bearer flows through the OAuth ``headers`` on each call.
+        key = api_key if api_key not in (None, "") else "codex-oauth-unused"
+        ck = dict(client_kwargs or {})
+
+        # agentscope 2.0 keeps sampling knobs in ``Parameters`` and has no
+        # ``generate_kwargs`` on the model.  The ChatGPT Responses backend
+        # ignores most of them (``build_responses_body`` reads only a
+        # handful — ``reasoning_effort``, ``service_tier`` …), so map the
+        # known sampling keys onto ``Parameters`` and forward the rest
+        # verbatim via ``self._generate_kwargs`` on every ``_call_api``.
+        gen = dict(generate_kwargs or {})
+        params_kwargs: dict[str, Any] = {}
+        for pkey in ("max_tokens", "temperature", "top_p"):
+            if pkey in gen:
+                value = gen.pop(pkey)
+                if value is not None:
+                    params_kwargs[pkey] = value
+        self._generate_kwargs = gen
+
+        super().__init__(
+            credential=OpenAICredential(
+                api_key=key,
+                base_url=getattr(auth, "base_url", None) or None,
+            ),
+            model=model_name,
+            parameters=OpenAIChatModel.Parameters(**params_kwargs),
+            stream=stream,
+            client_kwargs=ck,
+        )
         self._auth = auth
+        self._stream_tool_parsing = stream_tool_parsing
+
+        # Persistent client whose ``chat.completions.create`` is replaced
+        # wholesale by ``_install_wrapper``.  Every real request is
+        # redirected to the ChatGPT Responses backend via httpx inside the
+        # wrapper — the SDK client is only a holder for the patched method.
+        self.client = AsyncOpenAI(api_key=key, **ck)
         self._install_wrapper()
+
+    @property
+    def model_name(self) -> str:
+        """1.x-compatible alias for ``self.model``."""
+        return self.model
+
+    async def _call_api(
+        self,
+        model_name: str,
+        messages: Any,
+        tools: list[dict] | None = None,
+        tool_choice: Any | None = None,
+        **generate_kwargs: Any,
+    ) -> Any:
+        """Route the agent data path through the wrapped persistent client.
+
+        agentscope 2.0's ``OpenAIChatModel._call_api`` builds a throwaway
+        ``openai.AsyncClient`` and calls *its* ``chat.completions.create``
+        — which would bypass our chat→Responses redirect.  So we mirror the
+        parent's request assembly here but dispatch through
+        ``self.client.chat.completions.create`` (the wrapped one), then
+        hand the result to the inherited parsers.  Construction-time
+        ``generate_kwargs`` (reasoning_effort, service_tier, …) are merged
+        in so the ChatGPT backend sees them.
+        """
+        formatted_messages = await self.formatter.format(messages)
+        call_kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": formatted_messages,
+            "stream": self.stream,
+        }
+        if self.parameters.max_tokens is not None:
+            call_kwargs["max_tokens"] = self.parameters.max_tokens
+        if self.parameters.temperature is not None:
+            call_kwargs["temperature"] = self.parameters.temperature
+        if self.parameters.top_p is not None:
+            call_kwargs["top_p"] = self.parameters.top_p
+
+        # Provider-level generate_kwargs first, then per-call overrides.
+        call_kwargs.update(self._generate_kwargs)
+        call_kwargs.update(generate_kwargs)
+
+        fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
+        if fmt_tools:
+            call_kwargs["tools"] = fmt_tools
+            if not self.parameters.parallel_tool_calls:
+                call_kwargs["parallel_tool_calls"] = False
+        if fmt_tool_choice is not None:
+            call_kwargs["tool_choice"] = fmt_tool_choice
+
+        if self.stream:
+            call_kwargs["stream_options"] = {"include_usage": True}
+
+        start_datetime = datetime.now()
+        response = await self.client.chat.completions.create(**call_kwargs)
+
+        if self.stream:
+            return self._parse_stream_response(start_datetime, response)
+        return self._parse_completion_response(start_datetime, response)
 
     def _install_wrapper(self) -> None:
         async def _wrapped_create(**call_kwargs: Any) -> Any:

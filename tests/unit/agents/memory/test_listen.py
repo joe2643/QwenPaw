@@ -787,16 +787,6 @@ def test_dump_truncates_long_payloads(
 # ---------------------------------------------------------------------------
 
 
-class _FakeMsg:
-    """Minimal stand-in for agentscope.Msg with the attrs the loader reads."""
-
-    def __init__(self, role: str, text: str | None):
-        self.role = role
-        self.content = (
-            [{"type": "text", "text": text}] if text is not None else []
-        )
-
-
 class _FakeSessionService:
     """Stand-in for ``workspace.runner.session``.
 
@@ -837,26 +827,55 @@ def _ws_with_session(state: dict | None, **session_kwargs) -> Any:
     return SimpleNamespace(channel_manager=cm, runner=runner), svc
 
 
-async def test_load_session_history_renders_user_assistant_text(monkeypatch):
-    """Memory entries with text blocks render as ``[role]: text`` lines
-    in oldest-first order so the prompt is naturally readable."""
-    state = {"agent": {"memory": "OPAQUE-STATE-DOESNT-MATTER"}}
+async def test_load_session_history_renders_user_assistant_text():
+    """Persisted context entries render as ``[role]: text`` lines in
+    oldest-first order so the prompt is naturally readable.
+
+    2.0 port: the chat's memory now lives under
+    ``state["agent"]["state"]`` as an ``AgentState`` dump (context list
+    of ``Msg`` + summary), read via ``_extract_context_from_state`` —
+    not the 1.x ``InMemoryMemory`` blob under ``agent.memory``."""
+    from agentscope.message import Msg, TextBlock
+    from agentscope.state import AgentState
+
+    context = [
+        Msg(
+            name="user",
+            role="user",
+            content=[
+                TextBlock(
+                    type="text",
+                    text="remember when we talked about pizza?",
+                ),
+            ],
+        ),
+        Msg(
+            name="assistant",
+            role="assistant",
+            content=[
+                TextBlock(
+                    type="text",
+                    text="yeah, the new place on main street",
+                ),
+            ],
+        ),
+        Msg(
+            name="system",
+            role="system",
+            content=[
+                TextBlock(
+                    type="text",
+                    text="internal tool note — should NOT appear",
+                ),
+            ],
+        ),
+    ]
+    state = {
+        "agent": {
+            "state": AgentState(context=context).model_dump(mode="json"),
+        },
+    }
     ws, svc = _ws_with_session(state)
-
-    def fake_load_state_dict(self, mem_state, strict=False):
-        self._messages = [
-            _FakeMsg("user", "remember when we talked about pizza?"),
-            _FakeMsg("assistant", "yeah, the new place on main street"),
-            _FakeMsg("system", "internal tool note — should NOT appear"),
-        ]
-
-    async def fake_get_memory(self):
-        return getattr(self, "_messages", [])
-
-    from agentscope.memory import InMemoryMemory
-
-    monkeypatch.setattr(InMemoryMemory, "load_state_dict", fake_load_state_dict)
-    monkeypatch.setattr(InMemoryMemory, "get_memory", fake_get_memory)
 
     cfg = _make_cfg(session_id="whatsapp:group:12345@g.us")
     out = await listen_responder._load_session_history(ws, cfg)
@@ -922,32 +941,30 @@ async def test_load_session_history_swallows_session_errors():
     assert out == ""
 
 
-async def test_load_session_history_respects_char_cap(monkeypatch):
+async def test_load_session_history_respects_char_cap():
     """When session memory is huge, only the most-recent entries that
     fit under ``_LISTEN_PRIOR_MAX_CHARS`` are rendered — oldest get
     dropped first, but the kept subset is emitted in oldest-first order."""
-    state = {"agent": {"memory": "STATE"}}
-    ws, _svc = _ws_with_session(state)
+    from agentscope.message import Msg, TextBlock
+    from agentscope.state import AgentState
 
     long_body = "x" * 300
-    fake_messages = [
-        _FakeMsg("user", f"msg-{i}: {long_body}") for i in range(30)
+    context = [
+        Msg(
+            name="user",
+            role="user",
+            content=[
+                TextBlock(type="text", text=f"msg-{i}: {long_body}"),
+            ],
+        )
+        for i in range(30)
     ]
-
-    def fake_load_state_dict(self, mem_state, strict=False):
-        self._messages = fake_messages
-
-    async def fake_get_memory(self):
-        return getattr(self, "_messages", [])
-
-    from agentscope.memory import InMemoryMemory
-
-    monkeypatch.setattr(
-        InMemoryMemory,
-        "load_state_dict",
-        fake_load_state_dict,
-    )
-    monkeypatch.setattr(InMemoryMemory, "get_memory", fake_get_memory)
+    state = {
+        "agent": {
+            "state": AgentState(context=context).model_dump(mode="json"),
+        },
+    }
+    ws, _svc = _ws_with_session(state)
 
     cfg = _make_cfg(session_id="whatsapp:group:12345@g.us")
     out = await listen_responder._load_session_history(ws, cfg)
@@ -967,36 +984,19 @@ async def test_generate_listen_reply_passes_prior_conversation_to_llm(
     is no longer populated by the caller — persona / past exchanges
     arrive through snapshot memory instead.  We assert here that the
     workspace kwarg reaches the LLM call and the chatter buffer is
-    rendered correctly into history_text."""
-    state = {"agent": {"memory": "STATE"}}
-    svc = _FakeSessionService(state)
-    runner = SimpleNamespace(session=svc)
+    rendered correctly into history_text.
+
+    2.0 port: ``_ask_llm_to_chime_in`` is stubbed here, so the snapshot
+    machinery is bypassed entirely — no session state / runner is
+    needed to verify the decision-shim wiring."""
     ch = _FakeChannel(
         "whatsapp",
         {"12345@g.us": [_entry("+Alice", "anyone up for lunch?", ts="999")]},
     )
     ws = SimpleNamespace(
         channel_manager=_FakeChannelManager({"whatsapp": ch}),
-        runner=runner,
+        runner=None,
     )
-
-    def fake_load_state_dict(self, mem_state, strict=False):
-        self._messages = [
-            _FakeMsg("user", "what's a good pho place?"),
-            _FakeMsg("assistant", "Pho Hoa, two blocks east."),
-        ]
-
-    async def fake_get_memory(self):
-        return getattr(self, "_messages", [])
-
-    from agentscope.memory import InMemoryMemory
-
-    monkeypatch.setattr(
-        InMemoryMemory,
-        "load_state_dict",
-        fake_load_state_dict,
-    )
-    monkeypatch.setattr(InMemoryMemory, "get_memory", fake_get_memory)
 
     captured: dict[str, str] = {}
 
@@ -1121,32 +1121,12 @@ def _ws_with_recording_session(
     return SimpleNamespace(channel_manager=cm, runner=runner), svc
 
 
-async def test_append_writes_tagged_assistant_msg_to_session(monkeypatch):
-    ws, svc = _ws_with_recording_session({"agent": {"memory": {}}})
-
-    # Stub InMemoryMemory so we don't depend on agentscope internals.
-    captured_messages: list[Any] = []
-    saved_state: dict[str, Any] = {}
-
-    class _StubMemory:
-        def __init__(self):
-            self._msgs: list[Any] = []
-
-        def load_state_dict(self, state, strict: bool = False) -> None:
-            self._msgs.extend(state.get("msgs", []))
-
-        async def add(self, msg) -> None:
-            self._msgs.append(msg)
-            captured_messages.append(msg)
-
-        def state_dict(self) -> dict:
-            saved_state["msgs"] = list(self._msgs)
-            return {"msgs": list(self._msgs)}
-
-    monkeypatch.setattr(
-        "agentscope.memory.InMemoryMemory",
-        _StubMemory,
-    )
+async def test_append_writes_tagged_assistant_msg_to_session():
+    """2.0 port: the chime is appended to the chat's ``AgentState``
+    context (a ``Msg`` list) and the whole dump is written back under
+    the ``agent.state`` sub-key — replacing the 1.x ``InMemoryMemory``
+    round-trip written under ``agent.memory``."""
+    ws, svc = _ws_with_recording_session({"agent": {"state": {}}})
 
     cfg = _make_cfg(
         session_id="whatsapp:group:12345@g.us",
@@ -1159,23 +1139,24 @@ async def test_append_writes_tagged_assistant_msg_to_session(monkeypatch):
     )
 
     assert ok is True
-    # Tagged msg landed in memory.
-    assert len(captured_messages) == 1
-    appended = captured_messages[0]
-    assert appended.role == "assistant"
-    assert appended.name == "listen"
-    body = appended.content[0]["text"]
-    assert body.startswith(
-        listen_responder._LISTEN_REPLY_MEMORY_PREFIX,
-    )
-    assert body.endswith("邊間？")
     # Session was written under the right key + ids.
     assert len(svc.updates) == 1
     upd = svc.updates[0]
     assert upd["session_id"] == "whatsapp:group:12345@g.us"
     assert upd["user_id"] == "group:12345@g.us"
-    assert upd["key"] == "agent.memory"
+    assert upd["key"] == "agent.state"
     assert upd["channel"] == "whatsapp"
+    # Tagged assistant Msg landed in the AgentState context dump.
+    context = upd["value"]["context"]
+    assert len(context) == 1
+    appended = context[-1]
+    assert appended["role"] == "assistant"
+    assert appended["name"] == "listen"
+    body = appended["content"][0]["text"]
+    assert body.startswith(
+        listen_responder._LISTEN_REPLY_MEMORY_PREFIX,
+    )
+    assert body.endswith("邊間？")
 
 
 async def test_append_swallows_session_read_errors():
@@ -1192,21 +1173,9 @@ async def test_append_swallows_session_read_errors():
     assert svc.updates == []  # no write attempted
 
 
-async def test_append_swallows_session_write_errors(monkeypatch):
-    ws, svc = _ws_with_recording_session({"agent": {"memory": {}}})
+async def test_append_swallows_session_write_errors():
+    ws, svc = _ws_with_recording_session({"agent": {"state": {}}})
     svc.raise_on_update = True
-
-    class _StubMemory:
-        async def add(self, msg):
-            pass
-
-        def load_state_dict(self, state, strict: bool = False):
-            pass
-
-        def state_dict(self):
-            return {}
-
-    monkeypatch.setattr("agentscope.memory.InMemoryMemory", _StubMemory)
 
     cfg = _make_cfg(session_id="whatsapp:group:12345@g.us")
     assert (

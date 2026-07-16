@@ -25,7 +25,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from agentscope_runtime.engine.schemas.agent_schemas import (
+from ....schemas import (
     AudioContent,
     ContentType,
     FileContent,
@@ -2020,9 +2020,7 @@ class SignalChannel(BaseChannel):
                     # ``reasoning_content``).  Console UI still
                     # receives the SSE yield above for thinking-
                     # pane rendering.
-                    from agentscope_runtime.engine.schemas.agent_schemas import (  # noqa: E501
-                        MessageType,
-                    )
+                    from ....schemas import MessageType
 
                     if getattr(event, "type", None) == MessageType.REASONING:
                         continue
@@ -2043,9 +2041,7 @@ class SignalChannel(BaseChannel):
                     if not txt or txt in text_parts:
                         continue
                     if self._filter_thinking:
-                        from agentscope_runtime.engine.schemas.agent_schemas import (
-                            MessageType,
-                        )
+                        from ....schemas import MessageType
 
                         if (
                             getattr(event, "type", None)

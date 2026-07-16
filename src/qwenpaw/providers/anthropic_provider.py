@@ -14,6 +14,7 @@ from typing import Any, Dict, List
 import httpx
 from agentscope.model import AnthropicChatModel, ChatModelBase
 import anthropic
+from pydantic import Field
 
 from qwenpaw.providers.multimodal_prober import (
     ProbeResult,
@@ -28,6 +29,9 @@ from qwenpaw.local_models.tag_parser import (
     parse_tool_calls_from_text,
     text_contains_tool_call_tag,
 )
+
+from .capping_formatter import _CappingAnthropicFormatter
+from .capping_formatter import MAX_INLINE_MEDIA_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -173,14 +177,28 @@ def _strip_tool_use_names_inplace(
     if not content:
         return
     for block in content:
-        # ChatResponse content blocks behave like dicts (TypedDict).
-        if (
-            isinstance(block, dict)
-            and block.get("type") == "tool_use"
-            and isinstance(block.get("name"), str)
-            and block["name"].startswith(MCP_TOOL_PREFIX)
-        ):
-            block["name"] = _unprefix_tool_name(block["name"], reverse)
+        # 1.x ChatResponse content blocks were wire dicts keyed on
+        # ``type == "tool_use"``.  agentscope 2.0 response blocks are
+        # pydantic ``ToolCallBlock`` objects whose discriminator is
+        # ``type == "tool_call"`` and whose fields are attributes, not
+        # keys.  Handle both shapes so the existing dict-based unit
+        # tests and the live pydantic response path both round-trip.
+        if isinstance(block, dict):
+            name = block.get("name")
+            if (
+                block.get("type") == "tool_use"
+                and isinstance(name, str)
+                and name.startswith(MCP_TOOL_PREFIX)
+            ):
+                block["name"] = _unprefix_tool_name(name, reverse)
+        else:
+            name = getattr(block, "name", None)
+            if (
+                getattr(block, "type", None) in ("tool_call", "tool_use")
+                and isinstance(name, str)
+                and name.startswith(MCP_TOOL_PREFIX)
+            ):
+                block.name = _unprefix_tool_name(name, reverse)
 
 
 def _recover_text_tool_calls_inplace(resp: Any) -> None:
@@ -198,21 +216,57 @@ def _recover_text_tool_calls_inplace(resp: Any) -> None:
     content = getattr(resp, "content", None)
     if not content:
         return
-    if any(
-        isinstance(b, dict) and b.get("type") == "tool_use" for b in content
-    ):
-        # The model already produced structured tool_use blocks — trust
-        # those and ignore any stray XML that may also appear in text
-        # (avoids double-dispatch).
+
+    def _btype(b: Any) -> Any:
+        return b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+
+    def _btext(b: Any) -> str:
+        raw = b.get("text") if isinstance(b, dict) else getattr(b, "text", "")
+        return raw or ""
+
+    # The model already produced a structured tool call — a 1.x wire
+    # ``tool_use`` dict or an agentscope-2.0 pydantic ``tool_call``
+    # block — so trust it and ignore any stray XML that may also appear
+    # in text (avoids double-dispatch).
+    if any(_btype(b) in ("tool_use", "tool_call") for b in content):
         return
+
+    # Match the shape of the incoming blocks: agentscope 2.0 response
+    # content is pydantic blocks, but the unit tests (and any 1.x-shaped
+    # caller) pass wire dicts.  Emit whichever the response already uses.
+    pydantic_blocks = any(not isinstance(b, dict) for b in content)
+
+    def _text_block(src: Any, text: str) -> Any:
+        if isinstance(src, dict):
+            return {**src, "text": text}
+        from agentscope.message import TextBlock
+
+        return TextBlock(text=text)
+
+    def _tool_call_block(ptc: Any) -> Any:
+        if pydantic_blocks:
+            from agentscope.message import ToolCallBlock
+
+            inp = (
+                ptc.arguments
+                if isinstance(ptc.arguments, str)
+                else json.dumps(ptc.arguments, ensure_ascii=False)
+            )
+            return ToolCallBlock(id=ptc.id, name=ptc.name, input=inp)
+        return {
+            "type": "tool_use",
+            "id": ptc.id,
+            "name": ptc.name,
+            "input": ptc.arguments,
+        }
 
     new_content: list = []
     recovered_names: list[str] = []
     for block in content:
-        if not (isinstance(block, dict) and block.get("type") == "text"):
+        if _btype(block) != "text":
             new_content.append(block)
             continue
-        text = block.get("text") or ""
+        text = _btext(block)
         if not text_contains_tool_call_tag(text):
             new_content.append(block)
             continue
@@ -222,16 +276,9 @@ def _recover_text_tool_calls_inplace(resp: Any) -> None:
             continue
         clean_text = parsed.text_before.strip()
         if clean_text:
-            new_content.append({**block, "text": clean_text})
+            new_content.append(_text_block(block, clean_text))
         for ptc in parsed.tool_calls:
-            new_content.append(
-                {
-                    "type": "tool_use",
-                    "id": ptc.id,
-                    "name": ptc.name,
-                    "input": ptc.arguments,
-                },
-            )
+            new_content.append(_tool_call_block(ptc))
             recovered_names.append(ptc.name)
     if recovered_names:
         logger.warning(
@@ -649,9 +696,53 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
         identity: str,
         **kwargs: Any,
     ) -> None:
-        super().__init__(**kwargs)
+        # agentscope 2.0 moved the 1.x top-level ``model_name`` / ``api_key`` /
+        # ``max_tokens`` ctor kwargs onto a ``credential`` + ``parameters``
+        # pair, and no longer keeps a persistent ``self.client`` (it mints a
+        # throwaway one inside ``_call_api``).  The OAuth dispatch branch in
+        # ``get_chat_model_instance`` still passes the 1.x shape, so translate
+        # here — keeping the public ctor signature stable — and recreate a
+        # persistent client for ``_install_wrappers`` to wrap.
+        from agentscope.credential import AnthropicCredential
+
+        model_name = kwargs.pop("model_name")
+        api_key = kwargs.pop("api_key", None)
+        stream = kwargs.pop("stream", True)
+        generate_kwargs = dict(kwargs.pop("generate_kwargs", None) or {})
+        client_kwargs = dict(kwargs.pop("client_kwargs", None) or {})
+        kwargs.pop("stream_tool_parsing", None)  # dead 1.x kwarg
+
+        params_kwargs: Dict[str, Any] = {}
+        if generate_kwargs.get("max_tokens") is not None:
+            params_kwargs["max_tokens"] = generate_kwargs["max_tokens"]
+        for key in ("thinking_enable", "thinking_budget"):
+            if key in generate_kwargs:
+                params_kwargs[key] = generate_kwargs[key]
+
+        cred_kwargs: Dict[str, Any] = {"api_key": api_key or "oauth-placeholder"}
+        if client_kwargs.get("base_url"):
+            cred_kwargs["base_url"] = client_kwargs["base_url"]
+
+        super().__init__(
+            credential=AnthropicCredential(**cred_kwargs),
+            model=model_name,
+            parameters=AnthropicChatModel.Parameters(**params_kwargs),
+            stream=stream,
+            client_kwargs=client_kwargs,
+        )
+        # Keep the 1.x attribute names the fork body / discovery paths read.
+        self.model_name = model_name
+        self.generate_kwargs = generate_kwargs
         self._auth = auth
         self._identity = identity
+
+        # ``client_kwargs`` already carries the OAuth bearer (``auth_token``),
+        # ``base_url`` and the OAuth ``default_headers`` (assembled by
+        # ``get_chat_model_instance``), so this persistent client is the one
+        # the wrapper mutates on every refresh.
+        import anthropic
+
+        self.client = anthropic.AsyncAnthropic(**client_kwargs)
         self._install_wrappers()
 
     def _install_wrappers(self) -> None:
@@ -711,96 +802,151 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
 
         self.client.messages.create = _wrapped_create  # type: ignore[method-assign]
 
-    # ------------------------------------------------------------- #
-    # Tool-name prefix transform (see MCP_TOOL_PREFIX above)         #
-    # ------------------------------------------------------------- #
-
-    def _format_tools_json_schemas(
+    async def _call_api(  # type: ignore[override]
         self,
-        schemas: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        formatted = super()._format_tools_json_schemas(schemas)
-        for tool in formatted:
-            name = tool.get("name")
-            if (
-                isinstance(name, str)
-                and name
-                and not name.startswith(MCP_TOOL_PREFIX)
-            ):
-                prefixed = _prefix_tool_name(name)
-                _record_tool_name_mapping(name, prefixed)
-                tool["name"] = prefixed
-        return formatted
-
-    def _format_tool_choice(self, tool_choice):  # type: ignore[override]
-        result = super()._format_tool_choice(tool_choice)
-        # Only rewrite the "specific tool" shape — "auto" / "none" /
-        # "any" choices carry no tool name.  Also handles the case
-        # where ``structured_model`` forces a specific tool name by
-        # pydantic class name.
-        if (
-            isinstance(result, dict)
-            and result.get("type") == "tool"
-            and isinstance(result.get("name"), str)
-            and result["name"]
-            and not result["name"].startswith(MCP_TOOL_PREFIX)
-        ):
-            orig = result["name"]
-            prefixed = _prefix_tool_name(orig)
-            _record_tool_name_mapping(orig, prefixed)
-            result["name"] = prefixed
-        return result
-
-    async def __call__(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict] | None = None,
+        model_name: str,
+        messages: "list[Any]",
+        tools: "list[dict] | None" = None,
         tool_choice: Any = None,
-        structured_model: Any = None,
         **generate_kwargs: Any,
     ) -> Any:
-        # Per-call reverse map: ``mcp_PrefixedName`` → original name.
-        # Populated as we rewrite history/tools/tool_choice on the way
-        # out, consumed on the way back to give a lossless round-trip
-        # even for PascalCase-first tool names (which the heuristic
-        # strip can't recover unambiguously).
-        reverse_map: dict[str, str] = {}
-        # Per-call cache token buffer.  The wrapped ``messages.create``
-        # writes cache_*_input_tokens here on the way back; we then
-        # attach them to the outgoing ChatResponse's usage.metadata so
-        # ``TokenRecordingModelWrapper`` can persist them.
-        cache_buf: dict[str, int] = {}
+        """OAuth variant of :meth:`AnthropicChatModel._call_api`.
+
+        Two things diverge from the base:
+
+        1. **Dispatch through the wrapped client.**  agentscope 2.0's base
+           ``_call_api`` builds a throwaway ``anthropic.AsyncAnthropic``
+           from ``self.credential`` on every call.  For OAuth that is
+           doubly wrong — it would send the placeholder ``x-api-key``
+           header, and it bypasses the wrapped
+           ``self.client.messages.create`` that carries the bearer
+           refresh, identity-``system`` injection, cache-breakpoint
+           tagging and refusal detection.  We mirror the base's request
+           assembly but delegate to the persistent wrapped client, then
+           reuse the base response parsers.
+
+        2. **Tool-name ``mcp_`` prefix transform.**  Anthropic's OAuth
+           billing validator rejects lowercase-first tool names when
+           multiple tools are sent, so outbound tool schemas, tool_choice
+           and historical ``tool_use`` names are prefixed and the prefix
+           is stripped back off the response.  In 1.x this hung off the
+           ``_format_tools_json_schemas`` / ``_format_tool_choice`` /
+           ``__call__`` overrides; 2.0 funnels everything through
+           ``_call_api`` + ``_format_tools``, so the whole round-trip now
+           lives here.
+        """
+        # Per-call maps.  The outbound leg records into ``reverse_map``
+        # via the ContextVar (so shared helpers stay contextvar-driven)
+        # and the wrapped client reads ``cache_buf`` off the ContextVar
+        # at call time; both are also captured as locals for the inbound
+        # strip, which for streaming runs after the ContextVars reset.
+        reverse_map: Dict[str, str] = {}
+        cache_buf: Dict[str, int] = {}
         rev_token = _TOOL_NAME_REVERSE_MAP.set(reverse_map)
         cache_token = _CURRENT_CACHE_BUF.set(cache_buf)
         try:
-            messages = _rewrite_history_tool_names_outbound(messages)
-            result = await super().__call__(
-                messages,
-                tools=tools,
-                tool_choice=tool_choice,
-                structured_model=structured_model,
+            max_tokens = self.parameters.max_tokens or 8192
+            kwargs: Dict[str, Any] = {
+                "model": model_name,
+                "max_tokens": max_tokens,
+                "stream": self.stream,
                 **generate_kwargs,
+            }
+
+            if self.parameters.thinking_enable and "thinking" not in kwargs:
+                budget = self.parameters.thinking_budget or (max_tokens // 2)
+                if budget >= max_tokens:
+                    max_tokens = budget + 1024
+                    kwargs["max_tokens"] = max_tokens
+                kwargs["thinking"] = {
+                    "type": "enabled",
+                    "budget_tokens": budget,
+                }
+
+            fmt_tools, fmt_tool_choice = self._format_tools(tools, tool_choice)
+            if fmt_tools:
+                for tool in fmt_tools:
+                    name = tool.get("name")
+                    if (
+                        isinstance(name, str)
+                        and name
+                        and not name.startswith(MCP_TOOL_PREFIX)
+                    ):
+                        prefixed = _prefix_tool_name(name)
+                        _record_tool_name_mapping(name, prefixed)
+                        tool["name"] = prefixed
+                kwargs["tools"] = fmt_tools
+            if fmt_tool_choice is not None:
+                # Only the "specific tool" shape carries a name; "auto" /
+                # "none" / "any" do not.  ``structured_model`` forces a
+                # specific tool by pydantic class name, which lands here.
+                if (
+                    isinstance(fmt_tool_choice, dict)
+                    and fmt_tool_choice.get("type") == "tool"
+                    and isinstance(fmt_tool_choice.get("name"), str)
+                    and fmt_tool_choice["name"]
+                    and not fmt_tool_choice["name"].startswith(MCP_TOOL_PREFIX)
+                ):
+                    orig = fmt_tool_choice["name"]
+                    prefixed = _prefix_tool_name(orig)
+                    _record_tool_name_mapping(orig, prefixed)
+                    fmt_tool_choice["name"] = prefixed
+                kwargs["tool_choice"] = fmt_tool_choice
+
+            formatted_messages = await self.formatter.format(messages)
+            if (
+                formatted_messages
+                and formatted_messages[0]["role"] == "system"
+            ):
+                kwargs["system"] = formatted_messages[0]["content"]
+                formatted_messages = formatted_messages[1:]
+            # Prefix historical ``tool_use`` names so the whole request
+            # uses one naming scheme (records into ``reverse_map`` via the
+            # ContextVar set above).
+            formatted_messages = _rewrite_history_tool_names_outbound(
+                formatted_messages,
             )
+            kwargs["messages"] = formatted_messages
+
+            start_datetime = datetime.now()
+            response = await self.client.messages.create(**kwargs)
         finally:
+            # The wrapped ``messages.create`` has already captured
+            # ``cache_buf`` (for streaming it closed over it inside
+            # ``_peek_stream_for_cache``) and ``reverse_map`` is fully
+            # populated by the outbound rewrites above, so releasing the
+            # ContextVars here is safe; the inbound strip below reads the
+            # local dicts directly.
             _TOOL_NAME_REVERSE_MAP.reset(rev_token)
             _CURRENT_CACHE_BUF.reset(cache_token)
 
-        # Streaming case: close over the captured reverse_map and
-        # cache_buf so the generator stays correct even after the
-        # ContextVars are reset.
         if self.stream:
-            return self._wrap_stream_response(result, reverse_map, cache_buf)
-        _recover_text_tool_calls_inplace(result)
-        _strip_tool_use_names_inplace(result, reverse_map)
-        _inject_cache_metadata(result, cache_buf)
-        return result
+            gen = self._parse_anthropic_stream_completion_response(
+                start_datetime,
+                response,
+            )
+            return self._postprocess_stream(gen, reverse_map, cache_buf)
+
+        resp = await self._parse_anthropic_completion_response(
+            start_datetime,
+            response,
+        )
+        _recover_text_tool_calls_inplace(resp)
+        _strip_tool_use_names_inplace(resp, reverse_map)
+        _inject_cache_metadata(resp, cache_buf)
+        return resp
 
     @staticmethod
-    async def _wrap_stream_response(
+    async def _postprocess_stream(
         gen: Any,
-        reverse_map: dict[str, str],
-        cache_buf: dict[str, int],
+        reverse_map: Dict[str, str],
+        cache_buf: Dict[str, int],
     ) -> Any:
+        """Strip the ``mcp_`` tool-name prefix, recover XML-emitted tool
+        calls and attach cache-token metadata on each streamed chunk.
+        Closes over ``reverse_map`` / ``cache_buf`` so it stays correct
+        after ``_call_api`` releases the ContextVars.
+        """
         async for chunk in gen:
             _recover_text_tool_calls_inplace(chunk)
             _strip_tool_use_names_inplace(chunk, reverse_map)
@@ -840,6 +986,18 @@ class _StripApiKeyTransport(httpx.AsyncHTTPTransport):
 
 class AnthropicProvider(Provider):
     """Provider implementation for Anthropic API."""
+
+    max_inline_media_bytes: int = Field(
+        default=MAX_INLINE_MEDIA_BYTES,
+        ge=0,
+        description=(
+            "Maximum size (in bytes) of a local media file inlined as "
+            "base64 into the model request body. Media above this is "
+            "replaced with a text placeholder to avoid oversized requests "
+            "when large files (e.g. generated videos) persist in "
+            "conversation history. 0 disables capping."
+        ),
+    )
 
     def _get_oauth(self) -> "Any":
         """Build a fresh :class:`ClaudeAuth` instance — cheap (reads
@@ -1168,50 +1326,39 @@ class AnthropicProvider(Provider):
             )
 
     def get_chat_model_instance(self, model_id: str) -> ChatModelBase:
+        from agentscope.credential import AnthropicCredential
         from agentscope.model import AnthropicChatModel
-
-        client_kwargs: Dict[str, Any] = {"base_url": self.base_url}
-
-        # Start with any user-defined custom headers
-        merged_headers: Dict[str, str] = self._build_default_headers()
-
-        if self.base_url in DASHSCOPE_BASE_URLS:
-            merged_headers["x-dashscope-agentapp"] = json.dumps(
-                {
-                    "agentType": "QwenPaw",
-                    "deployType": "UnKnown",
-                    "moduleCode": "model",
-                    "agentCode": "UnKnown",
-                },
-                ensure_ascii=False,
-            )
-        elif self.base_url in (CODING_DASHSCOPE_BASE_URL, TOKEN_PLAN_BASE_URL):
-            merged_headers["X-DashScope-Cdpl"] = json.dumps(
-                {
-                    "agentType": "QwenPaw",
-                    "deployType": "UnKnown",
-                    "moduleCode": "model",
-                    "agentCode": "UnKnown",
-                },
-                ensure_ascii=False,
-            )
-
-        if merged_headers:
-            client_kwargs["default_headers"] = merged_headers
-
-        if self.auth_mode == "auth_token":
-            client_kwargs["http_client"] = httpx.AsyncClient(
-                transport=_StripApiKeyTransport(),
-            )
-            client_kwargs["auth_token"] = self.api_key
-            api_key_arg = None
-        else:
-            api_key_arg = self.api_key
 
         effective_generate_kwargs = self.get_effective_generate_kwargs(
             model_id,
         )
         max_tokens = effective_generate_kwargs.pop("max_tokens", 16384)
+
+        # Build client_kwargs (base_url + dashscope-augmented headers) for
+        # the acpx / oauth wrapper paths — those take a raw client_kwargs
+        # dict rather than 2.0's ``AnthropicCredential``.  The Anthropic-
+        # direct default path further down uses the credential instead and
+        # reuses the same ``merged_headers``.
+        client_kwargs: Dict[str, Any] = {"base_url": self.base_url}
+        merged_headers = self._build_default_headers()
+        dashscope_meta = json.dumps(
+            {
+                "agentType": "QwenPaw",
+                "deployType": "UnKnown",
+                "moduleCode": "model",
+                "agentCode": "UnKnown",
+            },
+            ensure_ascii=False,
+        )
+        if self.base_url in DASHSCOPE_BASE_URLS:
+            merged_headers["x-dashscope-agentapp"] = dashscope_meta
+        elif self.base_url in (
+            CODING_DASHSCOPE_BASE_URL,
+            TOKEN_PLAN_BASE_URL,
+        ):
+            merged_headers["X-DashScope-Cdpl"] = dashscope_meta
+        if merged_headers:
+            client_kwargs["default_headers"] = merged_headers
 
         if self._is_acpx:
             # Claude Code via the ``acpx`` ACP subprocess bridge.  This
@@ -1246,16 +1393,16 @@ class AnthropicProvider(Provider):
                     "run `claude login`.",
                 )
             client_kwargs["auth_token"] = creds.access_token
-            merged_headers = dict(client_kwargs.get("default_headers") or {})
-            merged_headers.update(auth.default_headers())
+            oauth_headers = dict(client_kwargs.get("default_headers") or {})
+            oauth_headers.update(auth.default_headers())
             oauth_generate_kwargs = self.get_effective_generate_kwargs(model_id)
             if self.fast_mode and _model_supports_fast_mode(model_id):
                 # Append the fast-mode beta to whatever auth.default_headers
                 # already shipped (CLAUDE_BASE_BETAS) so cache-ttl + oauth
                 # markers stay intact.
-                beta = merged_headers.get("anthropic-beta", "")
+                beta = oauth_headers.get("anthropic-beta", "")
                 if FAST_MODE_BETA not in beta:
-                    merged_headers["anthropic-beta"] = (
+                    oauth_headers["anthropic-beta"] = (
                         f"{beta},{FAST_MODE_BETA}" if beta else FAST_MODE_BETA
                     )
                 # Top-level body field — anthropic SDK funnels extra_body
@@ -1264,7 +1411,7 @@ class AnthropicProvider(Provider):
                 extra_body = dict(oauth_generate_kwargs.get("extra_body") or {})
                 extra_body["speed"] = "fast"
                 oauth_generate_kwargs["extra_body"] = extra_body
-            client_kwargs["default_headers"] = merged_headers
+            client_kwargs["default_headers"] = oauth_headers
             return ClaudeOAuthChatModel(
                 auth=auth,
                 identity=CLAUDE_CODE_IDENTITY,
@@ -1276,14 +1423,32 @@ class AnthropicProvider(Provider):
                 generate_kwargs=oauth_generate_kwargs,
             )
 
-        return AnthropicChatModel(
-            model_name=model_id,
-            max_tokens=max_tokens,
+        params_kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+        for key in ("thinking_enable", "thinking_budget"):
+            if key in effective_generate_kwargs:
+                params_kwargs[key] = effective_generate_kwargs.pop(key)
+
+        credential = AnthropicCredential(
+            api_key=self.api_key or "",
+            base_url=self.base_url,
+        )
+
+        return _AnthropicChatModelCompat(
+            credential=credential,
+            model=model_id,
+            parameters=AnthropicChatModel.Parameters(**params_kwargs),
             stream=True,
-            api_key=api_key_arg,
-            stream_tool_parsing=False,
-            client_kwargs=client_kwargs,
-            generate_kwargs=effective_generate_kwargs,
+            default_headers=merged_headers or None,
+            auth_mode=getattr(self, "auth_mode", None),
+            strip_http_client=(
+                self._get_strip_http_client()
+                if getattr(self, "auth_mode", None) == "auth_token"
+                else None
+            ),
+            context_size=self._get_context_size(model_id),
+            formatter=_CappingAnthropicFormatter(
+                max_bytes=self.max_inline_media_bytes,
+            ),
         )
 
     async def probe_model_multimodal(
@@ -1396,3 +1561,125 @@ class AnthropicProvider(Provider):
                 elapsed,
             )
             return False, f"Probe failed: {e}"
+
+
+class _AnthropicChatModelCompat:
+    """Mixin wrapper around ``AnthropicChatModel`` that injects custom headers
+    and supports ``auth_token`` mode.
+
+    Constructed lazily so the import-heavy ``AnthropicChatModel`` doesn't slow
+    module load when Anthropic is not configured.
+    """
+
+    def __new__(cls, **kwargs: Any) -> Any:
+        from agentscope.model import AnthropicChatModel
+
+        default_headers = kwargs.pop("default_headers", None)
+        auth_mode = kwargs.pop("auth_mode", None)
+        strip_http_client = kwargs.pop("strip_http_client", None)
+
+        class _Compat(AnthropicChatModel):
+            _qp_default_headers = default_headers
+            _qp_auth_mode = auth_mode
+            _qp_strip_http_client = strip_http_client
+            _qp_cached_client: Any = None
+            _qp_cached_client_key: tuple = ()
+
+            def _get_or_create_client(self) -> Any:
+                """Return a cached AsyncAnthropic client, rebuilding only when
+                credential or base_url changes."""
+                key = (
+                    self.credential.base_url,
+                    self.credential.api_key.get_secret_value(),
+                    id(self._qp_default_headers),
+                    self._qp_auth_mode,
+                )
+                if (
+                    self._qp_cached_client is not None
+                    and self._qp_cached_client_key == key
+                ):
+                    return self._qp_cached_client
+
+                client_kwargs: Dict[str, Any] = {
+                    "base_url": self.credential.base_url,
+                }
+                if self._qp_default_headers:
+                    client_kwargs["default_headers"] = self._qp_default_headers
+                if self._qp_auth_mode == "auth_token":
+                    client_kwargs[
+                        "auth_token"
+                    ] = self.credential.api_key.get_secret_value()
+                    if self._qp_strip_http_client is not None:
+                        client_kwargs[
+                            "http_client"
+                        ] = self._qp_strip_http_client
+                else:
+                    client_kwargs[
+                        "api_key"
+                    ] = self.credential.api_key.get_secret_value()
+
+                self._qp_cached_client = anthropic.AsyncAnthropic(
+                    **client_kwargs,
+                )
+                self._qp_cached_client_key = key
+                return self._qp_cached_client
+
+            async def _call_api(
+                self,
+                model_name,
+                messages,
+                tools=None,
+                tool_choice=None,
+                **generate_kwargs,
+            ):
+                client = self._get_or_create_client()
+
+                # Translate the neutral ``disable_thinking`` flag
+                if generate_kwargs.pop("disable_thinking", False):
+                    generate_kwargs["thinking"] = {"type": "disabled"}
+
+                max_tokens = self.parameters.max_tokens or 8192
+                kw: Dict[str, Any] = {
+                    "model": model_name,
+                    "max_tokens": max_tokens,
+                    "stream": self.stream,
+                    **generate_kwargs,
+                }
+                if self.parameters.thinking_enable and "thinking" not in kw:
+                    budget = self.parameters.thinking_budget or (
+                        max_tokens // 2
+                    )
+                    if budget >= max_tokens:
+                        max_tokens = budget + 1024
+                        kw["max_tokens"] = max_tokens
+                    kw["thinking"] = {
+                        "type": "enabled",
+                        "budget_tokens": budget,
+                    }
+
+                fmt_tools, fmt_tc = self._format_tools(tools, tool_choice)
+                if fmt_tools:
+                    kw["tools"] = fmt_tools
+                if fmt_tc is not None:
+                    kw["tool_choice"] = fmt_tc
+
+                formatted = await self.formatter.format(messages)
+                if formatted and formatted[0]["role"] == "system":
+                    kw["system"] = formatted[0]["content"]
+                    formatted = formatted[1:]
+                kw["messages"] = formatted
+
+                start = datetime.now()
+                response = await client.messages.create(**kw)
+
+                if self.stream:
+                    return self._parse_anthropic_stream_completion_response(
+                        start,
+                        response,
+                    )
+                return await self._parse_anthropic_completion_response(
+                    start,
+                    response,
+                )
+
+        return _Compat(**kwargs)

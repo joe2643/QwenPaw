@@ -77,8 +77,21 @@ class RefusalFallbackChatModel(ChatModelBase):
         fallback_model_name: str,
         notice_text: str | None = None,
     ) -> None:
+        # agentscope 2.0's ``ChatModelBase.__init__`` requires
+        # credential/model/parameters — forward the primary's own values so
+        # ``self.model`` (and the ``model_name`` alias below) reflect the
+        # wrapped model.  This wrapper overrides ``__call__`` wholesale and
+        # never calls ``_call_api``, so a ``None`` credential is harmless.
         super().__init__(
-            model_name=primary.model_name,
+            credential=getattr(primary, "credential", None),
+            model=(
+                getattr(primary, "model", None)
+                or getattr(primary, "model_name", "")
+            ),
+            parameters=(
+                getattr(primary, "parameters", None)
+                or ChatModelBase.Parameters()
+            ),
             stream=primary.stream,
         )
         # Attribute is named ``_inner`` so wrapper drill-throughs that
@@ -89,6 +102,12 @@ class RefusalFallbackChatModel(ChatModelBase):
         self._fallback_model_name = fallback_model_name
         self._notice_text = notice_text
         self._fallback: ChatModelBase | None = None
+
+    @property
+    def model_name(self) -> str:
+        """1.x-compatible alias for ``self.model`` — the refusal-fallback
+        gating and logging paths read ``model_name``."""
+        return self.model
 
     @property
     def model_key(self) -> str | None:

@@ -2,9 +2,10 @@
 """Tests for video promotion dedup + expiration handling in model_factory."""
 
 # pylint: disable=protected-access
+import json
 import time
 
-from agentscope.message import Msg, ToolResultBlock
+from agentscope.message import Msg, ToolCallBlock, ToolResultBlock
 
 from qwenpaw.agents import model_factory
 
@@ -29,19 +30,21 @@ def _view_video_history(pairs: list[tuple[str, str]]) -> list[Msg]:
                 name="assistant",
                 role="assistant",
                 content=[
-                    {
-                        "type": "tool_use",
-                        "id": call_id,
-                        "name": "view_video",
-                        "input": {"video_path": f"/tmp/{call_id}.mp4"},
-                    },
+                    ToolCallBlock(
+                        type="tool_call",
+                        id=call_id,
+                        name="view_video",
+                        input=json.dumps({"video_path": f"/tmp/{call_id}.mp4"}),
+                    ),
                 ],
             ),
         )
+        # 2.0: tool_result blocks live on an ``assistant`` message; the
+        # video is a ``DataBlock`` (type="data" + video/* media_type).
         msgs.append(
             Msg(
-                name="system",
-                role="system",
+                name="assistant",
+                role="assistant",
                 content=[
                     ToolResultBlock(
                         type="tool_result",
@@ -49,8 +52,12 @@ def _view_video_history(pairs: list[tuple[str, str]]) -> list[Msg]:
                         name="view_video",
                         output=[
                             {
-                                "type": "video",
-                                "source": {"type": "url", "url": url},
+                                "type": "data",
+                                "source": {
+                                    "type": "url",
+                                    "url": url,
+                                    "media_type": "video/mp4",
+                                },
                             },
                         ],
                     ),
@@ -227,9 +234,11 @@ def test_promote_mixed_expired_and_fresh_keeps_only_fresh() -> None:
 
 
 def test_promote_empty_when_no_video_tool_results() -> None:
+    from agentscope.message import TextBlock
+
     msgs = [
-        Msg(name="user", role="user", content="hello"),
-        Msg(name="assistant", role="assistant", content="hi"),
+        Msg(name="user", role="user", content=[TextBlock(text="hello")]),
+        Msg(name="assistant", role="assistant", content=[TextBlock(text="hi")]),
     ]
     formatted = [
         {"role": "user", "content": "hello"},
@@ -261,8 +270,9 @@ def test_formatter_emits_video_url_for_glm5v_turbo_primary(monkeypatch) -> None:
     """
     import asyncio
 
-    from agentscope.message import TextBlock, VideoBlock
-    from agentscope.model._openai_model import OpenAIChatModel
+    from agentscope.credential._openai import OpenAICredential
+    from agentscope.message import DataBlock, TextBlock, URLSource
+    from agentscope.model import OpenAIChatModel
 
     from qwenpaw.agents.model_factory import _create_formatter_instance
     from qwenpaw.providers.provider_manager import (
@@ -296,18 +306,25 @@ def test_formatter_emits_video_url_for_glm5v_turbo_primary(monkeypatch) -> None:
         ),
     )
     try:
-        fmt = _create_formatter_instance(OpenAIChatModel)
+        # 2.0: ``_create_formatter_instance`` wraps the *instance's*
+        # native ``.formatter`` (models attach it in ``__init__``), so
+        # build a real OpenAIChatModel rather than passing the class.
+        model = OpenAIChatModel(
+            credential=OpenAICredential(api_key="sk-test"),
+            model="glm-5v-turbo",
+            stream=False,
+        )
+        fmt = _create_formatter_instance(model)
         msgs = [
             Msg(
                 name="user",
                 role="user",
                 content=[
-                    VideoBlock(
-                        type="video",
-                        source={
-                            "type": "url",
-                            "url": "https://media.example/clip.mp4",
-                        },
+                    DataBlock(
+                        source=URLSource(
+                            url="https://media.example/clip.mp4",
+                            media_type="video/mp4",
+                        ),
                     ),
                     TextBlock(type="text", text="describe"),
                 ],

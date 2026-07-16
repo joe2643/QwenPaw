@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import httpx
-from agentscope.message import ImageBlock, TextBlock
+from agentscope.message import DataBlock, TextBlock, URLSource
 from agentscope.tool import ToolResponse
 
 from qwenpaw.constant import DEFAULT_MEDIA_DIR
@@ -398,9 +398,14 @@ async def _post_and_render(
     model = payload.get("model", "grok-imagine-image-quality")
     return ToolResponse(
         content=[
-            ImageBlock(
-                type="image",
-                source={"type": "url", "url": str(image_path)},
+            DataBlock(
+                source=URLSource(
+                    url=f"file://{image_path}",
+                    media_type=(
+                        mimetypes.guess_type(str(image_path))[0]
+                        or "image/jpeg"
+                    ),
+                ),
             ),
             TextBlock(
                 type="text",

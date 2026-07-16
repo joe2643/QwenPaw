@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from agentscope.message import ImageBlock, TextBlock
+from agentscope.message import DataBlock, TextBlock, URLSource
 from agentscope.tool import ToolResponse
 
 logger = logging.getLogger(__name__)
@@ -602,11 +602,16 @@ async def signal_preview_sticker(
             "(pack not installed and no key available, or the RPC "
             "failed — try signal_install_sticker_pack first).",
         )
+    import mimetypes
+
+    media_type = mimetypes.guess_type(str(path))[0] or "image/webp"
     return ToolResponse(
         content=[
-            ImageBlock(
-                type="image",
-                source={"type": "url", "url": f"file://{path}"},
+            DataBlock(
+                source=URLSource(
+                    url=f"file://{path}",
+                    media_type=media_type,
+                ),
             ),
             TextBlock(
                 type="text",

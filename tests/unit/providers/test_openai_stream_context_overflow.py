@@ -25,7 +25,7 @@ from qwenpaw.providers.openai_chat_model_compat import (
 class _Harness(OpenAIChatModelCompat):
     async def parse(self, stream: Any) -> list[Any]:
         out = []
-        async for r in self._parse_openai_stream_response(
+        async for r in self._parse_stream_response(
             datetime.now(),
             stream,
         ):
@@ -56,6 +56,16 @@ class _FakeStream:
             raise StopAsyncIteration from exc
 
 
+def _btype(block: Any) -> Any:
+    """Read a block's ``type`` from a dict or an agentscope 2.0 pydantic
+    block (``TextBlock`` / ``ToolCallBlock``)."""
+    return block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+
+
+def _btext(block: Any) -> Any:
+    return block.get("text") if isinstance(block, dict) else getattr(block, "text", None)
+
+
 def _delta_chunk(
     *,
     content: str | None = None,
@@ -72,7 +82,13 @@ def _delta_chunk(
 
 
 def _model() -> _Harness:
-    return _Harness("glm-5v-turbo", api_key="sk-test", stream=True)
+    from agentscope.credential import OpenAICredential
+
+    return _Harness(
+        credential=OpenAICredential(api_key="sk-test"),
+        model="glm-5v-turbo",
+        stream=True,
+    )
 
 
 async def test_raises_on_model_context_window_exceeded() -> None:
@@ -122,8 +138,8 @@ async def test_length_finish_reason_with_real_content_does_not_raise() -> None:
     assert responses
     # Last response must contain the accumulated text.
     last = responses[-1]
-    text_blocks = [b for b in last.content if b.get("type") == "text"]
-    assert text_blocks and "world" in text_blocks[-1]["text"]
+    text_blocks = [b for b in last.content if _btype(b) == "text"]
+    assert text_blocks and "world" in _btext(text_blocks[-1])
 
 
 async def test_normal_stop_does_not_raise() -> None:
@@ -140,9 +156,9 @@ async def test_normal_stop_does_not_raise() -> None:
         b
         for r in responses
         for b in r.content
-        if b.get("type") == "text"
+        if _btype(b) == "text"
     ]
-    assert text_blocks and text_blocks[-1]["text"].endswith("!")
+    assert text_blocks and _btext(text_blocks[-1]).endswith("!")
 
 
 async def test_tool_call_stream_does_not_raise_on_length() -> None:
@@ -164,7 +180,7 @@ async def test_tool_call_stream_does_not_raise_on_length() -> None:
         b
         for r in responses
         for b in r.content
-        if b.get("type") == "tool_use"
+        if _btype(b) in ("tool_use", "tool_call")
     ]
     assert tool_blocks
 

@@ -30,6 +30,12 @@ def _make_mock_channel_manager(channels):
 
 def _make_mock_workspace(runner, channel_manager=None):
     ws = MagicMock()
+    # 2.0 removed the standalone ``runner`` service + ``make_process_from_
+    # runner``. The per-channel process is now ``ws.stream_query`` (a bound
+    # method of the workspace). We keep ``runner`` in services for the legacy
+    # descriptor tests but point ``ws.stream_query`` at ``runner.stream_query``
+    # so the "new process" the reload swaps in is an identity we can assert on.
+    ws.stream_query = runner.stream_query
     ws._service_manager = MagicMock()
     ws._service_manager.services = {
         "runner": runner,
@@ -96,26 +102,12 @@ class TestReloadChannelService:
 
         cm.set_workspace.assert_called_once_with(ws)
 
-    @pytest.mark.asyncio
-    async def test_no_runner_skips_update(self):
-        """If runner is not available, channels should not be modified."""
-        from qwenpaw.app.workspace.service_factories import (
-            reload_channel_service,
-        )
-
-        old_process = MagicMock(name="old")
-        ch = _make_mock_channel()
-        ch._process = old_process
-
-        cm = _make_mock_channel_manager([ch])
-        ws = MagicMock()
-        ws._service_manager = MagicMock()
-        ws._service_manager.services = {}  # no runner
-
-        await reload_channel_service(ws, cm)
-
-        # Process unchanged
-        assert ch._process is old_process
+    # NOTE: The legacy ``test_no_runner_skips_update`` was removed in the
+    # agentscope-2.0 port. 1.x looked up a separate ``runner`` service and
+    # skipped the swap when it was absent. 2.0 has no ``runner`` service —
+    # the per-channel process is ``ws.stream_query`` (a bound method of the
+    # workspace itself), which is always available — so there is no
+    # "runner missing → skip" path left to exercise.
 
     @pytest.mark.asyncio
     async def test_empty_channels_no_error(self):
@@ -469,36 +461,35 @@ class TestHotReloadChannelState:
 
     @pytest.mark.asyncio
     async def test_process_uses_correct_runner_without_reuse(self):
-        """Without reusable channel_manager, new channels get new runner."""
-        from qwenpaw.app.channels.utils import make_process_from_runner
+        """Without reusable channel_manager, new channels get the new
+        workspace's ``stream_query`` as their process.
 
-        old_runner = MagicMock()
-        old_runner.stream_query = MagicMock(name="old_stream")
-        new_runner = MagicMock()
-        new_runner.stream_query = MagicMock(name="new_stream")
+        2.0 dropped ``make_process_from_runner``; the process is simply
+        ``ws.stream_query`` (a bound method of the workspace), so two
+        distinct workspaces expose two distinct processes.
+        """
+        old_ws = MagicMock()
+        new_ws = MagicMock()
 
-        old_process = make_process_from_runner(old_runner)
-        new_process = make_process_from_runner(new_runner)
+        old_process = old_ws.stream_query
+        new_process = new_ws.stream_query
 
-        # They should be different bound methods
+        # They should be different bound methods.
         assert old_process is not new_process
-        assert old_process is old_runner.stream_query
-        assert new_process is new_runner.stream_query
+        assert old_process is old_ws.stream_query
+        assert new_process is new_ws.stream_query
 
     def test_reload_channel_service_updates_process(self):
-        """reload_channel_service should swap _process to new runner."""
+        """reload_channel_service swaps _process to the new ws.stream_query."""
         ch = MagicMock()
         ch._process = MagicMock(name="old")
         ch.channel = "whatsapp"
 
-        new_runner = MagicMock()
-        new_runner.stream_query = MagicMock(name="new_stream")
-        new_runner._health = True
+        new_ws = MagicMock()
 
-        # Simulate what reload_channel_service does
-        from qwenpaw.app.channels.utils import make_process_from_runner
-
-        new_process = make_process_from_runner(new_runner)
+        # Simulate what reload_channel_service does: new_process =
+        # ws.stream_query; ch._process = new_process.
+        new_process = new_ws.stream_query
         ch._process = new_process
 
-        assert ch._process is new_runner.stream_query
+        assert ch._process is new_ws.stream_query

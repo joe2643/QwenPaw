@@ -40,7 +40,7 @@ LIVE_LOCATION_PIGGYBACK_TTL_S = 30 * 60
 # hammer ``get_group_info`` on every outbound chunk."
 GROUP_PARTICIPANTS_TTL_S = 5 * 60
 
-from agentscope_runtime.engine.schemas.agent_schemas import (
+from ....schemas import (
     TextContent,
     ImageContent,
     AudioContent,
@@ -3265,9 +3265,7 @@ class WhatsAppChannel(BaseChannel):
                     # above, but channels suppress so users don't
                     # see scratch reasoning land alongside the
                     # actual reply.
-                    from agentscope_runtime.engine.schemas.agent_schemas import (  # noqa: E501
-                        MessageType,
-                    )
+                    from ....schemas import MessageType
 
                     if getattr(event, "type", None) != MessageType.REASONING:
                         await self.on_event_message_completed(
@@ -3284,9 +3282,7 @@ class WhatsAppChannel(BaseChannel):
                     if not txt or txt in text_parts:
                         continue
                     if self._filter_thinking:
-                        from agentscope_runtime.engine.schemas.agent_schemas import (
-                            MessageType,
-                        )
+                        from ....schemas import MessageType
 
                         if (
                             getattr(event, "type", None)

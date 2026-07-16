@@ -4,7 +4,7 @@ strip + path-preserving placeholder.
 
 Regression guard for the Claude OAuth 413 observed in production:
 a vision-only model (``supports_image=True``, ``supports_video=False``)
-received a ``view_video`` tool_result carrying a ``VideoBlock`` with
+received a ``view_video`` tool_result carrying a video ``DataBlock`` with
 a local path, and the Anthropic formatter forwarded it verbatim.
 The old all-or-nothing strip (keyed on ``supports_multimodal``)
 kept the block in, because ``supports_multimodal`` was True due to
@@ -14,9 +14,18 @@ and the path-preserving placeholder.
 
 from __future__ import annotations
 
-from agentscope.message import Msg
+from agentscope.message import (
+    Base64Source,
+    DataBlock,
+    Msg,
+    TextBlock,
+    ToolCallBlock,
+    ToolResultBlock,
+    URLSource,
+)
 
 from qwenpaw.agents.utils.message_request_normalizer import (
+    _extract_media_path,
     normalize_messages_for_model_request,
 )
 
@@ -26,7 +35,12 @@ from qwenpaw.agents.utils.message_request_normalizer import (
 # ---------------------------------------------------------------- #
 
 
-def _user_with_blocks(blocks: list[dict]) -> Msg:
+def _data(media_type: str, url: str) -> DataBlock:
+    """2.0 media block: ``DataBlock`` carrying a URL source."""
+    return DataBlock(source=URLSource(url=url, media_type=media_type))
+
+
+def _user_with_blocks(blocks: list) -> Msg:
     return Msg(
         name="user",
         role="user",
@@ -34,52 +48,110 @@ def _user_with_blocks(blocks: list[dict]) -> Msg:
     )
 
 
-def _paired_tool_result(output: list[dict]) -> list[Msg]:
-    """Return an [assistant tool_use, user tool_result] pair — the
-    normalizer's sanitizer drops orphaned tool_results, so tests
-    that care about tool_result shape must feed a matched pair.
+def _paired_tool_result(output: list) -> list[Msg]:
+    """Return a matched [user input, assistant tool_call, assistant
+    tool_result] sequence.
+
+    The normalizer's sanitizer drops orphaned tool_results, so tests
+    that care about tool_result shape must feed a matched pair.  A
+    leading real user message also establishes the current-turn
+    boundary so the tool_result is treated as current-turn context
+    (capability strip) rather than historical media (which would be
+    placeholdered regardless of model capability).  In agentscope 2.0
+    ``tool_result`` blocks live on an ``assistant`` message (``user`` /
+    ``system`` messages only accept text/data blocks).
     """
     return [
+        Msg(
+            name="user",
+            role="user",
+            content=[TextBlock(type="text", text="have a look at this")],
+        ),
         Msg(
             name="assistant",
             role="assistant",
             content=[
-                {
-                    "type": "tool_use",
-                    "id": "tr1",
-                    "name": "view_video",
-                    "input": {},
-                },
+                ToolCallBlock(
+                    type="tool_call",
+                    id="tr1",
+                    name="view_video",
+                    input="{}",
+                ),
             ],
         ),
         Msg(
-            name="user",
-            role="user",
+            name="assistant",
+            role="assistant",
             content=[
-                {
-                    "type": "tool_result",
-                    "id": "tr1",
-                    "name": "view_video",
-                    "output": output,
-                },
+                ToolResultBlock(
+                    type="tool_result",
+                    id="tr1",
+                    name="view_video",
+                    output=output,
+                ),
             ],
         ),
     ]
 
 
+def _btype(block) -> object:
+    return block.get("type") if isinstance(block, dict) else getattr(
+        block,
+        "type",
+        None,
+    )
+
+
+def _btext(block) -> str:
+    if isinstance(block, dict):
+        return block.get("text", "") or ""
+    return getattr(block, "text", "") or ""
+
+
+def _media_source_media_type(block) -> str:
+    if isinstance(block, dict):
+        src = block.get("source") or {}
+        return src.get("media_type", "") if isinstance(src, dict) else ""
+    src = getattr(block, "source", None)
+    return getattr(src, "media_type", "") or ""
+
+
+def _resolve_kind(block) -> object:
+    """Logical block kind: ``data`` blocks map to image/video/audio so
+    assertions can reason about media type regardless of the 2.0
+    ``DataBlock`` wrapper."""
+    btype = _btype(block)
+    if btype != "data":
+        return btype
+    mt = _media_source_media_type(block)
+    if mt.startswith("image/"):
+        return "image"
+    if mt.startswith("video/"):
+        return "video"
+    if mt.startswith("audio/"):
+        return "audio"
+    return "file"
+
+
 def _block_types(msg: Msg) -> list:
-    return [b.get("type") for b in msg.content if isinstance(b, dict)]
+    return [_resolve_kind(b) for b in msg.content]
+
+
+def _find_tool_result(msg: Msg):
+    for b in msg.content:
+        if _btype(b) == "tool_result":
+            return b
+    return None
 
 
 def _tool_result_output_types(msg: Msg) -> list:
-    for b in msg.content:
-        if isinstance(b, dict) and b.get("type") == "tool_result":
-            return [
-                o.get("type")
-                for o in b.get("output", [])
-                if isinstance(o, dict)
-            ]
-    return []
+    tr = _find_tool_result(msg)
+    if tr is None:
+        return []
+    output = tr["output"] if isinstance(tr, dict) else tr.output
+    if not isinstance(output, list):
+        return []
+    return [_resolve_kind(o) for o in output]
 
 
 # ---------------------------------------------------------------- #
@@ -92,15 +164,9 @@ def test_image_capable_model_strips_video_not_image() -> None:
     msgs = [
         _user_with_blocks(
             [
-                {"type": "text", "text": "see both"},
-                {
-                    "type": "image",
-                    "source": {"type": "url", "url": "/tmp/a.png"},
-                },
-                {
-                    "type": "video",
-                    "source": {"type": "url", "url": "/tmp/b.webm"},
-                },
+                TextBlock(type="text", text="see both"),
+                _data("image/png", "file:///tmp/a.png"),
+                _data("video/webm", "file:///tmp/b.webm"),
             ],
         ),
     ]
@@ -116,12 +182,9 @@ def test_image_capable_model_strips_video_not_image() -> None:
     assert "video" not in types  # stripped — model can't see video
     # Stripped video got replaced by a text placeholder that
     # preserves the path.
-    text_blocks = [
-        b
-        for b in out[0].content
-        if isinstance(b, dict) and b.get("type") == "text"
-    ]
-    placeholder_text = " ".join(b.get("text", "") for b in text_blocks)
+    placeholder_text = " ".join(
+        _btext(b) for b in out[0].content if _btype(b) == "text"
+    )
     assert "/tmp/b.webm" in placeholder_text
     assert "video" in placeholder_text.lower()
 
@@ -131,10 +194,7 @@ def test_video_capable_model_keeps_video() -> None:
     msgs = [
         _user_with_blocks(
             [
-                {
-                    "type": "video",
-                    "source": {"type": "url", "url": "/tmp/b.webm"},
-                },
+                _data("video/webm", "file:///tmp/b.webm"),
             ],
         ),
     ]
@@ -153,18 +213,9 @@ def test_text_only_model_strips_everything() -> None:
     msgs = [
         _user_with_blocks(
             [
-                {
-                    "type": "image",
-                    "source": {"type": "url", "url": "/tmp/x.png"},
-                },
-                {
-                    "type": "video",
-                    "source": {"type": "url", "url": "/tmp/y.mp4"},
-                },
-                {
-                    "type": "audio",
-                    "source": {"type": "url", "url": "/tmp/z.wav"},
-                },
+                _data("image/png", "file:///tmp/x.png"),
+                _data("video/mp4", "file:///tmp/y.mp4"),
+                _data("audio/wav", "file:///tmp/z.wav"),
             ],
         ),
     ]
@@ -188,10 +239,7 @@ def test_per_type_flag_none_defers_to_supports_multimodal() -> None:
     msgs = [
         _user_with_blocks(
             [
-                {
-                    "type": "image",
-                    "source": {"type": "url", "url": "/tmp/x.png"},
-                },
+                _data("image/png", "file:///tmp/x.png"),
             ],
         ),
     ]
@@ -211,15 +259,9 @@ def test_tool_result_output_strips_video_preserves_image() -> None:
     # The precise shape that blew up on Claude OAuth in production.
     msgs = _paired_tool_result(
         [
-            {
-                "type": "video",
-                "source": {"type": "url", "url": "/tmp/clip.webm"},
-            },
-            {"type": "text", "text": "view_video loaded the clip"},
-            {
-                "type": "image",
-                "source": {"type": "url", "url": "/tmp/thumb.jpg"},
-            },
+            _data("video/webm", "file:///tmp/clip.webm"),
+            TextBlock(type="text", text="view_video loaded the clip"),
+            _data("image/jpeg", "file:///tmp/thumb.jpg"),
         ],
     )
     out = normalize_messages_for_model_request(
@@ -229,20 +271,19 @@ def test_tool_result_output_strips_video_preserves_image() -> None:
         supports_video=False,
         supports_audio=False,
     )
-    # The tool_result message is the second output message.
-    tr_msg = out[1]
+    # Find the tool_result message in the normalized output.
+    tr_msg = next(m for m in out if _find_tool_result(m) is not None)
     output_types = _tool_result_output_types(tr_msg)
     # video → placeholder text, original text preserved, image kept.
     assert output_types == ["text", "text", "image"]
-    tool_result = next(
-        b
-        for b in tr_msg.content
-        if isinstance(b, dict) and b.get("type") == "tool_result"
+    tool_result = _find_tool_result(tr_msg)
+    output = (
+        tool_result["output"]
+        if isinstance(tool_result, dict)
+        else tool_result.output
     )
     all_text = " ".join(
-        o.get("text", "")
-        for o in tool_result["output"]
-        if isinstance(o, dict) and o.get("type") == "text"
+        _btext(o) for o in output if _btype(o) == "text"
     )
     assert "/tmp/clip.webm" in all_text
 
@@ -255,24 +296,24 @@ def test_tool_result_with_non_list_output_untouched() -> None:
             name="assistant",
             role="assistant",
             content=[
-                {
-                    "type": "tool_use",
-                    "id": "tr1",
-                    "name": "echo",
-                    "input": {},
-                },
+                ToolCallBlock(
+                    type="tool_call",
+                    id="tr1",
+                    name="echo",
+                    input="{}",
+                ),
             ],
         ),
         Msg(
-            name="user",
-            role="user",
+            name="assistant",
+            role="assistant",
             content=[
-                {
-                    "type": "tool_result",
-                    "id": "tr1",
-                    "name": "echo",
-                    "output": "just text",
-                },
+                ToolResultBlock(
+                    type="tool_result",
+                    id="tr1",
+                    name="echo",
+                    output="just text",
+                ),
             ],
         ),
     ]
@@ -280,8 +321,13 @@ def test_tool_result_with_non_list_output_untouched() -> None:
         msgs,
         supports_multimodal=False,
     )
-    tool_result = out[1].content[0]
-    assert tool_result["output"] == "just text"
+    tool_result = _find_tool_result(out[-1])
+    output = (
+        tool_result["output"]
+        if isinstance(tool_result, dict)
+        else tool_result.output
+    )
+    assert output == "just text"
 
 
 # ---------------------------------------------------------------- #
@@ -291,39 +337,41 @@ def test_tool_result_with_non_list_output_untouched() -> None:
 
 def test_path_preserved_from_different_source_shapes() -> None:
     # Blocks can carry the path under several keys depending on how
-    # the tool built them; the extractor walks the common ones.
+    # the tool built them; the extractor walks the common ones.  These
+    # cover legacy/alternate dict shapes ``_extract_media_path`` still
+    # has to recover from (tool outputs, chat-log enriched blocks).
     cases = [
-        {"type": "video", "source": {"type": "url", "url": "/p1"}},
-        {"type": "video", "source": {"type": "file_path", "path": "/p2"}},
-        {"type": "audio", "audio_url": "/p3"},
-        {"type": "image", "image_url": {"url": "/p4"}},
+        ({"type": "video", "source": {"type": "url", "url": "/p1"}}, "/p1"),
+        (
+            {"type": "video", "source": {"type": "file_path", "path": "/p2"}},
+            "/p2",
+        ),
+        ({"type": "audio", "audio_url": "/p3"}, "/p3"),
+        ({"type": "image", "image_url": {"url": "/p4"}}, "/p4"),
     ]
-    for block in cases:
-        out = normalize_messages_for_model_request(
-            [_user_with_blocks([block])],
-            supports_multimodal=False,
-        )
-        text = out[0].content[0]["text"]
-        expected = {
-            "/tmp/video": "/p1",
-            "file_path": "/p2",
-            "audio_url": "/p3",
-            "image_url_dict": "/p4",
-        }
-        for p in expected.values():
-            if p in text:
-                break
-        else:
-            raise AssertionError(f"path not preserved in {text!r}")
+    for block, expected in cases:
+        assert _extract_media_path(block) == expected
 
 
 def test_no_path_falls_back_to_generic_placeholder() -> None:
-    # No source / no URL ⇒ falls back to the old
-    # MEDIA_UNSUPPORTED_PLACEHOLDER string.
-    msgs = [_user_with_blocks([{"type": "video"}])]
+    # No recoverable path (base64 source, no url/file_path) ⇒ falls
+    # back to the MEDIA_UNSUPPORTED_PLACEHOLDER string.
+    msgs = [
+        _user_with_blocks(
+            [
+                DataBlock(
+                    source=Base64Source(
+                        type="base64",
+                        data="AAAA",
+                        media_type="video/mp4",
+                    ),
+                ),
+            ],
+        ),
+    ]
     out = normalize_messages_for_model_request(
         msgs,
         supports_multimodal=False,
     )
-    text = out[0].content[0]["text"]
+    text = _btext(out[0].content[0])
     assert "Media content removed" in text

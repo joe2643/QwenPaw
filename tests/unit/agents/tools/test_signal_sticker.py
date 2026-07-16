@@ -219,7 +219,7 @@ def test_validate_sticker_webp_accepts_512x512(tmp_path) -> None:
 async def test_list_sticker_packs_empty(fake_channel) -> None:
     fake_channel.client.list_sticker_packs.return_value = []
     res = await st.signal_list_sticker_packs()
-    assert res.content[0]["text"].strip() == "[]"
+    assert res.content[0].text.strip() == "[]"
 
 
 async def test_list_sticker_packs_shapes_output(fake_channel) -> None:
@@ -238,7 +238,7 @@ async def test_list_sticker_packs_shapes_output(fake_channel) -> None:
         "not-a-dict",
     ]
     res = await st.signal_list_sticker_packs()
-    data = json.loads(res.content[0]["text"])
+    data = json.loads(res.content[0].text)
     assert len(data) == 1
     entry = data[0]
     assert entry["title"] == "Crabs"
@@ -260,17 +260,19 @@ async def test_preview_sticker_returns_image_block_on_success(
     fake_channel.client.get_sticker.return_value = sticker_path
 
     res = await st.signal_preview_sticker("PACKID123", 0)
-    kinds = [c.get("type") for c in res.content]
-    assert "image" in kinds
+    # agentscope 2.0: the sticker image now rides in a DataBlock
+    # (type=="data", URLSource) rather than the old ImageBlock.
+    kinds = [c.type for c in res.content]
+    assert "data" in kinds
     assert "text" in kinds
     # URL points at the actual local file.
-    image = next(c for c in res.content if c.get("type") == "image")
-    assert str(sticker_path) in image["source"]["url"]
+    image = next(c for c in res.content if c.type == "data")
+    assert str(sticker_path) in str(image.source.url)
 
 
 async def test_preview_sticker_rejects_missing_pack_id(fake_channel) -> None:
     res = await st.signal_preview_sticker("   ", 0)
-    assert "pack_id is required" in res.content[0]["text"]
+    assert "pack_id is required" in res.content[0].text
     fake_channel.client.get_sticker.assert_not_awaited()
 
 
@@ -278,13 +280,13 @@ async def test_preview_sticker_rejects_non_int_sticker_id(
     fake_channel,
 ) -> None:
     res = await st.signal_preview_sticker("PACK", "not-an-int")  # type: ignore[arg-type]
-    assert "must be an integer" in res.content[0]["text"]
+    assert "must be an integer" in res.content[0].text
 
 
 async def test_preview_sticker_propagates_fetch_failure(fake_channel) -> None:
     fake_channel.client.get_sticker.return_value = None
     res = await st.signal_preview_sticker("PACKID", 3)
-    assert "could not fetch sticker" in res.content[0]["text"]
+    assert "could not fetch sticker" in res.content[0].text
 
 
 # ─────────────────────────── install ───────────────────────────────
@@ -294,7 +296,7 @@ async def test_install_sticker_pack_requires_both_fields(
     fake_channel,
 ) -> None:
     res = await st.signal_install_sticker_pack("", "KEY")
-    assert "both pack_id and pack_key" in res.content[0]["text"]
+    assert "both pack_id and pack_key" in res.content[0].text
     fake_channel.client.add_sticker_pack.assert_not_awaited()
 
 
@@ -305,7 +307,7 @@ async def test_install_sticker_pack_calls_rpc(fake_channel) -> None:
         "PACKID",
         "PACKKEY",
     )
-    assert "Installed sticker pack" in res.content[0]["text"]
+    assert "Installed sticker pack" in res.content[0].text
 
 
 async def test_install_sticker_pack_surfaces_rpc_failure(
@@ -313,7 +315,7 @@ async def test_install_sticker_pack_surfaces_rpc_failure(
 ) -> None:
     fake_channel.client.add_sticker_pack.return_value = False
     res = await st.signal_install_sticker_pack("PACKID", "PACKKEY")
-    assert "addStickerPack failed" in res.content[0]["text"]
+    assert "addStickerPack failed" in res.content[0].text
 
 
 # ─────────────────────────── create ────────────────────────────────
@@ -336,7 +338,7 @@ async def test_create_sticker_pack_validates_every_sticker_up_front(
             {"path": str(good)},  # missing emoji
         ],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     # All three failure modes should appear — no staging should occur.
     # With the WebP→APNG auto-transcode in front, gibberish bytes
     # surface as a Pillow decoder error wrapped as ``transcode failed:
@@ -366,7 +368,7 @@ async def test_create_sticker_pack_stages_and_uploads(
             {"path": str(s1), "emoji": "🐚"},
         ],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     # Return shape: human preamble + JSON blob.  The JSON is the
     # agent-consumable surface; the preamble is purely cosmetic.
     payload = json.loads(text[text.index("{") :])
@@ -413,7 +415,7 @@ async def test_create_sticker_pack_surfaces_upload_failure_with_staging_path(
         "A",
         stickers=[{"path": str(s0), "emoji": "🦀"}],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     assert "uploadStickerPack failed" in text
     # Staging dir path should be in the error so the agent can
     # retry or inspect.
@@ -426,7 +428,7 @@ async def test_create_sticker_pack_rejects_empty_title(fake_channel) -> None:
         "Me",
         stickers=[{"path": "/x", "emoji": "🙂"}],
     )
-    assert "title and author" in res.content[0]["text"]
+    assert "title and author" in res.content[0].text
 
 
 async def test_create_sticker_pack_rejects_too_many_stickers(
@@ -439,7 +441,7 @@ async def test_create_sticker_pack_rejects_too_many_stickers(
         "A",
         stickers=[{"path": str(s0), "emoji": "🙂"}] * 201,
     )
-    assert "200 stickers" in res.content[0]["text"]
+    assert "200 stickers" in res.content[0].text
 
 
 # ────────────────── auto-transcode (WebP → PNG/APNG) ───────────────
@@ -466,7 +468,7 @@ async def test_create_sticker_pack_transcodes_animated_webp_to_apng(
         "Author",
         stickers=[{"path": str(src), "emoji": "🌀"}],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     payload = json.loads(text[text.index("{") :])
     assert payload["pack_id"] == "APACK"
     # Per-sticker response should flag the entry as transcoded and
@@ -516,7 +518,7 @@ async def test_create_sticker_pack_transcodes_static_webp_to_png(
         stickers=[{"path": str(src), "emoji": "🌸"}],
     )
     payload = json.loads(
-        res.content[0]["text"][res.content[0]["text"].index("{") :],
+        res.content[0].text[res.content[0].text.index("{") :],
     )
     assert payload["stickers"][0]["transcoded"] is True
 
@@ -566,7 +568,7 @@ async def test_create_sticker_pack_dedups_byte_identical_inputs(
             {"path": str(src_b), "emoji": "🅱️"},
         ],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     payload = json.loads(text[text.index("{") :])
 
     # Only 2 unique stickers should make it through (entries 0 + 2),
@@ -616,7 +618,7 @@ async def test_create_sticker_pack_passes_through_native_png(
         stickers=[{"path": str(src), "emoji": "✨"}],
     )
     payload = json.loads(
-        res.content[0]["text"][res.content[0]["text"].index("{") :],
+        res.content[0].text[res.content[0].text.index("{") :],
     )
     assert payload["stickers"][0]["transcoded"] is False
     assert payload["stickers"][0]["source_path"].endswith("native.png")
@@ -640,8 +642,8 @@ async def test_send_sticker_dm(fake_channel) -> None:
         3,
         is_group=False,
     )
-    assert "Sent sticker" in res.content[0]["text"]
-    assert "1700000000" in res.content[0]["text"]
+    assert "Sent sticker" in res.content[0].text
+    assert "1700000000" in res.content[0].text
 
 
 async def test_send_sticker_group(fake_channel) -> None:
@@ -658,13 +660,13 @@ async def test_send_sticker_group(fake_channel) -> None:
         0,
         is_group=True,
     )
-    assert "(group)" in res.content[0]["text"]
+    assert "(group)" in res.content[0].text
 
 
 async def test_send_sticker_surfaces_rpc_failure(fake_channel) -> None:
     fake_channel.client.send_sticker_message.return_value = None
     res = await st.signal_send_sticker("PACKID", 0, "+1")
-    assert "failed" in res.content[0]["text"]
+    assert "failed" in res.content[0].text
 
 
 # ─────────────────────────── channel-missing error path ─────────────
@@ -699,7 +701,7 @@ async def test_tools_return_clean_error_when_channel_missing(
         st.signal_send_sticker("PACKID", 0, "+1"),
     ):
         res = await call
-        assert "Error: no signal channel" in res.content[0]["text"]
+        assert "Error: no signal channel" in res.content[0].text
 
 
 # ─────────────────────────── prepare_sticker_webp ──────────────────
@@ -713,7 +715,7 @@ async def test_prepare_sticker_webp_happy_path(tmp_path) -> None:
     src = tmp_path / "in.png"
     Image.new("RGBA", (800, 600), (255, 0, 0, 255)).save(src)
     res = await st.signal_prepare_sticker_webp(str(src))
-    out_path_str = res.content[0]["text"].strip()
+    out_path_str = res.content[0].text.strip()
     out = Path(out_path_str)
     assert out.is_file()
     # Convert validates => same invariants as pack upload expects.
@@ -722,13 +724,13 @@ async def test_prepare_sticker_webp_happy_path(tmp_path) -> None:
 
 async def test_prepare_sticker_webp_missing_input(tmp_path) -> None:
     res = await st.signal_prepare_sticker_webp(str(tmp_path / "nope.png"))
-    assert "Error:" in res.content[0]["text"]
-    assert "not found" in res.content[0]["text"]
+    assert "Error:" in res.content[0].text
+    assert "not found" in res.content[0].text
 
 
 async def test_prepare_sticker_webp_rejects_empty_input() -> None:
     res = await st.signal_prepare_sticker_webp("")
-    assert "input_path is required" in res.content[0]["text"]
+    assert "input_path is required" in res.content[0].text
 
 
 # ─────────────────────────── create returns sticker_ids ─────────────
@@ -755,7 +757,7 @@ async def test_create_sticker_pack_returns_id_mapping(
         ],
     )
     # Payload is a JSON blob after a human-readable preamble line.
-    text = res.content[0]["text"]
+    text = res.content[0].text
     blob = text[text.index("{") :]
     payload = json.loads(blob)
     assert payload["pack_id"] == "NEW"
@@ -803,7 +805,7 @@ async def test_send_sticker_auto_resolves_dm_from_context(
             3,
             is_group=False,
         )
-        assert "Sent sticker" in res.content[0]["text"]
+        assert "Sent sticker" in res.content[0].text
     finally:
         agent_context.set_current_channel_meta(None)
 
@@ -847,7 +849,7 @@ async def test_send_sticker_auto_resolve_rejects_when_no_context(
 
     agent_context.set_current_channel_meta(None)
     res = await st.signal_send_sticker("PACK", 0)
-    assert "no current Signal request context" in res.content[0]["text"]
+    assert "no current Signal request context" in res.content[0].text
     fake_channel.client.send_sticker_message.assert_not_awaited()
 
 
@@ -867,7 +869,7 @@ async def test_send_sticker_auto_resolve_rejects_non_signal_context(
     )
     try:
         res = await st.signal_send_sticker("PACK", 0)
-        assert "no current Signal request context" in res.content[0]["text"]
+        assert "no current Signal request context" in res.content[0].text
         fake_channel.client.send_sticker_message.assert_not_awaited()
     finally:
         agent_context.set_current_channel_meta(None)
@@ -940,7 +942,7 @@ async def test_add_stickers_to_pack_merges_existing_and_new(
         base_pack_id,
         new_stickers=[{"path": str(new_src), "emoji": "🦀"}],
     )
-    text = res.content[0]["text"]
+    text = res.content[0].text
     payload = json.loads(text[text.index("{") :])
     assert payload["pack_id"] == "NEWPACK"
     assert payload["previous_pack_id"] == base_pack_id
@@ -983,7 +985,7 @@ async def test_add_stickers_to_pack_rejects_missing_base(
         "MISSINGPACK",
         new_stickers=[{"path": str(s0), "emoji": "🦀"}],
     )
-    assert "not found" in res.content[0]["text"]
+    assert "not found" in res.content[0].text
     fake_channel.client.upload_sticker_pack.assert_not_awaited()
 
 
@@ -1006,7 +1008,7 @@ async def test_add_stickers_to_pack_rejects_over_cap(
         "P",
         new_stickers=[{"path": str(s0), "emoji": "🦀"}] * 5,
     )
-    assert "200" in res.content[0]["text"]
+    assert "200" in res.content[0].text
     fake_channel.client.upload_sticker_pack.assert_not_awaited()
 
 
@@ -1190,7 +1192,7 @@ async def test_list_packs_merges_registry_fields(fake_channel) -> None:
         },
     ]
     res = await st.signal_list_sticker_packs()
-    data = json.loads(res.content[0]["text"])
+    data = json.loads(res.content[0].text)
     entry = next(e for e in data if e["pack_id"] == "P1")
     assert entry["title"] == "Crabs"  # from signal-cli
     assert entry["label"] == "crabs-v1"  # from registry
@@ -1219,7 +1221,7 @@ async def test_list_packs_surfaces_registry_only_entries(
     )
     fake_channel.client.list_sticker_packs.return_value = []
     res = await st.signal_list_sticker_packs()
-    data = json.loads(res.content[0]["text"])
+    data = json.loads(res.content[0].text)
     entry = next(e for e in data if e["pack_id"] == "GHOST")
     assert entry["label"] == "lost"
     assert entry["installed"] is False
@@ -1241,7 +1243,7 @@ async def test_list_packs_marks_external_when_signal_cli_only(
         },
     ]
     res = await st.signal_list_sticker_packs()
-    data = json.loads(res.content[0]["text"])
+    data = json.loads(res.content[0].text)
     entry = next(e for e in data if e["pack_id"] == "EXT")
     assert entry["source"] == "external"
     assert entry["label"] == ""
@@ -1272,7 +1274,7 @@ async def test_add_stickers_to_pack_surfaces_fetch_failure(
         "P",
         new_stickers=[{"path": str(s0), "emoji": "🦀"}],
     )
-    assert "failed to fetch existing sticker" in res.content[0]["text"]
+    assert "failed to fetch existing sticker" in res.content[0].text
     fake_channel.client.upload_sticker_pack.assert_not_awaited()
 
 

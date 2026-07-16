@@ -40,10 +40,17 @@ class _FakeWorkspace:
 
 
 def _attach_module_logger(caplog):
-    """Ensure records from the module logger reach caplog."""
+    """Ensure records from the module logger reach caplog.
+
+    caplog's handler is installed on the *root* logger, so enabling
+    propagation is sufficient for records to be captured. We must NOT
+    also ``addHandler(caplog.handler)`` on the module logger: after the
+    2.0 refactor the module lives at exactly ``qwenpaw.app.multi_agent_
+    manager`` (the name hardcoded here), so a direct add + propagation
+    would capture every record twice — breaking exact-count assertions.
+    """
     logger = logging.getLogger("qwenpaw.app.multi_agent_manager")
     logger.propagate = True
-    logger.addHandler(caplog.handler)
     return logger
 
 

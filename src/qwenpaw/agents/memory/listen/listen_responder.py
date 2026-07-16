@@ -33,8 +33,8 @@ import logging
 import os
 from typing import TYPE_CHECKING, Any, List, Optional
 
-from agentscope.agent import ReActAgent
-from agentscope.message import Msg
+from agentscope.agent import Agent, ReActConfig
+from agentscope.message import Msg, TextBlock
 
 from ....config.config import load_agent_config
 from ...model_factory import create_model_and_formatter
@@ -50,6 +50,75 @@ if TYPE_CHECKING:  # pragma: no cover
     from ....app.workspace import Workspace
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# agentscope 2.0 transient-agent helpers.
+#
+# 2.0 removed ``ReActAgent`` (+ its ``formatter`` / ``memory`` kwargs) and
+# ``InMemoryMemory``.  The base ``agentscope.agent.Agent`` now carries its
+# conversation on ``agent.state.context`` (a list of ``Msg``) and takes a
+# ``ReActConfig`` for the reasoning-loop budget.  These helpers mirror the
+# sibling ``proactive_responder`` port: attach the formatter to the innermost
+# model, then seed the transient agent's context from a persisted snapshot.
+# ---------------------------------------------------------------------------
+
+
+def _attach_formatter(model: Any, formatter: Any) -> None:
+    """Attach *formatter* to the innermost wrapped model.
+
+    2.0's ``Agent`` has no ``formatter`` constructor arg — the formatter
+    rides on the model.  Drill through the project's wrapper chain
+    (``RetryChatModel._inner`` / ``TokenRecordingModelWrapper._model``) to the
+    real model and set ``.formatter`` in place, matching proactive_responder.
+    """
+    if formatter is None:
+        return
+    innermost = model
+    while hasattr(innermost, "_inner"):
+        innermost = innermost._inner  # pylint: disable=protected-access
+    while hasattr(innermost, "_model"):
+        innermost = innermost._model  # pylint: disable=protected-access
+    if hasattr(innermost, "formatter"):
+        innermost.formatter = formatter
+
+
+def _inject_context(
+    agent: "Agent",
+    messages: Optional[List[Any]],
+    summary: str = "",
+) -> None:
+    """Seed a transient 2.0 agent's conversation from a snapshot.
+
+    Replaces the 1.x ``memory=InMemoryMemory(...)`` constructor kwarg: the
+    agent's persisted history lives on ``agent.state.context`` and its
+    compressed summary on ``agent.state.summary``.
+    """
+    if messages:
+        agent.state.context = list(messages)
+    if summary:
+        agent.state.summary = summary
+
+
+def _extract_context_from_state(state: Any) -> tuple[List[Any], str]:
+    """Return ``(messages, summary)`` from a persisted session-state dict.
+
+    2.0 stores the agent's memory under ``state["agent"]["state"]`` as an
+    ``AgentState`` dump (``context`` list of ``Msg`` + ``summary``).  Mirrors
+    the reader in ``app/chats/api.py``.  Returns empty on any failure so the
+    caller degrades to a persona-less transient agent rather than aborting.
+    """
+    agent_raw = (state or {}).get("agent", {}) or {}
+    state_raw = agent_raw.get("state")
+    if isinstance(state_raw, dict):
+        try:
+            from agentscope.state import AgentState
+
+            agent_state = AgentState.model_validate(state_raw)
+            return list(agent_state.context), (agent_state.summary or "")
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.debug("listen: failed to parse agent.state: %s", e)
+    return [], ""
 
 
 # Hard caps on the rendered chatter excerpt — keeps the prompt focused
@@ -152,48 +221,31 @@ async def _load_session_history(
     if not state:
         return ""
 
-    memory_state = state.get("agent", {}).get("memory")
-    if not memory_state:
+    # 2.0: the chat's memory lives on ``state["agent"]["state"].context``
+    # (a list of ``Msg``).  ``_extract_context_from_state`` mirrors the
+    # reader in ``app/chats/api.py``.
+    messages, _summary = _extract_context_from_state(state)
+    if not messages:
         return ""
 
-    try:
-        from agentscope.memory import InMemoryMemory
-
-        memory = InMemoryMemory()
-        memory.load_state_dict(memory_state, strict=False)
-        messages = await memory.get_memory()
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.debug(
-            "listen: failed to materialise InMemoryMemory for "
-            "%s/%s: %s",
-            config.channel_name,
-            session_id,
-            e,
-        )
-        return ""
-
-    # ``get_memory()`` returns oldest-first; iterate in reverse so we keep
-    # the tail (newest) when we hit the char cap, then reverse the kept
-    # subset back to oldest-first for prompt readability.
+    # ``context`` is oldest-first; iterate in reverse so we keep the tail
+    # (newest) when we hit the char cap, then reverse the kept subset back
+    # to oldest-first for prompt readability.
     selected: List[str] = []
     total = 0
     for msg in reversed(messages):
         role = getattr(msg, "role", "") or "?"
+        if hasattr(role, "value"):
+            role = role.value
         if role == "system":
             continue
-        content = getattr(msg, "content", None)
-        text_parts: List[str] = []
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "text":
-                    txt = block.get("text") or ""
-                    if txt.strip():
-                        text_parts.append(txt.strip())
-        elif isinstance(content, str) and content.strip():
-            text_parts.append(content.strip())
-        if not text_parts:
+        try:
+            text = msg.get_text_content() or ""
+        except Exception:  # pylint: disable=broad-exception-caught
+            text = ""
+        if not text.strip():
             continue
-        body = " ".join(text_parts).replace("\n", " ")[:400]
+        body = text.strip().replace("\n", " ")[:400]
         line = f"[{role}]: {body}"
         if total + len(line) > max_chars:
             break
@@ -420,7 +472,7 @@ async def _ask_with_snapshot(
     """
     from agentscope.tool import Toolkit
 
-    snapshot_memory = await _snapshot_session_memory(workspace, config)
+    context_msgs, summary = await _snapshot_session_context(workspace, config)
 
     main_agent = getattr(workspace, "agent", None)
     if main_agent is not None:
@@ -449,18 +501,22 @@ async def _ask_with_snapshot(
     # reasoning/thinking the provider would do otherwise.  Each tick
     # gets a fresh model instance so this mutation is local.
     _disable_thinking_on_model(model)
+    _attach_formatter(model, formatter)
 
-    sub_agent = ReActAgent(
+    sub_agent = Agent(
         name=agent_name,
         model=model,
-        sys_prompt=decision_sys_prompt,
+        system_prompt=decision_sys_prompt,
         toolkit=Toolkit(),  # still no tools — decision is text-only
-        formatter=formatter,
-        memory=snapshot_memory,
-        max_iters=1,
+        react_config=ReActConfig(max_iters=1),
     )
+    _inject_context(sub_agent, context_msgs, summary)
     response = await sub_agent.reply(
-        Msg(name="User", role="user", content=prompt_text),
+        Msg(
+            name="User",
+            role="user",
+            content=[TextBlock(type="text", text=prompt_text)],
+        ),
     )
     raw = "" if response is None else (response.get_text_content() or "")
     return prompt_text, raw
@@ -500,17 +556,20 @@ async def _ask_with_text_render(
     prompt_text = persona_block + template.format(history=history_text)
 
     model, formatter = create_model_and_formatter(agent_id=agent_id)
-    sub_agent = ReActAgent(
+    _attach_formatter(model, formatter)
+    sub_agent = Agent(
         name="ListenDecider",
         model=model,
-        sys_prompt="You are a quiet observer in a group chat.",
+        system_prompt="You are a quiet observer in a group chat.",
         toolkit=Toolkit(),
-        formatter=formatter,
-        memory=None,
-        max_iters=1,
+        react_config=ReActConfig(max_iters=1),
     )
     response = await sub_agent.reply(
-        Msg(name="User", role="user", content=prompt_text),
+        Msg(
+            name="User",
+            role="user",
+            content=[TextBlock(type="text", text=prompt_text)],
+        ),
     )
     raw = "" if response is None else (response.get_text_content() or "")
     return prompt_text, raw
@@ -627,9 +686,10 @@ async def should_chime_in(
 def _build_action_agent(
     workspace: "Workspace",
     config: ListenConfig,
-    snapshot_memory: Any,
-) -> ReActAgent:
-    """Build a transient ReActAgent for one chime-in.
+    context_msgs: Optional[List[Any]],
+    summary: str = "",
+) -> "Agent":
+    """Build a transient 2.0 ``Agent`` for one chime-in.
 
     Uses the main agent's toolkit so the action step has the full tool
     stack (web_search, calculators, channel tools, etc.).  Sys prompt
@@ -672,220 +732,45 @@ def _build_action_agent(
         toolkit = Toolkit()
 
     model, formatter = create_model_and_formatter(agent_id=agent_id)
+    _attach_formatter(model, formatter)
 
-    return ReActAgent(
+    agent = Agent(
         name=agent_name,
         model=model,
-        sys_prompt=sys_prompt,
+        system_prompt=sys_prompt,
         toolkit=toolkit,
-        formatter=formatter,
-        memory=snapshot_memory,
-        max_iters=_LISTEN_ACTION_MAX_ITERS,
+        react_config=ReActConfig(max_iters=_LISTEN_ACTION_MAX_ITERS),
     )
+    _inject_context(agent, context_msgs, summary)
+    return agent
 
 
-async def _maybe_compact_snapshot(
+async def _snapshot_session_context(
     workspace: "Workspace",
     config: ListenConfig,
-    snapshot_memory: Any,
-) -> Any:
-    """Compact ``snapshot_memory`` in-place when it exceeds the main
-    agent's compaction threshold.
+) -> tuple[List[Any], str]:
+    """Read the chat's persisted 2.0 agent memory into ``(msgs, summary)``.
 
-    Reuses ``workspace.agent.context_manager.compact_context`` (the
-    same LLM call the main agent runs in its ``pre_reasoning`` hook)
-    so listen inherits the agent's compaction prompt + summary
-    template.  If the workspace doesn't have a context manager (rare
-    — only when the main agent's config disables it), we leave the
-    snapshot alone; the action LLM call may fail with
-    context-window-exceeded and the action step will log + skip.
+    Returns the ``AgentState.context`` (a list of ``Msg``) plus the compressed
+    summary for the chat.  Callers seed a transient agent's
+    ``agent.state.context`` from this via :func:`_inject_context`.
 
-    Returns the (possibly compacted) snapshot.  On any failure we
-    return the original snapshot so the action can still try its
-    luck rather than the whole tick disappearing silently.
+    Returns ``([], "")`` on any failure — the action/decision agent still
+    runs, just without persona context.
+
+    Note: 2.0's ``Agent`` compresses its own context during reasoning
+    (``ContextConfig``), so — unlike the 1.x path — there is no separate
+    pre-compaction step; an oversized snapshot is handled by the agent.
     """
-    agent_id = config.agent_id or ""
-    if not agent_id:
-        return snapshot_memory
-
-    try:
-        agent_config = load_agent_config(agent_id)
-    except Exception:  # pylint: disable=broad-exception-caught
-        return snapshot_memory
-    if agent_config is None:
-        return snapshot_memory
-
-    main_agent = getattr(workspace, "agent", None)
-    cm = getattr(main_agent, "context_manager", None) if main_agent else None
-    if cm is None:
-        return snapshot_memory
-
-    try:
-        from ...utils.token_counter import get_token_counter
-
-        token_counter = get_token_counter(agent_config)
-    except Exception:  # pylint: disable=broad-exception-caught
-        return snapshot_memory
-
-    try:
-        messages = await snapshot_memory.get_memory(prepend_summary=False)
-    except Exception:  # pylint: disable=broad-exception-caught
-        return snapshot_memory
-    if not messages:
-        return snapshot_memory
-
-    running_config = agent_config.running
-    ccc = running_config.light_context_config.context_compact_config
-
-    # Compute the same left-after-sys threshold the main agent uses.
-    sys_text = (
-        getattr(main_agent, "sys_prompt", "") or ""
-        if main_agent is not None
-        else ""
-    )
-    try:
-        sys_token_count = (
-            await token_counter.count(messages=[], text=sys_text)
-            if sys_text
-            else 0
-        )
-    except Exception:  # pylint: disable=broad-exception-caught
-        sys_token_count = 0
-
-    context_compact_threshold = int(
-        running_config.max_input_length * ccc.compact_threshold_ratio,
-    )
-    context_compact_reserve = int(
-        running_config.max_input_length * ccc.reserve_threshold_ratio,
-    )
-    left_compact_threshold = context_compact_threshold - sys_token_count
-    if left_compact_threshold <= 0:
-        return snapshot_memory
-
-    # Split the snapshot via the context manager's own helper so the
-    # tail-keep heuristic stays consistent with what the main agent
-    # would have done.
-    try:
-        (
-            messages_to_compact,
-            messages_to_keep,
-            _ctx_total_tokens,
-            _ctx_keep_tokens,
-        ) = await cm._check_context(  # pylint: disable=protected-access
-            messages=messages,
-            context_compact_threshold=left_compact_threshold,
-            context_compact_reserve=context_compact_reserve,
-            as_token_counter=token_counter,
-        )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.debug(
-            "listen: _check_context failed for %s:%s — %s",
-            config.channel_name,
-            config.chat_id,
-            e,
-        )
-        return snapshot_memory
-
-    if not messages_to_compact:
-        return snapshot_memory
-
-    logger.info(
-        "listen: compacting snapshot for %s:%s "
-        "(compact=%d, keep=%d, threshold=%d)",
-        config.channel_name,
-        config.chat_id,
-        len(messages_to_compact),
-        len(messages_to_keep),
-        left_compact_threshold,
-    )
-
-    try:
-        prev_summary = snapshot_memory.get_compressed_summary() or ""
-    except Exception:  # pylint: disable=broad-exception-caught
-        prev_summary = ""
-
-    try:
-        result = await cm.compact_context(
-            messages=messages_to_compact,
-            previous_summary=prev_summary,
-        )
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "listen: snapshot compaction LLM call failed for %s:%s — %s",
-            config.channel_name,
-            config.chat_id,
-            e,
-        )
-        return snapshot_memory
-
-    if not result.get("success"):
-        logger.info(
-            "listen: snapshot compaction skipped (reason=%s) for %s:%s",
-            result.get("reason", "unknown"),
-            config.channel_name,
-            config.chat_id,
-        )
-        return snapshot_memory
-
-    compact_content = result.get("history_compact") or ""
-    if not compact_content:
-        return snapshot_memory
-
-    # Apply: drop compacted messages from snapshot.content, set new
-    # summary.  We mutate the snapshot in place — it's a transient
-    # InMemoryMemory created just for this tick, never persisted.
-    keep_ids = {
-        getattr(m, "id", None) for m in messages_to_keep
-    }
-    keep_ids.discard(None)
-    try:
-        snapshot_memory.content = [
-            (msg, marks)
-            for msg, marks in snapshot_memory.content
-            if getattr(msg, "id", None) in keep_ids
-        ]
-        await snapshot_memory.update_compressed_summary(compact_content)
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "listen: applying compacted summary to snapshot failed "
-            "for %s:%s — %s",
-            config.channel_name,
-            config.chat_id,
-            e,
-        )
-        return snapshot_memory
-
-    logger.info(
-        "listen: snapshot compacted for %s:%s — before=%d after=%d (tokens)",
-        config.channel_name,
-        config.chat_id,
-        result.get("before_tokens", 0),
-        result.get("after_tokens", 0),
-    )
-    return snapshot_memory
-
-
-async def _snapshot_session_memory(
-    workspace: "Workspace",
-    config: ListenConfig,
-) -> Any:
-    """Build an InMemoryMemory loaded with the chat's persisted state.
-
-    Returns a fresh empty InMemoryMemory on any failure — the action
-    agent still runs, just without persona context.
-    """
-    from agentscope.memory import InMemoryMemory
-
-    memory = InMemoryMemory()
     session_id = config.session_id or ""
     if not session_id:
-        return memory
+        return [], ""
     user_id = config.user_id or session_id
 
     runner = getattr(workspace, "runner", None)
     session_svc = getattr(runner, "session", None) if runner else None
     if session_svc is None:
-        return memory
+        return [], ""
 
     try:
         state = await session_svc.get_session_state_dict(
@@ -901,27 +786,9 @@ async def _snapshot_session_memory(
             session_id,
             e,
         )
-        return memory
+        return [], ""
 
-    memory_state = (state or {}).get("agent", {}).get("memory")
-    if not memory_state:
-        return memory
-
-    try:
-        memory.load_state_dict(memory_state, strict=False)
-    except Exception as e:  # pylint: disable=broad-exception-caught
-        logger.warning(
-            "listen: snapshot load_state_dict failed for %s:%s — %s",
-            config.channel_name,
-            session_id,
-            e,
-        )
-        # Return the empty memory rather than a partially-loaded one —
-        # cleaner failure mode.
-        from agentscope.memory import InMemoryMemory as _IM
-
-        return _IM()
-    return memory
+    return _extract_context_from_state(state)
 
 
 async def _append_chime_to_real_session(
@@ -950,7 +817,7 @@ async def _append_chime_to_real_session(
         return False
 
     try:
-        from agentscope.memory import InMemoryMemory
+        from agentscope.state import AgentState
         from agentscope.message import Msg, TextBlock
     except Exception:  # pylint: disable=broad-exception-caught
         return False
@@ -973,17 +840,24 @@ async def _append_chime_to_real_session(
         )
         return False
 
-    existing_memory_dict = (state or {}).get("agent", {}).get("memory") or {}
-    if not isinstance(existing_memory_dict, dict):
-        existing_memory_dict = {}
-
-    memory = InMemoryMemory()
-    if existing_memory_dict:
+    # 2.0: the chat's memory is an ``AgentState`` dump under
+    # ``state["agent"]["state"]`` (context list of ``Msg`` + summary).  We
+    # rebuild the AgentState, append the tagged chime-in ``Msg`` to its
+    # context, and write the whole dump back under ``agent.state``.  The
+    # sibling ``agent.scroll`` bookkeeping is left untouched (we only write
+    # the ``state`` sub-key), so no manual merge of compaction tombstones is
+    # needed as it was on the 1.x InMemoryMemory path.
+    agent_raw = (state or {}).get("agent", {}) or {}
+    state_raw = agent_raw.get("state")
+    agent_state = None
+    if isinstance(state_raw, dict):
         try:
-            memory.load_state_dict(existing_memory_dict, strict=False)
+            agent_state = AgentState.model_validate(state_raw)
         except Exception:  # pylint: disable=broad-exception-caught
             # Corrupted state — start fresh rather than drop the chime.
-            memory = InMemoryMemory()
+            agent_state = None
+    if agent_state is None:
+        agent_state = AgentState()
 
     try:
         listen_msg = Msg(
@@ -996,7 +870,7 @@ async def _append_chime_to_real_session(
                 ),
             ],
         )
-        await memory.add(listen_msg)
+        agent_state.context.append(listen_msg)
     except Exception as e:  # pylint: disable=broad-exception-caught
         logger.warning(
             "listen: building assistant Msg for memory append "
@@ -1005,26 +879,11 @@ async def _append_chime_to_real_session(
         )
         return False
 
-    # CRITICAL: preserve qwenpaw-specific agent.memory keys that the
-    # base agentscope InMemoryMemory doesn't know about.  Without this,
-    # ``_compressed_msg_ids`` (sibling-write tombstones) and
-    # ``_compressed_msg_evicted_count`` get wiped on every listen
-    # append, defeating the merge-on-save guard that stops a concurrent
-    # reply with a pre-compaction baseline from resurrecting compacted
-    # messages.  Symptom we hit in prod: 17-msg post-compact state grew
-    # back to 223 msgs on the next reply, 5 minutes after compaction.
-    #
-    # The merge starts from the existing dict and only overlays the
-    # keys that the base class actually serialized (content +
-    # _compressed_summary).  Unknown keys flow through untouched.
-    merged_memory_dict = dict(existing_memory_dict)
-    merged_memory_dict.update(memory.state_dict())
-
     try:
         await session_svc.update_session_state(
             session_id=session_id,
-            key="agent.memory",
-            value=merged_memory_dict,
+            key="agent.state",
+            value=agent_state.model_dump(mode="json"),
             user_id=user_id,
             channel=config.channel_name,
         )
@@ -1146,22 +1005,26 @@ async def execute_chime_action(
         )
         return None
 
-    snapshot_memory = await _snapshot_session_memory(workspace, config)
-    # If the snapshot is large enough to threaten the model's context
-    # window, compact it before we feed it to the action agent.  The
-    # transient agent itself has no LightContextManager hook, so this
-    # is the only opportunity to keep its prompt under the limit.
-    snapshot_memory = await _maybe_compact_snapshot(
+    # 2.0: the transient action ``Agent`` compresses its own context during
+    # reasoning (``ContextConfig``), so we no longer pre-compact the snapshot
+    # ourselves — we just seed the agent with the persisted context.
+    context_msgs, summary = await _snapshot_session_context(workspace, config)
+    action_agent = _build_action_agent(
         workspace,
         config,
-        snapshot_memory,
+        context_msgs,
+        summary,
     )
-    action_agent = _build_action_agent(workspace, config, snapshot_memory)
 
     buffer_msg = Msg(
         name="group_chatter",
         role="user",
-        content=render_action_buffer(buffer[-_LISTEN_MAX_ENTRIES:]),
+        content=[
+            TextBlock(
+                type="text",
+                text=render_action_buffer(buffer[-_LISTEN_MAX_ENTRIES:]),
+            ),
+        ],
     )
 
     # Show a typing indicator in the room while the action agent

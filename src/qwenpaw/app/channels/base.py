@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from abc import ABC
 from typing import (
     Optional,
@@ -22,7 +23,7 @@ from typing import (
     TYPE_CHECKING,
 )
 
-from agentscope_runtime.engine.schemas.agent_schemas import (
+from qwenpaw.schemas import (
     RunStatus,
     ContentType,
     TextContent,
@@ -55,7 +56,7 @@ _TOOL_OUTPUT_MESSAGE_TYPES = {
 }
 
 if TYPE_CHECKING:
-    from agentscope_runtime.engine.schemas.agent_schemas import (
+    from qwenpaw.schemas import (
         AgentRequest,
         AgentResponse,
         Event,
@@ -137,6 +138,7 @@ class BaseChannel(ABC):
         allow_from: Optional[list] = None,
         deny_message: str = "",
         require_mention: bool = False,
+        no_text_debounce: bool = True,
         streaming_enabled: bool = False,
         access_control_dm: bool = False,
         access_control_group: bool = False,
@@ -146,6 +148,7 @@ class BaseChannel(ABC):
         self._show_tool_details = show_tool_details
         self._filter_tool_messages = filter_tool_messages
         self._filter_thinking = filter_thinking
+        self._no_text_debounce = no_text_debounce
         self.streaming_enabled = streaming_enabled
         # Legacy fields — stored for backward compat but not used for
         # filtering (new ACL gate handles access control).
@@ -402,6 +405,9 @@ class BaseChannel(ABC):
         Audio-only messages bypass debounce and are processed immediately
         (voice messages are standalone user input, not partial uploads).
         """
+        if not self._no_text_debounce:
+            pending = self._pending_content_by_session.pop(session_id, [])
+            return (True, pending + list(content_parts))
         if not self._content_has_text(content_parts):
             if self._content_has_audio(content_parts):
                 # Audio-only messages (e.g. voice messages) should be
@@ -631,11 +637,9 @@ class BaseChannel(ABC):
     @staticmethod
     def _payload_to_agentscope_msgs(request: "AgentRequest") -> list:
         """Convert ``request.input`` to AgentScope ``Msg`` objects for steer."""
-        from agentscope_runtime.adapters.agentscope.message import (
-            message_to_agentscope_msg,
-        )
+        from ...runtime.message_convert import _request_input_to_msgs
 
-        msgs = message_to_agentscope_msg(getattr(request, "input", None))
+        msgs = _request_input_to_msgs(getattr(request, "input", None) or [])
         if msgs is None:
             return []
         return msgs if isinstance(msgs, list) else [msgs]
@@ -793,6 +797,8 @@ class BaseChannel(ABC):
         )
 
     _STREAMABLE_TYPES = {"reasoning", "message"}
+    _STREAM_DELTA_MIN_INTERVAL_S: float = 0.0
+    _STREAM_FLUSH_TIMEOUT_S: float = 5.0
 
     def _resolve_stream_type(self, event: Any) -> str:
         """Map event.type to a stream_type string.
@@ -836,7 +842,7 @@ class BaseChannel(ABC):
                 msg_id_to_stream_type,
                 streaming_buffers,
             )
-        if obj == "content" and status == RunStatus.InProgress:
+        if obj == "content":
             return await self._on_stream_content_delta(
                 request,
                 to_handle,
@@ -900,23 +906,102 @@ class BaseChannel(ABC):
             content_msg_id,
             "",
         )
-        if not stream_type or stream_type not in self._STREAMABLE_TYPES:
-            return False
-        if stream_type not in streaming_buffers:
+        if (
+            not stream_type
+            or stream_type not in self._STREAMABLE_TYPES
+            or stream_type not in streaming_buffers
+        ):
             return False
         if stream_type == "reasoning" and self._filter_thinking:
             return True
+
+        # Detect content index change → split into a new streaming box
+        content_index = getattr(event, "index", 0) or 0
+        index_key = f"_stream_last_index_{stream_type}"
+        last_index = send_meta.get(index_key, 0)
+        if content_index != last_index and streaming_buffers.get(
+            stream_type,
+            "",
+        ):
+            # Finalize current streaming box before starting a new one
+            flush_meta = self._get_stream_flush_meta(
+                send_meta,
+                stream_type,
+            )
+            task = flush_meta.get("task")
+            if task and not task.done():
+                try:
+                    await asyncio.wait_for(
+                        task,
+                        timeout=self._STREAM_FLUSH_TIMEOUT_S,
+                    )
+                except (
+                    asyncio.TimeoutError,
+                    asyncio.CancelledError,
+                    Exception,
+                ):
+                    task.cancel()
+            send_meta.get("_stream_flush", {}).pop(
+                stream_type,
+                None,
+            )
+            accumulated = streaming_buffers.pop(stream_type, "")
+            await self.on_streaming_end(
+                request,
+                to_handle,
+                event,
+                send_meta,
+                stream_type,
+                accumulated_text=accumulated,
+            )
+            # Start a new streaming box
+            streaming_buffers[stream_type] = ""
+            await self.on_streaming_start(
+                request,
+                to_handle,
+                event,
+                send_meta,
+                stream_type,
+                accumulated_text="",
+            )
+        send_meta[index_key] = content_index
+
         delta_text = getattr(event, "text", "") or ""
         streaming_buffers[stream_type] = (
             streaming_buffers.get(stream_type, "") + delta_text
         )
-        await self.on_streaming_delta(
-            request,
-            to_handle,
-            event,
-            send_meta,
-            stream_type,
-            accumulated_text=streaming_buffers[stream_type],
+
+        # --- Non-blocking flush with in-flight guard ---
+        flush_meta = self._get_stream_flush_meta(send_meta, stream_type)
+        now = time.monotonic()
+
+        # Guard 1: previous flush still in-flight
+        task = flush_meta.get("task")
+        if task and not task.done():
+            elapsed = now - flush_meta.get("last_ts", 0.0)
+            if elapsed > self._STREAM_FLUSH_TIMEOUT_S:
+                task.cancel()
+            return True
+
+        # Guard 2: minimum interval not elapsed
+        if self._STREAM_DELTA_MIN_INTERVAL_S > 0:
+            if (
+                now - flush_meta.get("last_ts", 0.0)
+                < self._STREAM_DELTA_MIN_INTERVAL_S
+            ):
+                return True
+
+        # Fire-and-forget flush
+        flush_meta["last_ts"] = now
+        flush_meta["task"] = asyncio.create_task(
+            self._safe_streaming_delta(
+                request,
+                to_handle,
+                event,
+                send_meta,
+                stream_type,
+                streaming_buffers[stream_type],
+            ),
         )
         return True
 
@@ -939,7 +1024,33 @@ class BaseChannel(ABC):
             if stream_type == "reasoning" and self._filter_thinking:
                 streaming_buffers.pop(stream_type, None)
                 return True
-            accumulated = streaming_buffers.pop(stream_type, "")
+
+            # Await pending flush to ensure ordering before finalize
+            flush_meta = self._get_stream_flush_meta(
+                send_meta,
+                stream_type,
+            )
+            task = flush_meta.get("task")
+            if task and not task.done():
+                try:
+                    await asyncio.wait_for(
+                        task,
+                        timeout=self._STREAM_FLUSH_TIMEOUT_S,
+                    )
+                except (
+                    asyncio.TimeoutError,
+                    asyncio.CancelledError,
+                    Exception,
+                ):
+                    task.cancel()
+            # Clean up flush state
+            send_meta.get("_stream_flush", {}).pop(
+                stream_type,
+                None,
+            )
+
+            buf = streaming_buffers.pop(stream_type, "")
+            accumulated = self._extract_text_from_event(event) or buf
             await self.on_streaming_end(
                 request,
                 to_handle,
@@ -949,6 +1060,19 @@ class BaseChannel(ABC):
                 accumulated_text=accumulated,
             )
         return True
+
+    @staticmethod
+    def _extract_text_from_event(event: Any) -> str:
+        """Extract concatenated text from event.content list."""
+        content = getattr(event, "content", None)
+        if not content or not isinstance(content, list):
+            return ""
+        parts = []
+        for item in content:
+            text = getattr(item, "text", None)
+            if text:
+                parts.append(text)
+        return "".join(parts)
 
     async def _stream_with_tracker(
         self,
@@ -960,6 +1084,7 @@ class BaseChannel(ABC):
         reasoning / message events alongside the normal path.
         """
         request = self._payload_to_request(payload)
+        request.channel_instance = self
         max_concurrent_runs = self.get_payload_max_concurrent_runs(payload)
         try:
             setattr(request, "max_concurrent_runs", max_concurrent_runs)
@@ -1191,6 +1316,38 @@ class BaseChannel(ABC):
             return out
         return value
 
+    @staticmethod
+    def _strip_event_headlines(event: Any, fallback: str) -> str:
+        """Drop scroll headlines (``<!-- ⟦ … ⟧ -->``) from an SSE payload.
+
+        Channels strip headlines via ``MessageRenderer``, but this raw-event
+        SSE path (console + web UI) bypasses it, so the comment leaks into the
+        rendered chat. We strip a dumped *copy* here — the live event, the
+        persisted ``conversation_history`` row, and the durable index all keep
+        the headline verbatim (those go through separate paths). A no-op on any
+        text block that holds no headline, so user/tool text is untouched.
+        """
+        from qwenpaw.agents.context.scroll.serialize import strip_headline
+
+        try:
+            payload = event.model_dump(mode="json")
+        except Exception:  # noqa: BLE001 - fall back to the unstripped data
+            return fallback
+
+        def walk(node: Any) -> Any:
+            if isinstance(node, str):
+                return strip_headline(node)
+            if isinstance(node, dict):
+                for key, value in list(node.items()):
+                    node[key] = walk(value)
+                return node
+            if isinstance(node, list):
+                return [walk(value) for value in node]
+            return node
+
+        payload = walk(payload)
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
     def _serialize_event_for_sse(self, event: Any) -> str:
         try:
             if hasattr(event, "model_dump_json"):
@@ -1199,6 +1356,12 @@ class BaseChannel(ABC):
                 data = event.json()
             else:
                 data = json.dumps({"text": str(event)}, ensure_ascii=True)
+
+            # Headlines reach the UI only through this raw-event path; rewrite
+            # to strip them, but only when a fence marker is actually present
+            # so the common (headline-free) event pays nothing.
+            if hasattr(event, "model_dump") and ("⟦" in data or "〚" in data):
+                data = self._strip_event_headlines(event, data)
 
             return self._sanitize_surrogate_text(data)
 
@@ -1245,6 +1408,7 @@ class BaseChannel(ABC):
         on_reply_sent: OnReplySent = None,
         show_tool_details: bool = True,
         filter_tool_messages: bool = False,
+        no_text_debounce: bool = True,
         filter_thinking: bool = False,
     ) -> "BaseChannel":
         raise NotImplementedError
@@ -1271,10 +1435,11 @@ class BaseChannel(ABC):
     ) -> "AgentRequest":
         """
         Build AgentRequest from runtime content parts (Message content list).
-        Use agentscope_runtime Message/Content types; no intermediate envelope.
-        Subclasses call this after parsing native payload to content_parts.
+        Uses :mod:`qwenpaw.schemas` Message / Content types directly — no
+        intermediate envelope. Subclasses call this after parsing the
+        native payload into ``content_parts``.
         """
-        from agentscope_runtime.engine.schemas.agent_schemas import (
+        from qwenpaw.schemas import (
             AgentRequest,
             Message,
             Role,
@@ -1661,6 +1826,49 @@ class BaseChannel(ABC):
     # ------------------------------------------------------------------
     # Streaming hooks — override in subclasses
     # ------------------------------------------------------------------
+
+    def _get_stream_flush_meta(
+        self,
+        send_meta: Dict[str, Any],
+        stream_type: str,
+    ) -> Dict[str, Any]:
+        """Return per-stream_type flush state dict from *send_meta*."""
+        key = "_stream_flush"
+        if key not in send_meta:
+            send_meta[key] = {}
+        if stream_type not in send_meta[key]:
+            send_meta[key][stream_type] = {
+                "task": None,
+                "last_ts": 0.0,
+            }
+        return send_meta[key][stream_type]
+
+    async def _safe_streaming_delta(
+        self,
+        request: "AgentRequest",
+        to_handle: str,
+        event: Any,
+        send_meta: Dict[str, Any],
+        stream_type: str,
+        accumulated_text: str,
+    ) -> None:
+        """Wrapper that invokes on_streaming_delta and catches errors."""
+        try:
+            await self.on_streaming_delta(
+                request,
+                to_handle,
+                event,
+                send_meta,
+                stream_type,
+                accumulated_text=accumulated_text,
+            )
+        except Exception:
+            logger.warning("streaming delta failed", exc_info=True)
+            flush_meta = self._get_stream_flush_meta(
+                send_meta,
+                stream_type,
+            )
+            flush_meta["last_ts"] = 0.0
 
     async def on_streaming_start(
         self,
@@ -2175,3 +2383,61 @@ class BaseChannel(ABC):
             session_id=session_id,
         )
         await self.send_message_content(to_handle, event, meta)
+
+    async def send_approval_notification(
+        self,
+        *,
+        session_id: str,
+        user_id: str,
+        request_id: str,
+        tool_name: str,
+        severity: str,
+        result_summary: str,
+        channel_meta: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Push a tool-guard approval notification.
+
+        Constructs a mock event with metadata.message_type=tool_guard_approval
+        so card-capable channels render interactive cards, while others fall
+        back to plain text.
+        """
+        from qwenpaw.schemas import AgentRequest, Event
+
+        to_handle = self.to_handle_from_target(
+            user_id=user_id,
+            session_id=session_id,
+        )
+        send_meta: Dict[str, Any] = dict(channel_meta or {})
+        send_meta.setdefault("session_id", session_id)
+        send_meta.setdefault("user_id", user_id)
+        bot_prefix = getattr(self, "bot_prefix", None) or getattr(
+            self,
+            "_bot_prefix",
+            "",
+        )
+        if bot_prefix and "bot_prefix" not in send_meta:
+            send_meta["bot_prefix"] = bot_prefix
+
+        event = Event(
+            object="message",
+            status=RunStatus.Completed,
+            metadata={
+                "metadata": {
+                    "message_type": "tool_guard_approval",
+                    "approval_request_id": request_id,
+                    "tool_name": tool_name,
+                    "severity": severity,
+                },
+            },
+            content=[
+                TextContent(type=ContentType.TEXT, text=result_summary),
+            ],
+        )
+        request = AgentRequest(session_id=session_id, user_id=user_id)
+
+        await self.on_event_message_completed(
+            request,
+            to_handle,
+            event,
+            send_meta,
+        )
