@@ -6,6 +6,7 @@ existing agent configs continue to work, but the implementation delegates to
 ReMe's application/job framework.
 """
 
+import asyncio
 import base64
 import hashlib
 import logging
@@ -109,6 +110,7 @@ class ReMeLightMemoryManager(BaseMemoryManager):
     def __init__(self, working_dir: str, agent_id: str):
         super().__init__(working_dir=working_dir, agent_id=agent_id)
         self._reme: "ReMe | None" = None
+        self._reindex_task: "asyncio.Task | None" = None
         logger.info(
             "ReMeLightMemoryManager init: agent_id=%s working_dir=%s",
             agent_id,
@@ -154,11 +156,24 @@ class ReMeLightMemoryManager(BaseMemoryManager):
         agent_config = load_agent_config(self.agent_id)
         cfg = agent_config.running.reme_light_memory_config
         if cfg.rebuild_memory_index_on_start:
-            await self._run_reme_job("reindex")
-            logger.info(
-                "Memory index rebuilt on start for agent '%s'",
-                self.agent_id,
+            # A full reindex re-embeds every memory chunk — minutes to
+            # hours on a large store. Awaiting it here held the whole
+            # workspace start hostage, so channels (WhatsApp/Signal live
+            # under this workspace) stayed down until it finished. Run
+            # it in the background instead; memory searches during the
+            # rebuild just see partial results.
+            self._reindex_task = asyncio.create_task(
+                self._reindex_on_start(),
+                name=f"reme-reindex:{self.agent_id}",
             )
+
+    async def _reindex_on_start(self) -> None:
+        """Run the startup reindex job without blocking workspace start."""
+        await self._run_reme_job("reindex")
+        logger.info(
+            "Memory index rebuilt on start for agent '%s'",
+            self.agent_id,
+        )
 
     async def close(self) -> bool:
         """Close ReMe and cleanup background summary worker state."""
@@ -166,6 +181,16 @@ class ReMeLightMemoryManager(BaseMemoryManager):
             "ReMeLightMemoryManager closing: agent_id=%s",
             self.agent_id,
         )
+
+        if self._reindex_task is not None and not self._reindex_task.done():
+            self._reindex_task.cancel()
+            try:
+                await self._reindex_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception("startup reindex task failed during close")
+        self._reindex_task = None
 
         worker_stopped = await self._shutdown_summarize_worker()
 
