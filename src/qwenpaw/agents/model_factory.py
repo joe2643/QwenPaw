@@ -10,14 +10,16 @@ Example:
 """
 
 
+import asyncio
 import base64
+import json
 import logging
 import os
 from typing import List, Sequence, Tuple, Type, Any, Union, Optional
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from agentscope.formatter import FormatterBase, OpenAIChatFormatter
-from agentscope.message import TextBlock
+from agentscope.message import Base64Source, TextBlock
 from agentscope.model import ChatModelBase
 
 try:
@@ -35,7 +37,7 @@ from agentscope.formatter import OpenAIResponseFormatter
 from .utils.message_request_normalizer import (
     normalize_messages_for_model_request,
 )
-from ..constant import LLM_REFUSAL_FALLBACK_MODEL
+from ..constant import LLM_REFUSAL_FALLBACK_MODEL, WORKING_DIR
 from ..exceptions import ProviderError, ModelFormatterError
 from ..providers import ProviderManager
 from ..providers.refusal_fallback_model import RefusalFallbackChatModel
@@ -920,6 +922,163 @@ def _fixup_media_list(items: list) -> None:
                 _fixup_media_list(output)
 
 
+# Worker-thread download budget for remote image URLs during Anthropic
+# formatting.  Tighter than upstream's 30 s: failures now degrade to a
+# text placeholder instead of killing the turn, so a dead link should
+# not stall the reply for long.
+_MEDIA_URL_FETCH_TIMEOUT = 15.0
+
+
+def _resolve_local_media_token(url_str: str) -> Optional[str]:
+    """Map a signed URL from our own media server to its local file.
+
+    The media server persists every issued token in
+    ``WORKING_DIR/media_token_store.json`` (token -> [path, expires]),
+    so a URL whose ``t=`` token appears there was signed by this
+    process and its file can be read directly.  Fetching such a URL
+    over HTTP instead routes through the Cloudflare tunnel back to
+    this same process — the MediaServer runs on this event loop, so a
+    blocking in-loop download can never be answered and times out.
+    Returns the local path, or ``None`` when the URL is not ours, the
+    token is unknown, or the file is gone.
+    """
+    try:
+        token = (parse_qs(urlparse(url_str).query).get("t") or [None])[0]
+        if not token:
+            return None
+        store_file = os.path.join(
+            str(WORKING_DIR),
+            "media_token_store.json",
+        )
+        if not os.path.isfile(store_file):
+            return None
+        with open(store_file, "r", encoding="utf-8") as f:
+            entry = json.load(f).get(token)
+        path = entry[0] if isinstance(entry, (list, tuple)) and entry else None
+        if isinstance(path, str) and os.path.isfile(path):
+            return path
+        return None
+    except Exception:  # noqa: BLE001 — resolver is best-effort
+        return None
+
+
+def _read_local_media_bytes(path: str) -> bytes:
+    """Read a local media file (runs in a worker thread)."""
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _fetch_remote_media_bytes(url_str: str) -> bytes:
+    """Download a remote media URL (runs in a worker thread)."""
+    import requests
+
+    resp = requests.get(url_str, timeout=_MEDIA_URL_FETCH_TIMEOUT)
+    resp.raise_for_status()
+    return resp.content
+
+
+def _collect_url_image_blocks(items: list, targets: list) -> None:
+    """Collect ``(container, index, block, url)`` for Pydantic media
+    blocks with a remote http(s) image URL source, recursing into
+    ``tool_result`` outputs.  Dict blocks (1.x) are left alone — the
+    stock Anthropic formatter never downloads those.
+    """
+    for i, block in enumerate(items):
+        if isinstance(block, dict):
+            continue
+        if getattr(block, "type", None) == "tool_result":
+            output = getattr(block, "output", None)
+            if isinstance(output, list):
+                _collect_url_image_blocks(output, targets)
+            continue
+        source = getattr(block, "source", None)
+        url = getattr(source, "url", None) if source is not None else None
+        media_type = getattr(source, "media_type", "") or ""
+        if url is None or not media_type.startswith("image/"):
+            continue
+        url_str = str(url)
+        if url_str.startswith(("http://", "https://")):
+            targets.append((items, i, block, url_str))
+
+
+async def _prefetch_anthropic_url_images(msgs: list) -> None:
+    """Inline remote image URLs as base64 before Anthropic formatting.
+
+    agentscope's ``_format_image_source`` downloads every remote URL
+    source with a blocking ``requests.get(timeout=30)`` on the event
+    loop.  When the URL was signed by our own media server that is a
+    guaranteed deadlock: the request routes through the Cloudflare
+    tunnel back to this process, whose event loop is frozen by that
+    very ``get`` — the turn dies with ReadTimeout after 30 s, and
+    keeps dying while the image stays in context.  Resolve own-server
+    tokens straight to their local file, download genuinely remote
+    images in a worker thread, and degrade to a text placeholder on
+    any failure instead of failing the whole turn.
+    """
+    targets: list = []
+    for msg in msgs:
+        if isinstance(msg.content, list):
+            _collect_url_image_blocks(msg.content, targets)
+    if not targets:
+        return
+
+    async def _load(url_str: str) -> Tuple[str, Any]:
+        try:
+            local_path = _resolve_local_media_token(url_str)
+            if local_path is not None:
+                data = await asyncio.to_thread(
+                    _read_local_media_bytes,
+                    local_path,
+                )
+            else:
+                data = await asyncio.to_thread(
+                    _fetch_remote_media_bytes,
+                    url_str,
+                )
+            return ("ok", data)
+        except Exception as exc:  # noqa: BLE001 — degrade, don't crash
+            logger.warning(
+                "media prefetch failed for %s: %s",
+                url_str,
+                exc,
+            )
+            return ("err", exc)
+
+    unique_urls = list(dict.fromkeys(u for _, _, _, u in targets))
+    results = dict(
+        zip(
+            unique_urls,
+            await asyncio.gather(*(_load(u) for u in unique_urls)),
+        ),
+    )
+
+    for container, i, block, url_str in targets:
+        status, payload = results[url_str]
+        if status == "ok":
+            if len(payload) > MAX_INLINE_MEDIA_BYTES:
+                container[i] = TextBlock(
+                    type="text",
+                    text=(
+                        f"[Image omitted — {len(payload)} bytes exceeds "
+                        f"the inline media cap]"
+                    ),
+                )
+                continue
+            block.source = Base64Source(
+                data=base64.b64encode(payload).decode("utf-8"),
+                media_type=block.source.media_type,
+            )
+        else:
+            host = urlparse(url_str).netloc or "remote host"
+            container[i] = TextBlock(
+                type="text",
+                text=(
+                    f"[Image unavailable — could not fetch it "
+                    f"from {host}]"
+                ),
+            )
+
+
 # pylint: disable-next=too-many-statements
 def _create_file_block_support_formatter(
     base_formatter_class: Type[FormatterBase],
@@ -1044,6 +1203,13 @@ def _create_file_block_support_formatter(
             for msg in normalized_msgs:
                 if isinstance(msg.content, list):
                     _fixup_media_list(msg.content)
+
+            # The Anthropic base formatter downloads remote image URLs
+            # with a blocking in-loop GET — resolve them here first
+            # (own media-server URLs from the local file, the rest in a
+            # worker thread, failures become text placeholders).
+            if is_anthropic_formatter:
+                await _prefetch_anthropic_url_images(normalized_msgs)
 
             # OpenAI-family formatters reject video blocks; substitute
             # them with text placeholders before formatting and restore
