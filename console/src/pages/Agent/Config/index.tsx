@@ -8,6 +8,7 @@ import {
   LlmRetryCard,
   LlmRateLimiterCard,
   ToolExecutionLevelCard,
+  SteerCard,
   FallbackVideoModelCard,
   FallbackImageModelCard,
   AgentLoopCard,
@@ -189,6 +190,18 @@ function AgentConfigPage() {
             onChange={setApprovalLevel}
             disabled={saving}
           />
+        </div>
+      ),
+    });
+
+    // Steer — same-session mode: inject mid-run messages into the
+    // active turn instead of starting a parallel run.
+    baseTabs.push({
+      key: "steer",
+      label: <span className={styles.tabLabel}>{t("agentConfig.steer.title")}</span>,
+      children: (
+        <div className={styles.tabContent}>
+          <SteerCard />
         </div>
       ),
     });

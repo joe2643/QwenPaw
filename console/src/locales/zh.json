@@ -2036,6 +2036,13 @@
       "restApiKey": "REST API Key",
       "memoryIsolation": "记忆隔离（按 Agent）",
       "searchTimeout": "搜索超时"
+    },
+    "steer": {
+      "title": "Steer 導向",
+      "enabled": "啟用",
+      "enabledDesc": "Agent 回覆進行中時,新訊息會在下一次模型呼叫前注入當前回合(類似 Codex steer)。關閉時改為啟動並行任務。",
+      "parallelMaxRuns": "最大並行數",
+      "parallelMaxRunsDesc": "關閉 steer 時,同一對話的最大並行任務數。"
     }
   },
   "tools": {

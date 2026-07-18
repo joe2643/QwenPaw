@@ -418,6 +418,16 @@ class QwenPawAgent(CodingModeMixin, Agent):
         rc = self._request_context or {}
         tracker = rc.get("task_tracker")
         drain = getattr(tracker, "drain_pending_input", None)
+        logger.debug(
+            "steer: drain entry tracker=%s chat_id=%r chat_manager=%s "
+            "session=%r channel=%r user=%r",
+            type(tracker).__name__ if tracker is not None else None,
+            rc.get("chat_id"),
+            rc.get("chat_manager") is not None,
+            rc.get("session_id"),
+            rc.get("channel"),
+            rc.get("user_id"),
+        )
         if not callable(drain):
             return 0
 

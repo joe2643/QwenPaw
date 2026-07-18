@@ -2177,6 +2177,13 @@
       "restApiKey": "REST API Key",
       "memoryIsolation": "Memory Isolation (per-agent)",
       "searchTimeout": "Search Timeout"
+    },
+    "steer": {
+      "title": "Steer",
+      "enabled": "Enabled",
+      "enabledDesc": "New chat messages sent while the agent is replying are injected into the running turn before its next model call (like Codex steer). Off = start a parallel run instead.",
+      "parallelMaxRuns": "Max parallel runs",
+      "parallelMaxRunsDesc": "Maximum concurrent runs for the same chat when steer is off."
     }
   },
   "tools": {

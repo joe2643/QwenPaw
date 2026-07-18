@@ -1774,6 +1774,13 @@
       "restApiKey": "REST API Key",
       "memoryIsolation": "Memory Isolation (per-agent)",
       "searchTimeout": "Search Timeout"
+    },
+    "steer": {
+      "title": "Steer",
+      "enabled": "有効",
+      "enabledDesc": "エージェントの応答中に送信された新しいメッセージを、次のモデル呼び出しの前に現在のターンへ注入します(Codex steer と同様)。オフの場合は並列実行を開始します。",
+      "parallelMaxRuns": "最大並列実行数",
+      "parallelMaxRunsDesc": "Steer オフ時の同一チャットの最大並列実行数。"
     }
   },
   "tools": {

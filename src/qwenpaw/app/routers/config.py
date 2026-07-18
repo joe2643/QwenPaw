@@ -1721,6 +1721,68 @@ async def get_media_server_status(request: Request) -> dict:
     }
 
 
+# -- Steer Config --
+
+
+@router.get("/steer", tags=["config"])
+async def get_steer_config(request: Request):
+    """Return per-agent same-session steer configuration."""
+    from ..agent_context import get_current_agent_id
+    from qwenpaw.config.config import load_agent_config
+
+    agent_id = get_current_agent_id() or "default"
+    try:
+        cfg = load_agent_config(agent_id)
+        running = getattr(cfg, "running", None)
+        return {
+            "mode": getattr(running, "same_session_mode", "parallel"),
+            "parallel_max_runs": getattr(
+                running,
+                "same_session_parallel_max_runs",
+                3,
+            ),
+        }
+    except Exception:
+        return {"mode": "parallel", "parallel_max_runs": 3}
+
+
+@router.put("/steer", tags=["config"])
+async def update_steer_config(request: Request, body: dict = Body(...)):
+    """Update same-session steer mode for the active agent.
+
+    ``mode="steer"`` routes a new message for an already-running chat
+    into the active turn (drained before the next model call);
+    ``mode="parallel"`` starts another bounded run instead.  Triggers an
+    async hot-reload so the running agent picks up the new mode."""
+    from ..agent_context import get_current_agent_id
+    from qwenpaw.config.config import load_agent_config, save_agent_config
+
+    agent_id = get_current_agent_id() or "default"
+    mode = body.get("mode")
+    if mode not in ("steer", "parallel"):
+        raise HTTPException(
+            status_code=400,
+            detail="mode must be 'steer' or 'parallel'",
+        )
+    cfg = load_agent_config(agent_id)
+    cfg.running.same_session_mode = mode
+    max_runs = body.get("parallel_max_runs")
+    if max_runs is not None:
+        try:
+            cfg.running.same_session_parallel_max_runs = max(1, int(max_runs))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=400,
+                detail="parallel_max_runs must be an integer >= 1",
+            )
+    save_agent_config(agent_id, cfg)
+    schedule_agent_reload(request, agent_id)
+    return {
+        "mode": cfg.running.same_session_mode,
+        "parallel_max_runs": cfg.running.same_session_parallel_max_runs,
+    }
+
+
 # ── Signal link flow (signal-cli subprocess pairing) ──────────────────────
 # Ported from PR #3508 (feat/signal-channel) for testing on dev.
 

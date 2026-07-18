@@ -1789,6 +1789,13 @@
       "restApiKey": "REST API Key",
       "memoryIsolation": "Memory Isolation (per-agent)",
       "searchTimeout": "Search Timeout"
+    },
+    "steer": {
+      "title": "Steer",
+      "enabled": "Включено",
+      "enabledDesc": "Новые сообщения, отправленные во время ответа агента, внедряются в текущий ход перед следующим вызовом модели (как Codex steer). Выкл. — запускается параллельный прогон.",
+      "parallelMaxRuns": "Макс. параллельных прогонов",
+      "parallelMaxRunsDesc": "Максимум параллельных прогонов одного чата при выключенном steer."
     }
   },
   "tools": {
