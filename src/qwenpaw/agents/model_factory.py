@@ -1417,7 +1417,14 @@ def _wrap_refusal_fallback(
     The fallback model is built lazily on first refusal, with its own
     TokenRecording/Retry wrapping so usage is attributed correctly.
     """
-    primary_name = getattr(wrapped_model, "model_name", "") or ""
+    # agentscope 2.0 renamed ``model_name`` to ``model``; the outer
+    # RetryChatModel only carries the 2.0 name, so read both or the gate
+    # sees "" and silently skips the fable refusal fallback.
+    primary_name = (
+        getattr(wrapped_model, "model_name", "")
+        or getattr(wrapped_model, "model", "")
+        or ""
+    )
     fallback_id = (LLM_REFUSAL_FALLBACK_MODEL or "").strip()
     if (
         not fallback_id
