@@ -174,6 +174,20 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
     # Everything here must be lightweight so the server starts quickly.
     # ================================================================
 
+    # anyio's default thread limiter is 40 tokens shared by EVERYTHING
+    # that calls to_thread: agent background work (config/chat-log/memory
+    # file IO across 30+ workspaces) plus every FileResponse chunk and
+    # sync route. Under agent churn the console's static files queued
+    # 8-20 s behind agent jobs. Give the shared pool real capacity.
+    try:
+        import anyio.to_thread
+
+        anyio.to_thread.current_default_thread_limiter().total_tokens = int(
+            os.environ.get("QWENPAW_THREADPOOL_TOKENS", "160"),
+        )
+    except Exception:
+        logger.warning("could not raise anyio thread limiter", exc_info=True)
+
     try:
         cleanup_startup_restore_artifacts()
     except Exception as exc:
@@ -1001,7 +1015,7 @@ logger.info(f"STATIC_DIR: {_CONSOLE_STATIC_DIR}")
 
 
 @app.get("/")
-def read_root():
+async def read_root():
     if _CONSOLE_INDEX and _CONSOLE_INDEX.exists():
         return FileResponse(_CONSOLE_INDEX)
     return {
@@ -1089,7 +1103,7 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
     @app.get("/console")
     @app.get("/console/")
     @app.get("/console/{full_path:path}")
-    def _console_spa_alias(full_path: str = ""):
+    async def _console_spa_alias(full_path: str = ""):
         _ = full_path
         return _serve_console_index()
 
@@ -1099,7 +1113,7 @@ if os.path.isdir(_CONSOLE_STATIC_DIR):
         "/{full_path:path}",
         name="qwenpaw_console_spa_catchall",
     )
-    def _console_spa(full_path: str):
+    async def _console_spa(full_path: str):
         # Prevent catching common system/special paths
         if full_path in ("docs", "redoc", "openapi.json"):
             raise HTTPException(status_code=404, detail="Not Found")
