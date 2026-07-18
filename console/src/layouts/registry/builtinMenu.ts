@@ -253,16 +253,6 @@ export const BUILTIN_MENU: MenuItem[] = [
     route: "core.token-usage",
     order: 70,
   },
-  // Local addition (not upstream): MemPalace memory console page.
-  {
-    id: "core.mempalace",
-    location: "primary.settings",
-    parentId: "core.settings-group",
-    label: navLabel("nav.mempalace"),
-    icon: SparkSaveLine,
-    route: "core.mempalace",
-    order: 75,
-  },
   {
     id: "core.backups",
     location: "primary.settings",

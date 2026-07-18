@@ -108,62 +108,6 @@ class TestReadWal:
 
 
 # ---------------------------------------------------------------------------
-# State file multi-session isolation (Step 1 regression)
-# ---------------------------------------------------------------------------
-
-
-class TestStateFileIsolation:
-    """Verify that two hook instances with different session_ids use separate state files."""
-
-    def test_separate_state_files(self, tmp_path):
-        from qwenpaw.agents.hooks.mempalace_diary import MemPalaceIntervalHook
-
-        hook_a = MemPalaceIntervalHook(
-            working_dir=tmp_path,
-            write_interval=15,
-            session_id="session-aaa",
-        )
-        hook_b = MemPalaceIntervalHook(
-            working_dir=tmp_path,
-            write_interval=15,
-            session_id="session-bbb",
-        )
-
-        assert hook_a.state_file != hook_b.state_file
-        assert "session-aaa" in str(hook_a.state_file)
-        assert "session-bbb" in str(hook_b.state_file)
-
-    def test_session_a_write_does_not_affect_session_b(self, tmp_path):
-        from qwenpaw.agents.hooks.mempalace_diary import MemPalaceIntervalHook
-
-        hook_a = MemPalaceIntervalHook(
-            working_dir=tmp_path,
-            write_interval=15,
-            session_id="session-aaa",
-        )
-        hook_b = MemPalaceIntervalHook(
-            working_dir=tmp_path,
-            write_interval=15,
-            session_id="session-bbb",
-        )
-
-        # Simulate session A having saved at count=15
-        hook_a.last_write_count = 15
-        hook_a._save_state()
-
-        # session B should still see its own initial count (0)
-        assert hook_b.last_write_count == 0
-
-        # Reload hook B from disk — should not pick up session A's count
-        hook_b2 = MemPalaceIntervalHook(
-            working_dir=tmp_path,
-            write_interval=15,
-            session_id="session-bbb",
-        )
-        assert hook_b2.last_write_count == 0
-
-
-# ---------------------------------------------------------------------------
 # run_once — mocked LLM
 # ---------------------------------------------------------------------------
 

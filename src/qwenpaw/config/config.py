@@ -1580,148 +1580,6 @@ class AgentProfileRef(BaseModel):
     )
 
 
-# -- MemPalace integration config --
-
-
-class MemPalaceIntervalSaveConfig(BaseModel):
-    enabled: bool = True
-    write_interval: int = 15
-
-
-class MemPalacePreCompactSaveConfig(BaseModel):
-    enabled: bool = True
-    threshold: float = 0.75
-
-
-class MemPalaceHooksConfig(BaseModel):
-    """MemPalace integration configuration (per-agent)."""
-
-    enabled: bool = False
-    interval_save: MemPalaceIntervalSaveConfig = MemPalaceIntervalSaveConfig()
-    precompact_save: MemPalacePreCompactSaveConfig = (
-        MemPalacePreCompactSaveConfig()
-    )
-    pre_reply_save: bool = True
-    bg_save_on_new: bool = True
-    session_wal: bool = True
-    l2_recall: bool = True
-
-
-class SkillClawCaptureConfig(BaseModel):
-    """In-process SkillClaw session-capture configuration.
-
-    When enabled, a ``pre_reasoning`` hook publishes every turn to
-    SkillClaw in the schema its ``evolve_server`` summarizer expects —
-    bypassing the SkillClaw client proxy.  Two transports:
-
-    * ``mode="file"`` (default, no SkillClaw process required)
-      appends each record to ``{records_dir}/conversations.jsonl``.
-      Tightly couples us to SkillClaw's storage layout — any
-      upstream change to file location or schema can silently
-      break ingest.
-
-    * ``mode="http"`` POSTs to a SkillClaw server's
-      ``/v1/sessions/ingest`` endpoint.  Decouples us from internal
-      storage details — only the HTTP contract has to hold.  Allows
-      cross-host deployment (CoPaw and SkillClaw on different
-      machines).  Falls back to file mode on transport error so
-      capture is best-effort, not load-bearing on the agent loop.
-    """
-
-    enabled: bool = False
-    mode: Literal["file", "http"] = Field(
-        default="file",
-        description=(
-            "Transport for captured records.  'file' = local jsonl "
-            "append (no SkillClaw server needed).  'http' = POST to "
-            "a SkillClaw ingest endpoint (single API contract instead "
-            "of internal storage coupling)."
-        ),
-    )
-    records_dir: str = Field(
-        default="",
-        description=(
-            "(file mode) Where to append conversations.jsonl.  Empty "
-            "string resolves to ``~/.skillclaw/records`` to match the "
-            "SkillClaw proxy default, so evolve_server picks it up with "
-            "no extra config.  Also used as fallback path when http "
-            "mode fails."
-        ),
-    )
-    ingest_url: str = Field(
-        default="",
-        description=(
-            "(http mode) Full URL of SkillClaw's "
-            "``/v1/sessions/ingest`` endpoint, e.g. "
-            "``http://localhost:8787/v1/sessions/ingest``.  Empty in "
-            "file mode."
-        ),
-    )
-    ingest_api_key: str = Field(
-        default="",
-        description=(
-            "(http mode) Optional bearer token if the SkillClaw "
-            "server enforces auth.  Sent as ``Authorization: Bearer "
-            "<key>``."
-        ),
-    )
-    inject_catalog: bool = Field(
-        default=True,
-        description=(
-            "Inject a SkillClaw/OpenClaw-style skill catalog in the "
-            "pre_reasoning hook and emit attribution from that catalog "
-            "instead of CoPaw's native workspace skill manifest."
-        ),
-    )
-    disable_native_skill_prompt: bool = Field(
-        default=True,
-        description=(
-            "When SkillClaw catalog injection is enabled, skip CoPaw's "
-            "native AgentScope skill prompt registration so the model sees "
-            "one skill catalog format."
-        ),
-    )
-    skills_dir: str = Field(
-        default="",
-        description=(
-            "SkillClaw skill root for catalog injection. Empty means read "
-            "~/.skillclaw/config.yaml skills.dir, then fall back to "
-            "~/.copaw/skill_pool."
-        ),
-    )
-    skills_public_root: str = Field(
-        default="",
-        description=(
-            "Optional public skill root to list in <location>. Empty matches "
-            "SkillClaw proxy behavior when skills.public_root is unset."
-        ),
-    )
-    max_skills_prompt_chars: int = Field(
-        default=30_000,
-        ge=1,
-        description=(
-            "Maximum full catalog size before falling back to compact "
-            "SkillClaw skill format."
-        ),
-    )
-    read_tool_name: str = Field(
-        default="read_file",
-        description=(
-            "Tool name used in SkillClaw's mandatory skill instruction. "
-            "CoPaw exposes read_file, while OpenClaw commonly exposes read."
-        ),
-    )
-    session_id_prefix: str = Field(
-        default="",
-        description=(
-            "Optional prefix tagged onto every captured session_id — "
-            "useful when multiple CoPaw agents share the same records "
-            "dir and you want evolve_server to be able to tell them "
-            "apart without touching the summarizer pipeline."
-        ),
-    )
-
-
 class PlanConfig(BaseModel):
     """Plan mode configuration (stored in agent.json)."""
 
@@ -1839,14 +1697,6 @@ class AgentProfileConfig(BaseModel):
     security: Optional["SecurityConfig"] = Field(
         default=None,
         description="Security configuration for this agent",
-    )
-    mempalace: MemPalaceHooksConfig = Field(
-        default_factory=MemPalaceHooksConfig,
-        description="MemPalace integration configuration",
-    )
-    skillclaw_capture: SkillClawCaptureConfig = Field(
-        default_factory=SkillClawCaptureConfig,
-        description="SkillClaw session-capture hook configuration",
     )
     acp: Optional[ACPConfig] = Field(
         default=None,
@@ -2541,9 +2391,6 @@ class Config(BaseModel):
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     last_dispatch: Optional[LastDispatchConfig] = None
     security: SecurityConfig = Field(default_factory=SecurityConfig)
-    mempalace: MemPalaceHooksConfig = Field(
-        default_factory=MemPalaceHooksConfig,
-    )
     media_server: MediaServerConfig = Field(
         default_factory=MediaServerConfig,
         description="Global media server configuration for signed URL serving",

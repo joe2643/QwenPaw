@@ -8,7 +8,7 @@ back into agent memory.
 append-only log.  That has two failure modes:
 
 1. **Memory compaction drops original turns.**  Once
-   ``MemPalacePreCompactHook`` (or agentscope's ``_summarizing``)
+   agentscope's ``_summarizing``
    summarises old turns, the original messages are gone from
    ``agent.memory.content``.  ``session.json`` only holds the
    compacted state, so the UI no longer sees the originals.

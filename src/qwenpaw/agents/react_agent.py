@@ -407,6 +407,84 @@ class QwenPawAgent(CodingModeMixin, Agent):
             return
         setattr(formatter, "_qwenpaw_force_strip_media", enabled)
 
+    async def _drain_pending_steer_messages(self) -> int:
+        """Insert steer messages queued for this active chat.
+
+        Same-turn input queued via ``TaskTracker.enqueue_pending_input``
+        (``same_session_mode == "steer"``) is appended to the context so
+        the next model call sees it. Returns the number of messages
+        inserted.
+        """
+        rc = self._request_context or {}
+        tracker = rc.get("task_tracker")
+        drain = getattr(tracker, "drain_pending_input", None)
+        if not callable(drain):
+            return 0
+
+        chat_id = rc.get("chat_id")
+        if not chat_id:
+            chat_manager = rc.get("chat_manager")
+            session_id = rc.get("session_id") or ""
+            if chat_manager is None or not session_id:
+                return 0
+            try:
+                chat_id = await chat_manager.get_chat_id_by_session(
+                    session_id,
+                    rc.get("channel") or "",
+                    user_id=rc.get("user_id") or "",
+                )
+            except Exception:
+                logger.debug("steer: chat_id lookup failed", exc_info=True)
+                return 0
+            if not chat_id:
+                return 0
+            rc["chat_id"] = chat_id
+
+        pending_items = await drain(chat_id)
+        if not pending_items:
+            return 0
+
+        pending_msgs: list[Msg] = []
+        for item in pending_items:
+            if isinstance(item, Msg):
+                pending_msgs.append(item)
+            elif isinstance(item, list):
+                pending_msgs.extend(
+                    m for m in item if isinstance(m, Msg)
+                )
+            elif item is not None:
+                pending_msgs.append(
+                    Msg(
+                        name="user",
+                        role="user",
+                        content=[TextBlock(type="text", text=str(item))],
+                    ),
+                )
+        if not pending_msgs:
+            return 0
+
+        try:
+            from .utils.message_processing import (
+                process_file_and_media_blocks_in_message,
+            )
+
+            await process_file_and_media_blocks_in_message(pending_msgs)
+        except Exception:
+            # Media resolution is best-effort for steer input; the text
+            # content still lands in context.
+            logger.debug(
+                "steer: media block processing failed",
+                exc_info=True,
+            )
+
+        self.state.context.extend(pending_msgs)
+        logger.info(
+            "Steer: inserted %d pending message(s) into active chat %s",
+            len(pending_msgs),
+            str(chat_id)[:12],
+        )
+        return len(pending_msgs)
+
     # pylint: disable=too-many-branches,too-many-statements
     async def _reasoning(
         self,
@@ -415,6 +493,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         """Forward 2.0 ``_reasoning`` events with proactive media
         stripping, passive bad-request retry, and auto-continue on
         text-only responses."""
+
+        # ── Steer: land same-turn input before this model call ──
+        await self._drain_pending_steer_messages()
 
         # ── Pre-check: pending gate actions from previous iter ──
         from ..loop.gates.runner import check_pending_gates
@@ -545,6 +626,18 @@ class QwenPawAgent(CodingModeMixin, Agent):
                         QWENPAW_MESSAGE_TAG_KEY: LOOP_CONTINUATION_MESSAGE_TAG,
                     },
                 ),
+            )
+            return  # outer loop continues
+
+        # ── Steer: input that arrived while the model was finishing ──
+        # The assistant text is already saved to context by
+        # super()._reasoning; appending the steer input and returning
+        # without yielding keeps the turn alive for another pass.
+        drained = await self._drain_pending_steer_messages()
+        if drained:
+            logger.info(
+                "Steer: continuing turn after %d pending message(s)",
+                drained,
             )
             return  # outer loop continues
 

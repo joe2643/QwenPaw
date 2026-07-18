@@ -31,9 +31,8 @@ const SessionsPage = lazyImportWithRetry("../../pages/Control/Sessions");
 const InboxPage = lazyImportWithRetry("../../pages/Inbox");
 const CronJobsPage = lazyImportWithRetry("../../pages/Control/CronJobs");
 const HeartbeatPage = lazyImportWithRetry("../../pages/Control/Heartbeat");
-// Local additions (not upstream): media server + MemPalace pages.
+// Local addition (not upstream): media server page.
 const MediaServerPage = lazyImportWithRetry("../../pages/Control/MediaServer");
-const MemPalacePage = lazyImportWithRetry("../../pages/Settings/MemPalace");
 const AgentConfigPage = lazyImportWithRetry("../../pages/Agent/Config");
 const SkillsPage = lazyImportWithRetry("../../pages/Agent/Skills");
 const SkillPoolPage = lazyImportWithRetry("../../pages/Settings/SkillPool");
@@ -95,7 +94,6 @@ export const BUILTIN_ROUTES: Route[] = [
     path: "/media-server",
     component: MediaServerPage,
   },
-  { id: "core.mempalace", path: "/mempalace", component: MemPalacePage },
   { id: "core.skills", path: "/skills", component: SkillsPage },
   { id: "core.skill-pool", path: "/skill-pool", component: SkillPoolPage },
   { id: "core.tools", path: "/tools", component: ToolsPage },

@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """OpenAI-compatible HTTP shim backed by Codex OAuth.
 
-Lets external consumers (SkillClaw's PRM scorer, evolve_server's
-``EVOLVE_MODEL`` LLM, third-party tools) hit a local
+Lets external consumers (third-party tools) hit a local
 ``/v1/chat/completions`` endpoint and have it routed through the
 user's ChatGPT subscription via the in-process Codex OAuth bridge —
 no separate proxy daemon, no shared API key, no MITM auth handling

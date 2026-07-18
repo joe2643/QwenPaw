@@ -8,7 +8,6 @@ import {
   LlmRetryCard,
   LlmRateLimiterCard,
   ToolExecutionLevelCard,
-  SkillClawCaptureCard,
   FallbackVideoModelCard,
   FallbackImageModelCard,
   AgentLoopCard,
@@ -190,18 +189,6 @@ function AgentConfigPage() {
             onChange={setApprovalLevel}
             disabled={saving}
           />
-        </div>
-      ),
-    });
-
-    // SkillClaw session capture — toggleable hook that appends every
-    // turn to ``conversations.jsonl`` for SkillClaw evolve_server.
-    baseTabs.push({
-      key: "skillclawCapture",
-      label: <span className={styles.tabLabel}>SkillClaw</span>,
-      children: (
-        <div className={styles.tabContent}>
-          <SkillClawCaptureCard />
         </div>
       ),
     });

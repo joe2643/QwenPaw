@@ -6,8 +6,6 @@ export { LlmRateLimiterCard } from "./LlmRateLimiterCard";
 export { LightContextCard } from "./LightContextCard";
 export { ReMeLightMemoryCard } from "./ReMeLightMemoryCard";
 export { ToolExecutionLevelCard } from "./ToolExecutionLevelCard";
-export { MemPalaceCard } from "./MemPalaceCard";
-export { SkillClawCaptureCard } from "./SkillClawCaptureCard";
 export { FallbackVideoModelCard } from "./FallbackVideoModelCard";
 export { FallbackImageModelCard } from "./FallbackImageModelCard";
 export { ADBPGConfigCard } from "./ADBPGConfigCard";

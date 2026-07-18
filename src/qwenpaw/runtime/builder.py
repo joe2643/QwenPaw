@@ -456,6 +456,13 @@ class AgentBuilder:
                 "tool_coordinator",
                 None,
             )
+        # Steer support: the agent's _drain_pending_steer_messages pulls
+        # same-turn input queued on the workspace TaskTracker, resolving
+        # its chat_id lazily through the chat manager.
+        workspace = getattr(ctx, "workspace", None)
+        if workspace is not None:
+            rc["task_tracker"] = getattr(workspace, "task_tracker", None)
+            rc["chat_manager"] = getattr(workspace, "chat_manager", None)
         _channel_meta = (
             getattr(request, "channel_meta", None) if request else None
         )
