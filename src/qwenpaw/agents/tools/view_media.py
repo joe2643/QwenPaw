@@ -20,15 +20,61 @@ from .file_io import _path_to_file_url, _resolve_file_path
 logger = logging.getLogger(__name__)
 
 
-def _media_data_block(url: str, modality: str) -> DataBlock:
+async def _resolve_signed_media_url(local_path: str) -> str | None:
+    """Promote a local media file to a media-server signed URL.
+
+    URL-capable providers (DashScope/Qwen-VL, zhipu, …) then fetch the
+    file themselves instead of the request inlining base64 (2 MB cap in
+    ``_format_openai_video_block``).  Returns ``None`` — keeping the
+    ``file://`` + base64 pipeline — when the media server is down,
+    refuses the path (outside allowed_dirs, oversized), or signs a
+    loopback URL that a remote endpoint could never fetch.  Anthropic
+    requests are unaffected either way: ``_prefetch_anthropic_url_images``
+    resolves own-server URLs straight back to the local file.
+    """
+    try:
+        from ...app.channels.media_utils import resolve_media_url
+
+        resolved_url = await resolve_media_url(local_path)
+    except Exception:
+        logger.debug(
+            "view_media: signed-URL resolution failed for %s",
+            local_path,
+            exc_info=True,
+        )
+        return None
+    if not isinstance(resolved_url, str):
+        return None
+    if not resolved_url.startswith(("http://", "https://")):
+        return None
+    # A loopback/private origin means no tunnel is configured — remote
+    # LLM endpoints cannot fetch it, so base64 inline is strictly better.
+    if resolved_url.startswith(
+        ("http://127.", "http://localhost", "http://[::1]", "http://0.0.0.0"),
+    ):
+        return None
+    return resolved_url
+
+
+def _media_data_block(
+    url: str,
+    modality: str,
+    media_type: str | None = None,
+) -> DataBlock:
     """Build a DataBlock from a URL, inferring ``media_type`` from the path.
 
     Mirrors the behaviour of the deleted ``_compat.message.ImageBlock`` /
     ``VideoBlock`` shim: when ``mimetypes.guess_type`` can't decide we
     fall back to a wildcard like ``image/*`` so the formatter still
     routes the block as the right modality.
+
+    ``media_type`` overrides the guess — signed media-server URLs carry
+    no file extension, so callers pass the mime derived from the local
+    file (providers dispatch decoding off the type; see the APNG
+    content-type note in ``media_server.py``).
     """
-    media_type, _ = mimetypes.guess_type(url)
+    if not media_type:
+        media_type, _ = mimetypes.guess_type(url)
     if not media_type:
         media_type = f"{modality}/*"
     return DataBlock(source=URLSource(url=url, media_type=media_type))
@@ -452,7 +498,11 @@ async def view_image(image_path: str) -> ToolChunk:
     if err is not None:
         return err
 
-    file_url = _path_to_file_url(str(resolved))
+    # Prefer a media-server signed URL (providers fetch it themselves);
+    # fall back to file:// + base64 inlining when signing is unavailable.
+    signed_url = await _resolve_signed_media_url(str(resolved))
+    block_url = signed_url or _path_to_file_url(str(resolved))
+    local_mime, _ = mimetypes.guess_type(str(resolved))
 
     text_msg = (
         fallback_hint if fallback_hint else f"Image loaded: {resolved.name}"
@@ -461,7 +511,7 @@ async def view_image(image_path: str) -> ToolChunk:
         is_last=True,
         state=ToolResultState.SUCCESS,
         content=[
-            _media_data_block(file_url, "image"),
+            _media_data_block(block_url, "image", media_type=local_mime),
             TextBlock(type="text", text=text_msg),
         ],
     )
@@ -523,7 +573,15 @@ async def view_video(video_path: str) -> ToolChunk:
     if err is not None:
         return err
 
-    file_url = _path_to_file_url(str(resolved))
+    # Prefer a media-server signed URL — for video this matters even
+    # more than for images: the base64 fallback caps at 2 MB
+    # (``MAX_INLINE_MEDIA_BYTES``), while the media server allows the
+    # configured ``max_size_mb`` and DashScope-style endpoints fetch
+    # the URL themselves.
+    signed_url = await _resolve_signed_media_url(str(resolved))
+    block_url = signed_url or _path_to_file_url(str(resolved))
+    local_mime, _ = mimetypes.guess_type(str(resolved))
+
     text_msg = (
         fallback_hint if fallback_hint else f"Video loaded: {resolved.name}"
     )
@@ -531,7 +589,7 @@ async def view_video(video_path: str) -> ToolChunk:
         is_last=True,
         state=ToolResultState.SUCCESS,
         content=[
-            _media_data_block(file_url, "video"),
+            _media_data_block(block_url, "video", media_type=local_mime),
             TextBlock(type="text", text=text_msg),
         ],
     )

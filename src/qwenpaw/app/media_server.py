@@ -101,7 +101,7 @@ class MediaServer:
         @app.get("/sign")
         async def sign_url(
             path: str = Query(...),
-            ttl: int = Query(3600),
+            ttl: int = Query(7 * 86400),
             auth: str = Query(""),
         ):
             if not hmac.compare_digest(auth, server.secret):
@@ -141,8 +141,10 @@ class MediaServer:
                 )
             if resolved.stat().st_size > server.max_size:
                 raise HTTPException(413, "File too large")
-            # Cap TTL at 24h
-            ttl = min(ttl, 86400)
+            # Cap TTL at 7 days — signed URLs live inside conversation
+            # history and get re-fetched by providers on later turns;
+            # a 24h cap made week-old chats replay with dead media.
+            ttl = min(ttl, 7 * 86400)
             expires = int(time.time()) + ttl
             raw_path = str(resolved)
             sig = server._sign(raw_path, expires)
