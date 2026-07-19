@@ -676,3 +676,96 @@ async def put_fallback_image_model(
         provider_id=slot.provider_id if slot else None,
         model=slot.model if slot else None,
     )
+
+
+# -------------------------------------------------------------------------
+# Fallback LLM model
+#
+# Unlike the video/image slots (media understanding delegates), this one
+# is a full chat-model failover: when the active model still errors after
+# its retry budget (provider outage, sustained 5xx), agentscope's
+# ``Agent._call_model`` switches to this model mid-turn.
+# -------------------------------------------------------------------------
+
+
+class _FallbackLlmModelBody(BaseModel):
+    """Request body for setting the fallback LLM model.
+
+    Both fields nullable so the client can clear the slot by sending
+    ``{"provider_id": null, "model": null}`` without a separate DELETE.
+    """
+
+    provider_id: str | None = Field(
+        default=None,
+        description="Provider id.  null clears the slot.",
+    )
+    model: str | None = Field(
+        default=None,
+        description="Model id within the provider.  null clears the slot.",
+    )
+
+
+@router.get(
+    "/fallback-llm-model",
+    response_model=_FallbackLlmModelBody,
+    summary="Get the agent's fallback LLM model",
+    description="Returns {provider_id, model} or nulls when unset.",
+)
+async def get_fallback_llm_model(
+    request: Request,
+) -> _FallbackLlmModelBody:
+    workspace = await get_agent_for_request(request)
+    agent_config = load_agent_config(workspace.agent_id)
+    slot = agent_config.fallback_llm_model
+    if slot is None:
+        return _FallbackLlmModelBody()
+    return _FallbackLlmModelBody(
+        provider_id=slot.provider_id,
+        model=slot.model,
+    )
+
+
+@router.put(
+    "/fallback-llm-model",
+    response_model=_FallbackLlmModelBody,
+    summary="Set the agent's fallback LLM model",
+    description="Pass both fields to set; pass nulls to clear.",
+)
+async def put_fallback_llm_model(
+    body: _FallbackLlmModelBody = Body(...),
+    request: Request = None,
+) -> _FallbackLlmModelBody:
+    workspace = await get_agent_for_request(request)
+    agent_config = load_agent_config(workspace.agent_id)
+
+    if body.provider_id and body.model:
+        active = agent_config.active_model
+        if (
+            active is not None
+            and active.provider_id == body.provider_id
+            and active.model == body.model
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="fallback model must differ from the active model",
+            )
+        agent_config.fallback_llm_model = ModelSlotConfig(
+            provider_id=body.provider_id,
+            model=body.model,
+        )
+    elif not body.provider_id and not body.model:
+        agent_config.fallback_llm_model = None
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=("provider_id and model must both be set or both be null"),
+        )
+
+    save_agent_config(workspace.agent_id, agent_config)
+    schedule_agent_reload(request, workspace.agent_id)
+
+    slot = agent_config.fallback_llm_model
+    return _FallbackLlmModelBody(
+        provider_id=slot.provider_id if slot else None,
+        model=slot.model if slot else None,
+    )

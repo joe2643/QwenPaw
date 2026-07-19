@@ -1427,6 +1427,7 @@ def _strip_top_level_message_name(
 
 def create_model_and_formatter(
     agent_id: Optional[str] = None,
+    model_slot_override: Optional[Any] = None,
 ) -> Tuple[ChatModelBase, FormatterBase]:
     """Factory method to create model and formatter instances.
 
@@ -1436,6 +1437,11 @@ def create_model_and_formatter(
     Args:
         agent_id: Optional agent ID to load agent-specific model config.
             If None, tries to get from context, then falls back to global.
+        model_slot_override: Optional ``ModelSlotConfig``-like object
+            (``provider_id`` + ``model``).  When given, it is used
+            instead of the agent's ``active_model`` — the retry /
+            rate-limit / wrapper chain still comes from the agent's
+            running config.  Used to build the per-agent fallback LLM.
 
     Returns:
         Tuple of (model_instance, formatter_instance)
@@ -1485,6 +1491,9 @@ def create_model_and_formatter(
                 compact_threshold = ccc.compact_threshold_ratio
         except Exception:
             pass
+
+    if model_slot_override is not None:
+        model_slot = model_slot_override
 
     # Create chat model from agent-specific or global config
     if model_slot and model_slot.provider_id and model_slot.model:

@@ -74,6 +74,7 @@ class QwenPawAgent(CodingModeMixin, Agent):
         context_manager: Any = None,
         effective_skills: Optional[list[str]] = None,
         governor: Any = None,
+        model_config: Any = None,
     ):
         """Initialize QwenPawAgent.
 
@@ -129,6 +130,11 @@ class QwenPawAgent(CodingModeMixin, Agent):
         }
         if context_config is not None:
             init_kwargs["context_config"] = context_config
+        if model_config is not None:
+            # Carries the per-agent fallback LLM (ModelConfig.fallback_model);
+            # Agent._call_model fails over to it when the primary exhausts
+            # its retry budget.
+            init_kwargs["model_config"] = model_config
         super().__init__(**init_kwargs)
 
         # Bypass agentscope's built-in permission engine — qwenpaw uses

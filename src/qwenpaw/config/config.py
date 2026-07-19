@@ -1672,6 +1672,15 @@ class AgentProfileConfig(BaseModel):
             "ImageBlock and returns the response as text."
         ),
     )
+    fallback_llm_model: Optional["ModelSlotConfig"] = Field(
+        default=None,
+        description=(
+            "Fallback chat model used when the active model still fails "
+            "after its full retry budget (provider outage, sustained "
+            "5xx).  Wired into agentscope ``ModelConfig.fallback_model`` "
+            "so ``_call_model`` fails over automatically mid-turn."
+        ),
+    )
     language: str = Field(
         default="zh",
         description="Language setting for this agent",

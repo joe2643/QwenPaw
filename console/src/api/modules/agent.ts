@@ -117,6 +117,17 @@ export const agentApi = {
 
   /* ---- Fallback image model (per-agent) ---- */
 
+  /* ---- Fallback LLM model (per-agent) ---- */
+
+  getFallbackLlmModel: () =>
+    request<FallbackLlmModel>("/agent/fallback-llm-model"),
+
+  updateFallbackLlmModel: (body: FallbackLlmModel) =>
+    request<FallbackLlmModel>("/agent/fallback-llm-model", {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
   getFallbackImageModel: () =>
     request<FallbackImageModel>("/agent/fallback-image-model"),
 
@@ -170,6 +181,16 @@ export interface FallbackVideoModel {
  * image.  ``{provider_id: null, model: null}`` clears the slot.
  */
 export interface FallbackImageModel {
+  provider_id: string | null;
+  model: string | null;
+}
+
+/**
+ * Per-agent fallback LLM slot.  Full chat-model failover: when the
+ * active model still errors after its retry budget, the agent switches
+ * to this model mid-turn.  ``{provider_id: null, model: null}`` clears.
+ */
+export interface FallbackLlmModel {
   provider_id: string | null;
   model: string | null;
 }
