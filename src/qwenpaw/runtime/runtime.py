@@ -132,6 +132,24 @@ class Runtime:
                 async for ev in executor.run(ctx.input_msgs):
                     yield ev
 
+                # Steer safety net: same-turn input that arrived after the
+                # agent's last reasoning pass would be silently dropped
+                # when the tracker pops the run state at teardown. Run
+                # each leftover batch as a follow-up reply in the same
+                # response stream (bounded to avoid a steer ping-pong).
+                for _ in range(3):
+                    leftovers = await self._drain_steer_leftovers(ctx)
+                    if not leftovers:
+                        break
+                    logger.info(
+                        "Steer: running %d leftover message(s) as a "
+                        "follow-up reply (session=%s)",
+                        len(leftovers),
+                        ctx.session_id,
+                    )
+                    async for ev in executor.run(leftovers):
+                        yield ev
+
             # --- [phase 6] POST_RESPONSE ---
             await hooks.run(Phase.POST_RESPONSE, ctx)
 
@@ -205,6 +223,64 @@ class Runtime:
             await hooks.run(Phase.FINALLY, ctx)
 
     # ----------------------------------------------------------------- helpers
+
+    async def _drain_steer_leftovers(self, ctx: HookContext) -> list:
+        """Drain steer input still queued on the tracker for this chat.
+
+        Mirrors the agent's ``_drain_pending_steer_messages`` lookup but
+        returns the messages instead of inserting them into context —
+        they are fed to ``executor.run`` as a follow-up reply's input.
+        """
+        tracker = getattr(self.workspace, "task_tracker", None)
+        drain = getattr(tracker, "drain_pending_input", None)
+        if not callable(drain):
+            return []
+
+        # Prefer the chat_id the agent's in-turn drains already resolved.
+        agent = getattr(ctx, "agent", None)
+        rc = getattr(agent, "_request_context", None) or {}
+        chat_id = rc.get("chat_id")
+        if not chat_id:
+            chat_manager = getattr(self.workspace, "chat_manager", None)
+            request = ctx.request
+            if chat_manager is None:
+                return []
+            try:
+                chat_id = await chat_manager.get_chat_id_by_session(
+                    ctx.session_id,
+                    getattr(request, "channel", "") or "",
+                    user_id=getattr(request, "user_id", "") or "",
+                )
+            except Exception:
+                logger.debug(
+                    "steer: leftover chat_id lookup failed",
+                    exc_info=True,
+                )
+                return []
+            if not chat_id:
+                return []
+
+        pending_items = await drain(chat_id)
+        if not pending_items:
+            return []
+
+        from agentscope.message import Msg, TextBlock
+
+        msgs: list = []
+        for item in pending_items:
+            if isinstance(item, Msg):
+                msgs.append(item)
+            elif isinstance(item, list):
+                msgs.extend(m for m in item if isinstance(m, Msg))
+            elif item is not None:
+                msgs.append(
+                    Msg(
+                        name="user",
+                        role="user",
+                        content=[TextBlock(type="text", text=str(item))],
+                    ),
+                )
+        return msgs
 
     async def _try_save_on_cancel(self, ctx: HookContext) -> None:
         """Best-effort session save on cancellation.
