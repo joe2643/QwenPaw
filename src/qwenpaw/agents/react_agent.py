@@ -407,6 +407,53 @@ class QwenPawAgent(CodingModeMixin, Agent):
             return
         setattr(formatter, "_qwenpaw_force_strip_media", enabled)
 
+    def _log_duplicate_text_tripwire(self) -> None:
+        """WARNING when a reasoning pass regenerated a text block that is
+        char-identical to an earlier text block of the same in-progress
+        turn.
+
+        Pair each hit with the ``model-input fingerprint`` line logged
+        just before the model call (token_usage/model_wrapper.py): if the
+        fingerprint shows the earlier copy was inside the request, the
+        model repeated despite seeing it; if the hash is missing there,
+        our request pipeline dropped it — that would be our bug.
+        """
+        try:
+            ctx = self.state.context
+            if not ctx:
+                return
+            last = ctx[-1]
+            if getattr(last, "role", None) != "assistant":
+                return
+            texts = [
+                getattr(b, "text", "")
+                for b in (getattr(last, "content", None) or [])
+                if getattr(b, "type", None) == "text"
+                and getattr(b, "text", "")
+            ]
+            if len(texts) < 2:
+                return
+            newest = texts[-1]
+            occurrences = sum(1 for t in texts if t == newest)
+            if occurrences > 1:
+                import hashlib as _hashlib
+
+                logger.warning(
+                    "dup-text tripwire: this pass regenerated a text "
+                    "block identical to an earlier one in the same turn "
+                    "(occurrence %d/%d, len=%d, hash=%s, prefix=%r) — "
+                    "cross-check the preceding 'model-input fingerprint' "
+                    "log line for whether the request contained the "
+                    "earlier copy",
+                    occurrences,
+                    len(texts),
+                    len(newest),
+                    _hashlib.md5(newest.encode("utf-8")).hexdigest()[:8],
+                    newest[:60],
+                )
+        except Exception:
+            pass
+
     _STEER_NO_REPEAT_HINT = (
         "<system-reminder>The user sent the message(s) above while your "
         "previous reply text was already delivered to them. Do not repeat "
@@ -627,6 +674,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         else:
             if should_strip and self._uses_request_time_media_normalization():
                 self._set_formatter_media_strip(False)
+
+        # ── Dup-text tripwire: evidence for repeated-message reports ──
+        self._log_duplicate_text_tripwire()
 
         # ── Stop Hook: run every iteration ──
         stop_result = await self._run_stop_handlers(final_msg)

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Model wrapper that records token usage from LLM responses."""
 
+import hashlib
 import logging
 import os
 from datetime import date, datetime, timezone
@@ -14,6 +15,49 @@ from .buffer import _UsageEvent
 from .manager import get_token_usage_manager
 
 logger = logging.getLogger(__name__)
+
+
+def _log_trailing_assistant_fingerprint(messages: list) -> None:
+    """One INFO line per mid-turn model call: what of the in-progress
+    assistant turn is actually inside the request.
+
+    Evidence line for the repeated-message investigation: when the
+    same text block appears N times in a turn, these lines show whether
+    each pass's request really contained the earlier copies (model
+    repeated despite seeing them) or they were missing (our pipeline
+    dropped them). Quiet for single-pass turns — only fires when the
+    trailing message is an assistant message that already carries text.
+    """
+    try:
+        if not messages:
+            return
+        last = messages[-1]
+        if getattr(last, "role", None) != "assistant":
+            return
+        content = getattr(last, "content", None) or []
+        text_hashes: list[str] = []
+        tool_pairs = 0
+        for block in content:
+            btype = getattr(block, "type", None)
+            if btype == "text":
+                text = getattr(block, "text", "") or ""
+                text_hashes.append(
+                    hashlib.md5(text.encode("utf-8")).hexdigest()[:8],
+                )
+            elif btype == "tool_result":
+                tool_pairs += 1
+        if not text_hashes:
+            return
+        logger.info(
+            "model-input fingerprint: msgs=%d trailing-assistant "
+            "text_blocks=%d hashes=%s tool_pairs=%d",
+            len(messages),
+            len(text_hashes),
+            ",".join(text_hashes),
+            tool_pairs,
+        )
+    except Exception:
+        pass
 
 
 def _dump_wire_shape(
@@ -286,6 +330,7 @@ class TokenRecordingModelWrapper(ChatModelBase):
             messages,
             tools,
         )
+        _log_trailing_assistant_fingerprint(messages)
 
         result = await self._model(
             messages=messages,
