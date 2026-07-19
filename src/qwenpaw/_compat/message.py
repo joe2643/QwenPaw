@@ -54,6 +54,17 @@ def _coerce_source(
     src_type = source.get("type")
     if src_type == "url":
         url = source["url"]
+        # 1.x blocks stored bare filesystem paths in ``url`` (the old
+        # dict blocks never validated).  2.0's ``URLSource.url`` is a
+        # pydantic ``AnyUrl`` — coerce bare paths to ``file://`` URIs
+        # so week-old sessions still rehydrate.
+        if isinstance(url, str) and url.startswith(("/", "~")):
+            try:
+                from pathlib import Path
+
+                url = Path(url).expanduser().as_uri()
+            except ValueError:
+                pass
         media_type = source.get("media_type")
         if not media_type:
             guessed, _ = mimetypes.guess_type(str(url))
@@ -102,10 +113,23 @@ def _coerce_block(block: Any) -> Any:
         source = block.get("source")
         if source is None:
             return block
-        return DataBlock(
-            source=_coerce_source(source, btype),
-            name=block.get("name"),
-        )
+        try:
+            return DataBlock(
+                source=_coerce_source(source, btype),
+                name=block.get("name"),
+            )
+        except Exception:
+            # A single unparseable legacy media block must not kill the
+            # whole session load — degrade to a path-preserving text
+            # placeholder, mirroring the ``file`` block handling below.
+            ref = ""
+            if isinstance(source, Mapping):
+                ref = str(source.get("url") or source.get("data", ""))[:200]
+            return {
+                "type": "text",
+                "text": f"[{btype} block from a previous session could "
+                f"not be restored{': ' + ref if ref else ''}]",
+            }
     if btype == "tool_use":
         raw = block.get("input") or block.get("raw_input") or "{}"
         if isinstance(raw, str):
