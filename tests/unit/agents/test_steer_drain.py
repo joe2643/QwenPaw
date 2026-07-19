@@ -116,6 +116,44 @@ async def test_drain_flattens_lists_and_wraps_strings():
 
 
 @pytest.mark.asyncio
+async def test_drain_after_final_text_appends_no_repeat_hint():
+    msg = _user_msg("one more thing")
+    tracker = _FakeTracker(pending=[msg])
+    agent = _make_agent(
+        {
+            "task_tracker": tracker,
+            "chat_id": "chat-123",
+        },
+    )
+
+    count = await agent._drain_pending_steer_messages(after_final_text=True)
+
+    assert count == 1
+    assert len(agent.state.context) == 2
+    assert agent.state.context[0] is msg
+    hint = agent.state.context[1]
+    assert hint.role == "user"
+    assert "Do not repeat" in hint.get_text_content()
+
+
+@pytest.mark.asyncio
+async def test_drain_mid_turn_has_no_hint():
+    msg = _user_msg("mid-turn steer")
+    tracker = _FakeTracker(pending=[msg])
+    agent = _make_agent(
+        {
+            "task_tracker": tracker,
+            "chat_id": "chat-123",
+        },
+    )
+
+    count = await agent._drain_pending_steer_messages()
+
+    assert count == 1
+    assert agent.state.context == [msg]
+
+
+@pytest.mark.asyncio
 async def test_drain_noop_without_tracker():
     agent = _make_agent({})
     assert await agent._drain_pending_steer_messages() == 0

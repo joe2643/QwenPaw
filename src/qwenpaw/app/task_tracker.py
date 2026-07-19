@@ -367,6 +367,15 @@ class TaskTracker:
                     tracker = tracker_ref()
                     if tracker is not None:
                         async with tracker.lock:
+                            if run.pending_inputs:
+                                logger.warning(
+                                    "Steer: %d pending input(s) never "
+                                    "drained before run end run_key=%s — "
+                                    "input lost (arrived after the last "
+                                    "reasoning pass)",
+                                    len(run.pending_inputs),
+                                    concrete_run_key,
+                                )
                             run.finish_time = finish_time
                             # pylint: disable=protected-access
                             tracker._global_last_finish_at = finish_time
@@ -425,6 +434,13 @@ class TaskTracker:
                     "(will inject at first reasoning step)",
                     concrete_key,
                     count,
+                )
+            else:
+                logger.info(
+                    "Steer queued run_key=%s count=%d pending_total=%d",
+                    concrete_key,
+                    count,
+                    len(state.pending_inputs),
                 )
 
             q: asyncio.Queue = asyncio.Queue()

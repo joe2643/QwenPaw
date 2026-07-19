@@ -407,13 +407,28 @@ class QwenPawAgent(CodingModeMixin, Agent):
             return
         setattr(formatter, "_qwenpaw_force_strip_media", enabled)
 
-    async def _drain_pending_steer_messages(self) -> int:
+    _STEER_NO_REPEAT_HINT = (
+        "<system-reminder>The user sent the message(s) above while your "
+        "previous reply text was already delivered to them. Do not repeat "
+        "that text — respond only to what is new, using tools if "
+        "needed.</system-reminder>"
+    )
+
+    async def _drain_pending_steer_messages(
+        self,
+        after_final_text: bool = False,
+    ) -> int:
         """Insert steer messages queued for this active chat.
 
         Same-turn input queued via ``TaskTracker.enqueue_pending_input``
         (``same_session_mode == "steer"``) is appended to the context so
         the next model call sees it. Returns the number of messages
         inserted.
+
+        ``after_final_text=True`` marks the drain that runs when the
+        model has already produced (and streamed) its final answer for
+        this turn; a no-repeat hint is appended so the continuation pass
+        does not restate the delivered text.
         """
         rc = self._request_context or {}
         tracker = rc.get("task_tracker")
@@ -488,10 +503,24 @@ class QwenPawAgent(CodingModeMixin, Agent):
             )
 
         self.state.context.extend(pending_msgs)
+        if after_final_text:
+            self.state.context.append(
+                Msg(
+                    name="user",
+                    role="user",
+                    content=[
+                        TextBlock(
+                            type="text",
+                            text=self._STEER_NO_REPEAT_HINT,
+                        ),
+                    ],
+                ),
+            )
         logger.info(
-            "Steer: inserted %d pending message(s) into active chat %s",
+            "Steer: inserted %d pending message(s) into active chat %s%s",
             len(pending_msgs),
             str(chat_id)[:12],
+            " (+no-repeat hint)" if after_final_text else "",
         )
         return len(pending_msgs)
 
@@ -643,7 +672,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         # The assistant text is already saved to context by
         # super()._reasoning; appending the steer input and returning
         # without yielding keeps the turn alive for another pass.
-        drained = await self._drain_pending_steer_messages()
+        drained = await self._drain_pending_steer_messages(
+            after_final_text=True,
+        )
         if drained:
             logger.info(
                 "Steer: continuing turn after %d pending message(s)",
