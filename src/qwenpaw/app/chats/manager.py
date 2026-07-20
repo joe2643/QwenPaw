@@ -463,3 +463,30 @@ class ChatManager:
                 f"(from {len(matching_chats)} matches)",
             )
             return most_recent.id
+
+    async def get_chat_ids_by_session(
+        self,
+        session_id: str,
+        channel: str,
+        user_id: str | None = None,
+    ) -> list[str]:
+        """Return every chat id for a session, newest-updated first.
+
+        :meth:`get_chat_id_by_session` collapses to the most recently
+        updated chat, which silently loses the others.  Callers that act
+        on a *running task* (``/stop``) must consider all of them: a
+        session accumulates several chats whenever ``get_or_create_chat``
+        is reached with a different ``user_id`` (different senders in the
+        same room), and the run being cancelled may hang off any one of
+        them — not necessarily the newest.
+        """
+        async with self._lock:
+            chats = await self._repo.filter_chats(channel=channel)
+            matching = [
+                chat
+                for chat in chats
+                if chat.session_id == session_id
+                and (not user_id or chat.user_id == user_id)
+            ]
+            matching.sort(key=lambda c: c.updated_at, reverse=True)
+            return [chat.id for chat in matching]

@@ -55,11 +55,22 @@ class StopCommandHandler(BaseControlCommandHandler):
         # Scope the lookup to the requesting user so users sharing the same
         # session_id (group members, or DM users whose conversation_id suffix
         # collides) can only stop their own task.
-        chat_id = await workspace.chat_manager.get_chat_id_by_session(
+        # Every chat for this session, not just the newest: a session
+        # accumulates chats when messages arrive under different user
+        # ids, and the live run may hang off an older one.  Falling back
+        # to the unscoped list covers the case where the /stop sender
+        # differs from whoever triggered the run.
+        chat_ids = await workspace.chat_manager.get_chat_ids_by_session(
             target_session_id,
             channel_id,
             user_id=context.user_id,
         )
+        if not chat_ids:
+            chat_ids = await workspace.chat_manager.get_chat_ids_by_session(
+                target_session_id,
+                channel_id,
+            )
+        chat_id = chat_ids[0] if chat_ids else None
 
         if chat_id is None:
             logger.warning(
@@ -72,7 +83,14 @@ class StopCommandHandler(BaseControlCommandHandler):
                 f"`{target_session_id[:40]}`."
             )
 
-        stopped = await workspace.task_tracker.request_stop(chat_id)
+        tracker = workspace.task_tracker
+        stopped_ids = []
+        for candidate in chat_ids:
+            if await tracker.request_stop(candidate):
+                stopped_ids.append(candidate)
+        stopped = bool(stopped_ids)
+        if stopped:
+            chat_id = stopped_ids[0]
 
         cleared = await workspace.channel_manager.clear_queue(
             channel_id,
@@ -96,9 +114,22 @@ class StopCommandHandler(BaseControlCommandHandler):
                 f"Session `{target_session_id[:40]}`: {status_text}."
             )
         else:
+            # Diagnostic for the "said Nothing to stop while the task was
+            # visibly still running" reports: if live_runs is non-empty
+            # here, the run exists under a run_key none of this session's
+            # chats resolve to; if it is empty, the run belongs to a
+            # different workspace's tracker than the one that handled the
+            # command (agent= tells us which one that was).
+            try:
+                live_runs = await tracker.list_active_tasks()
+            except Exception:  # pragma: no cover - diagnostics only
+                live_runs = ["<unavailable>"]
             logger.warning(
                 f"/stop: Nothing to stop: "
-                f"chat_id={chat_id} session={target_session_id[:30]}",
+                f"chat_id={chat_id} session={target_session_id[:30]} "
+                f"agent={getattr(workspace, 'agent_id', '?')} "
+                f"candidates={chat_ids} "
+                f"live_runs={live_runs}",
             )
             return (
                 f"**Task Not Running**\n\n"
