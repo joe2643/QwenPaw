@@ -525,6 +525,12 @@ class AgentBuilder:
             user_name = _channel_meta.get("user_name")
             if user_name:
                 rc["user_name"] = user_name
+            # Promote the run's chat id (stashed by
+            # ``BaseChannel._stash_chat_id``) so the steer drain uses the
+            # same key the enqueue side used instead of re-resolving it.
+            meta_chat_id = _channel_meta.get("chat_id")
+            if meta_chat_id:
+                rc["chat_id"] = meta_chat_id
             rc["channel_meta"] = _channel_meta
         rc["_channel_instance"] = getattr(
             request,

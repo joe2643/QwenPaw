@@ -634,6 +634,27 @@ class BaseChannel(ABC):
         mode = getattr(running, "same_session_mode", "parallel")
         return mode or "parallel"
 
+    @staticmethod
+    def _stash_chat_id(payload: Any, chat_id: str) -> None:
+        """Record the run's chat id on *payload* so the rebuilt request
+        carries it into ``request_context`` (see
+        ``AgentBuilder._build_request_context``)."""
+        if not chat_id:
+            return
+        try:
+            if isinstance(payload, dict):
+                meta = payload.get("meta")
+                if not isinstance(meta, dict):
+                    meta = {}
+                    payload["meta"] = meta
+                meta["chat_id"] = chat_id
+                return
+            meta = getattr(payload, "channel_meta", None)
+            if isinstance(meta, dict):
+                meta["chat_id"] = chat_id
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     async def has_active_run_for_session(self, session_id: str) -> bool:
         """True when this agent is mid-turn for *session_id*.
 
@@ -741,6 +762,14 @@ class BaseChannel(ABC):
             f"_consume_with_tracker: chat_id={chat.id} "
             f"session={session_id[:30]}",
         )
+
+        # Carry the real chat id into the run so the agent's steer drain
+        # uses the exact key enqueue_pending_input was called with.
+        # Resolving it again agent-side (session + user_id lookup) can
+        # land on a different chat of the same session, and the queued
+        # steer input is then never drained — it dies with the run
+        # ("N pending input(s) never drained before run end").
+        self._stash_chat_id(payload, chat.id)
 
         same_session_mode = self._get_same_session_mode()
         pending_msgs: list = []
