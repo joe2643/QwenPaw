@@ -635,6 +635,27 @@ class BaseChannel(ABC):
         return mode or "parallel"
 
     @staticmethod
+    def _is_control_payload(request: "AgentRequest") -> bool:
+        """True when the payload is a control command like ``/stop``.
+
+        Control commands must never be steered: steering appends the
+        text to the *running* turn's input, so ``/stop`` sent while a
+        task is running gets swallowed as chat text — the command never
+        dispatches, nothing is cancelled, and the user gets no reply at
+        all.  Excluding them from the steer path lets them run as their
+        own (priority-0) turn, which is what makes them able to cancel
+        the run they were aimed at.
+        """
+        try:
+            from ...runtime.commands.control import is_control_command
+            from ...runtime.message_convert import _get_last_user_text
+
+            msgs = BaseChannel._payload_to_agentscope_msgs(request)
+            return is_control_command(_get_last_user_text(msgs))
+        except Exception:  # pragma: no cover - defensive
+            return False
+
+    @staticmethod
     def _payload_to_agentscope_msgs(request: "AgentRequest") -> list:
         """Convert ``request.input`` to AgentScope ``Msg`` objects for steer."""
         from ...runtime.message_convert import _request_input_to_msgs
@@ -690,7 +711,9 @@ class BaseChannel(ABC):
 
         same_session_mode = self._get_same_session_mode()
         pending_msgs: list = []
-        if same_session_mode == "steer":
+        if same_session_mode == "steer" and not self._is_control_payload(
+            request,
+        ):
             try:
                 pending_msgs = self._payload_to_agentscope_msgs(request)
             except Exception as e:
