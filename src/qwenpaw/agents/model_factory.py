@@ -1098,6 +1098,15 @@ def _create_file_block_support_formatter(
     class FileBlockSupportFormatter(base_formatter_class):
         """Formatter with file block support for tool results."""
 
+        # Fork-only field: agentscope 1.x formatters carried this flag,
+        # 2.0 dropped it.  Without a declared field, pydantic silently
+        # discards the ``promote_tool_result_images=True`` kwarg from
+        # ``_create_formatter_instance`` — which left the
+        # ``_promote_tool_result_videos`` gate permanently False since
+        # the 2.0 merge (video blocks never reached OpenAI-compat
+        # models; view_video looked loaded but the model saw nothing).
+        promote_tool_result_images: bool = False
+
         def __init__(self, **kwargs):
             # Expand the Anthropic formatter's supported_input_media_types
             # to include video — third-party Anthropic-compatible
