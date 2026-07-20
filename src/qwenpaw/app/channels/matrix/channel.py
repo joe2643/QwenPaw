@@ -2373,46 +2373,23 @@ class MatrixChannel(BaseChannel):
                 event,
                 text,
             ):
-                # Exception: while this agent is mid-turn for the room,
-                # un-@mentioned text is delivered as steer input instead
-                # of being cached away.  Without this, a correction typed
-                # while the agent is working never reaches it at all —
-                # the steer pipeline is never even consulted.
-                steerable = False
-                if self._get_same_session_mode() == "steer":
-                    try:
-                        steerable = await self.has_active_run_for_session(
-                            self.resolve_session_id(
-                                sender_id=sender_id,
-                                channel_meta={"room_id": room_id},
-                            ),
-                        )
-                    except Exception:  # pragma: no cover - defensive
-                        steerable = False
-                if not steerable:
-                    logger.info(
-                        "MatrixChannel: group text not mentioned, cached to "
-                        "history (room=%s sender=%s event_id=%s)",
-                        room_id,
-                        sender_id,
-                        event.event_id,
-                    )
-                    self._record_history(
-                        room_id,
-                        HistoryEntry(
-                            sender=self._get_display_name(room, sender_id),
-                            body=text,
-                            timestamp=getattr(event, "server_timestamp", None),
-                            message_id=event.event_id,
-                        ),
-                    )
-                    return
                 logger.info(
-                    "MatrixChannel: group text not mentioned but a run is "
-                    "active — delivering as steer (room=%s sender=%s)",
+                    "MatrixChannel: group text not mentioned, cached to "
+                    "history (room=%s sender=%s event_id=%s)",
                     room_id,
                     sender_id,
+                    event.event_id,
                 )
+                self._record_history(
+                    room_id,
+                    HistoryEntry(
+                        sender=self._get_display_name(room, sender_id),
+                        body=text,
+                        timestamp=getattr(event, "server_timestamp", None),
+                        message_id=event.event_id,
+                    ),
+                )
+                return
 
         # Mark as read + start typing immediately so the sender sees feedback
         await self._send_read_receipt(room_id, event.event_id)

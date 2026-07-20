@@ -1830,47 +1830,7 @@ class WhatsAppChannel(BaseChannel):
             bot_mentioned_actual = (
                 self._is_bot_mentioned(msg, body) if is_group else True
             )
-            # Exception to the mention gate: while this agent is mid-turn
-            # for the group, un-mentioned text is delivered as steer input
-            # instead of being buffered away.  Without it, a correction
-            # typed while the agent is working never reaches the steer
-            # pipeline at all — it just lands in group history.
-            steerable_unmentioned = False
-            if (
-                is_group
-                and self.require_mention
-                and not is_slash_command
-                and not bot_mentioned_actual
-                and self._get_same_session_mode() == "steer"
-            ):
-                try:
-                    steerable_unmentioned = (
-                        await self.has_active_run_for_session(
-                            self.resolve_session_id(
-                                sender_id=chat_str,
-                                channel_meta={
-                                    "chat_jid": chat_str,
-                                    "is_group": True,
-                                },
-                            ),
-                        )
-                    )
-                except Exception:  # pragma: no cover - defensive
-                    steerable_unmentioned = False
-                if steerable_unmentioned:
-                    logger.info(
-                        "whatsapp: group text not mentioned but a run is "
-                        "active — delivering as steer (chat=%s sender=%s)",
-                        chat_str,
-                        sender_str,
-                    )
-
-            if (
-                is_group
-                and self.require_mention
-                and not is_slash_command
-                and not steerable_unmentioned
-            ):
+            if is_group and self.require_mention and not is_slash_command:
                 if not bot_mentioned_actual:
                     # Buffer for later context injection when bot IS mentioned
                     if body or content_parts:

@@ -655,39 +655,6 @@ class BaseChannel(ABC):
         except Exception:  # pragma: no cover - defensive
             pass
 
-    async def has_active_run_for_session(self, session_id: str) -> bool:
-        """True when this agent is mid-turn for *session_id*.
-
-        Used by group-room mention gating: an un-@mentioned message is
-        normally cached to history rather than delivered, which silently
-        drops the follow-up corrections a user types while the agent is
-        already working on their request ("steer had zero effect").
-        When a run is live, such a message is worth delivering as steer
-        input instead — the agent is demonstrably already engaged with
-        this conversation.
-        """
-        workspace = self._workspace
-        if workspace is None or not session_id:
-            return False
-        chat_manager = getattr(workspace, "chat_manager", None)
-        tracker = getattr(workspace, "task_tracker", None)
-        if chat_manager is None or tracker is None:
-            return False
-        try:
-            chat_ids = await chat_manager.get_chat_ids_by_session(
-                session_id,
-                self.channel,
-            )
-            live = set(await tracker.list_active_tasks())
-        except Exception:  # pragma: no cover - defensive
-            return False
-        # Live keys may be child runs (``<chat_id>::run:<uuid>``).
-        return any(
-            key == cid or key.startswith(f"{cid}::")
-            for cid in chat_ids
-            for key in live
-        )
-
     @staticmethod
     def _is_control_payload(request: "AgentRequest") -> bool:
         """True when the payload is a control command like ``/stop``.
