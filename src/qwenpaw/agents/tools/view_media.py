@@ -80,6 +80,50 @@ def _media_data_block(
     return DataBlock(source=URLSource(url=url, media_type=media_type))
 
 
+async def _maybe_describe_via_fallback(
+    *,
+    slot_attr: str,
+    media_kind: str,
+    signed_url: str | None,
+    prompt: str,
+) -> ToolChunk | None:
+    """Delegate to the agent's fallback model and wrap the description
+    as a successful ToolChunk, or return ``None`` to let the caller
+    fall through to the placeholder hint.
+
+    Only ever fires when the active model can't see the media (the
+    caller gates on ``fallback_hint``).  Requires a signed HTTP(S) URL —
+    the fallback provider fetches it, so a bare local path is useless.
+    """
+    if not signed_url or not signed_url.startswith(("http://", "https://")):
+        return None
+    try:
+        from .media_fallback import describe_media_via_fallback
+
+        description = await describe_media_via_fallback(
+            slot_attr=slot_attr,
+            media_kind=media_kind,
+            signed_url=signed_url,
+            prompt=prompt,
+        )
+    except Exception:
+        logger.debug(
+            "view_media: fallback delegation raised", exc_info=True,
+        )
+        return None
+    if not description:
+        return None
+    note = (
+        f"[The active model can't see {media_kind}s, so this was "
+        f"described by the configured fallback model:]\n\n{description}"
+    )
+    return ToolChunk(
+        is_last=True,
+        state=ToolResultState.SUCCESS,
+        content=[TextBlock(type="text", text=note)],
+    )
+
+
 _IMAGE_EXTENSIONS = {
     ".png",
     ".apng",
@@ -438,8 +482,18 @@ def _get_multimodal_fallback_hint(media_type: str, path: str) -> str:
     )
 
 
+_IMAGE_FALLBACK_PROMPT = (
+    "Describe this image in detail. Report exactly what is visible: "
+    "objects, text, colours, layout, and anything notable."
+)
+_VIDEO_FALLBACK_PROMPT = (
+    "Describe this video in detail. Report what happens over time: "
+    "scenes, motion, on-screen text, colours, and notable moments."
+)
+
+
 @tool_descriptor(requires_sandbox=("file_read",), async_execution=True)
-async def view_image(image_path: str) -> ToolChunk:
+async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
     """Load an image file into the LLM context so the model can see it.
 
     Use this after desktop_screenshot, browser_use, or any tool that
@@ -447,15 +501,19 @@ async def view_image(image_path: str) -> ToolChunk:
     online images — the URL is passed directly to the model without
     downloading.
 
-    When the model does not support multimodal, the image is still
-    returned (so the user/frontend can see it) along with a text hint
-    telling the agent it cannot perceive the image. The downstream
-    media-stripping pipeline will remove the ImageBlock before sending
-    to the model.
+    When the active model can't see images, the tool delegates to the
+    agent's configured fallback image model (if any) and returns its
+    text description; otherwise the image is still returned (so the
+    user/frontend can see it) with a hint that the agent can't perceive
+    it.
 
     Args:
         image_path (`str`):
             Local path or HTTP(S) URL of the image to view.
+        prompt (`str`):
+            Optional question for the fallback model — what to look for
+            in the image.  Ignored when the active model sees the image
+            natively.  Defaults to a general description request.
 
     Returns:
         `ToolChunk`:
@@ -476,6 +534,15 @@ async def view_image(image_path: str) -> ToolChunk:
         )
         if err is not None:
             return err
+        if fallback_hint:
+            described = await _maybe_describe_via_fallback(
+                slot_attr="fallback_image_model",
+                media_kind="image",
+                signed_url=image_path,
+                prompt=prompt or _IMAGE_FALLBACK_PROMPT,
+            )
+            if described is not None:
+                return described
         text_msg = (
             fallback_hint
             if fallback_hint
@@ -504,6 +571,16 @@ async def view_image(image_path: str) -> ToolChunk:
     block_url = signed_url or _path_to_file_url(str(resolved))
     local_mime, _ = mimetypes.guess_type(str(resolved))
 
+    if fallback_hint:
+        described = await _maybe_describe_via_fallback(
+            slot_attr="fallback_image_model",
+            media_kind="image",
+            signed_url=signed_url,
+            prompt=prompt or _IMAGE_FALLBACK_PROMPT,
+        )
+        if described is not None:
+            return described
+
     text_msg = (
         fallback_hint if fallback_hint else f"Image loaded: {resolved.name}"
     )
@@ -518,20 +595,26 @@ async def view_image(image_path: str) -> ToolChunk:
 
 
 @tool_descriptor(requires_sandbox=("file_read",), async_execution=True)
-async def view_video(video_path: str) -> ToolChunk:
+async def view_video(video_path: str, prompt: str = "") -> ToolChunk:
     """Load a video file into the LLM context so the model can see it.
 
     Use this when the user asks about a video file or when another
     tool produces a video file path.  Also accepts an HTTP(S) URL —
     the URL is passed directly to the model without downloading.
 
-    When the model does not support multimodal, the video is still
-    returned (so the user/frontend can see it) along with a text hint
-    telling the agent it cannot perceive the video.
+    When the active model can't see video, the tool delegates to the
+    agent's configured fallback video model (if any) and returns its
+    text description; otherwise the video is still returned (so the
+    user/frontend can see it) with a hint that the agent can't perceive
+    it.
 
     Args:
         video_path (`str`):
             Local path or HTTP(S) URL of the video to view.
+        prompt (`str`):
+            Optional question for the fallback model — what to look for
+            in the video.  Ignored when the active model sees the video
+            natively.  Defaults to a general description request.
 
     Returns:
         `ToolChunk`:
@@ -551,6 +634,15 @@ async def view_video(video_path: str) -> ToolChunk:
         )
         if err is not None:
             return err
+        if fallback_hint:
+            described = await _maybe_describe_via_fallback(
+                slot_attr="fallback_video_model",
+                media_kind="video",
+                signed_url=video_path,
+                prompt=prompt or _VIDEO_FALLBACK_PROMPT,
+            )
+            if described is not None:
+                return described
         text_msg = (
             fallback_hint
             if fallback_hint
@@ -581,6 +673,16 @@ async def view_video(video_path: str) -> ToolChunk:
     signed_url = await _resolve_signed_media_url(str(resolved))
     block_url = signed_url or _path_to_file_url(str(resolved))
     local_mime, _ = mimetypes.guess_type(str(resolved))
+
+    if fallback_hint:
+        described = await _maybe_describe_via_fallback(
+            slot_attr="fallback_video_model",
+            media_kind="video",
+            signed_url=signed_url,
+            prompt=prompt or _VIDEO_FALLBACK_PROMPT,
+        )
+        if described is not None:
+            return described
 
     text_msg = (
         fallback_hint if fallback_hint else f"Video loaded: {resolved.name}"
