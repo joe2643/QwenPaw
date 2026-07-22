@@ -53,7 +53,12 @@ _OPENAI_COMPAT_FAMILIES = (
     "openrouter",
 )
 
-_FALLBACK_TIMEOUT_S = 90.0
+# Video understanding fetches + decodes the whole clip server-side; a
+# multi-MB video legitimately takes well over a minute. Successful qwen
+# calls were seen at 50-60s, so 90s left no margin and larger clips hit
+# a ReadTimeout. 240s gives real headroom without hanging a turn
+# forever.
+_FALLBACK_TIMEOUT_S = 240.0
 
 
 def _is_openai_compat_family(provider_id: str) -> bool:
@@ -183,9 +188,13 @@ async def _describe_via_openai_compat(
         async with httpx.AsyncClient(timeout=_FALLBACK_TIMEOUT_S) as hc:
             resp = await hc.post(url, json=body, headers=headers)
     except Exception as e:
+        # str(e) is empty for httpx.ReadTimeout / ConnectError etc., which
+        # made the original "request failed: " log undebuggable — always
+        # surface the exception type.
         logger.warning(
-            "media-fallback: %s request failed: %s",
+            "media-fallback: %s request failed: %s: %s",
             model_id,
+            type(e).__name__,
             e,
         )
         return None

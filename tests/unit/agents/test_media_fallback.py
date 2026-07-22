@@ -136,6 +136,39 @@ async def test_describe_image_posts_image_url_shape(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_timeout_logs_exception_type(monkeypatch, caplog):
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, *a, **k):
+            # httpx.ReadTimeout renders as an empty string — the exact
+            # case that made the original log undebuggable.
+            raise httpx.ReadTimeout("")
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        out = await mf._describe_via_openai_compat(
+            media_url="https://media.example.com/v.mp4",
+            media_kind="video",
+            prompt="p",
+            chat_model=_model(),
+            model_id="qwen3.6-plus",
+        )
+    assert out is None
+    assert "ReadTimeout" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_non_200_returns_none(monkeypatch):
     class _Resp:
         status_code = 400
