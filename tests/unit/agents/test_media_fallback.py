@@ -270,3 +270,108 @@ async def test_routes_agentscope_for_gemini(monkeypatch):
         prompt="p",
     )
     assert out == "AGENTSCOPE_PATH"
+
+
+# --- formatter-based routing ------------------------------------------
+
+
+def test_routing_by_formatter_openai_subclass():
+    from agentscope.formatter import OpenAIChatFormatter
+
+    model = SimpleNamespace(formatter=OpenAIChatFormatter())
+    # unknown-family id but OpenAI formatter -> wire POST
+    assert mf._uses_openai_compat_wire(model, "vision-cn") is True
+
+
+def test_routing_by_formatter_gemini():
+    from agentscope.formatter import GeminiChatFormatter
+
+    model = SimpleNamespace(formatter=GeminiChatFormatter())
+    assert mf._uses_openai_compat_wire(model, "aliyun-something") is False
+
+
+def test_routing_falls_back_to_id_when_no_formatter():
+    model = SimpleNamespace()  # no formatter attribute
+    assert mf._uses_openai_compat_wire(model, "dashscope") is True
+    assert mf._uses_openai_compat_wire(model, "gemini") is False
+
+
+# --- agentscope streaming drain ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_agentscope_drains_async_generator():
+    class _Chunk:
+        def __init__(self, text):
+            self.content = [SimpleNamespace(type="text", text=text)]
+
+    async def _stream(messages, tools):
+        # 2.0 models are stream=True -> async generator of chunks
+        yield _Chunk("partial")
+        yield _Chunk("final cumulative answer")
+
+    model = SimpleNamespace(__call__=_stream)
+
+    # SimpleNamespace isn't directly awaitable-callable; wrap it
+    class _Model:
+        async def __call__(self, messages, tools):
+            async def gen():
+                yield _Chunk("partial")
+                yield _Chunk("final cumulative answer")
+
+            return gen()
+
+    out = await mf._describe_via_agentscope(
+        media_url="https://x/v.mp4",
+        media_type="video/mp4",
+        prompt="p",
+        chat_model=_Model(),
+    )
+    assert out == "final cumulative answer"
+
+
+@pytest.mark.asyncio
+async def test_agentscope_handles_plain_chat_response():
+    class _Model:
+        async def __call__(self, messages, tools):
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="plain answer")],
+            )
+
+    out = await mf._describe_via_agentscope(
+        media_url="https://x/i.png",
+        media_type="image/png",
+        prompt="p",
+        chat_model=_Model(),
+    )
+    assert out == "plain answer"
+
+
+# --- media_type threading ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_real_media_type_forwarded_to_agentscope(monkeypatch):
+    captured = {}
+
+    monkeypatch.setattr(
+        mf,
+        "_resolve_fallback_model",
+        lambda slot: (_model(), "gemini", "gemini-2.5-pro"),
+    )
+
+    async def fake_as(*, media_url, media_type, prompt, chat_model):
+        captured["media_type"] = media_type
+        return "ok"
+
+    monkeypatch.setattr(mf, "_describe_via_agentscope", fake_as)
+
+    await mf.describe_media_via_fallback(
+        slot_attr="fallback_image_model",
+        media_kind="image",
+        signed_url="https://media.example.com/i.jpg",
+        prompt="p",
+        media_type="image/jpeg",
+    )
+    # NOT clobbered to image/png
+    assert captured["media_type"] == "image/jpeg"

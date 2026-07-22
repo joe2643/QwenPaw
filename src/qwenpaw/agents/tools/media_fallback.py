@@ -241,6 +241,22 @@ async def _describe_via_openai_compat(
     return text
 
 
+def _text_from_chat_response(res: Any) -> Optional[str]:
+    """Pull assistant text out of an agentscope ChatResponse's content."""
+    content = getattr(res, "content", None)
+    if isinstance(content, list):
+        parts = [
+            getattr(b, "text", "")
+            for b in content
+            if getattr(b, "type", None) == "text"
+        ]
+        text = "".join(parts).strip()
+        return text or None
+    if isinstance(content, str):
+        return content.strip() or None
+    return None
+
+
 async def _describe_via_agentscope(
     *,
     media_url: str,
@@ -248,10 +264,12 @@ async def _describe_via_agentscope(
     prompt: str,
     chat_model: Any,
 ) -> Optional[str]:
-    """Delegate through agentscope for non-OpenAI-compat providers
-    (Gemini, Anthropic-native), whose own formatter handles media.
+    """Delegate through agentscope for native-formatter providers
+    (Gemini, Anthropic), whose own formatter handles media.
     """
     try:
+        import inspect
+
         from agentscope.message import DataBlock, Msg, TextBlock, URLSource
 
         msg = Msg(
@@ -265,18 +283,18 @@ async def _describe_via_agentscope(
             ],
         )
         res = await chat_model(messages=[msg], tools=[])
-        # Non-streaming ChatResponse: pull text out of content blocks.
-        content = getattr(res, "content", None)
-        if isinstance(content, list):
-            parts = [
-                getattr(b, "text", "")
-                for b in content
-                if getattr(b, "type", None) == "text"
-            ]
-            text = "".join(parts).strip()
-            return text or None
-        if isinstance(content, str):
-            return content.strip() or None
+        # 2.0 chat models are built stream=True, so ``res`` is an async
+        # generator of incremental ChatResponse chunks, NOT a finished
+        # ChatResponse — reading ``.content`` off the generator yields
+        # None and silently loses the answer. Drain it and keep the last
+        # (cumulative) chunk. Non-streaming models still return a plain
+        # ChatResponse, handled by the isinstance check.
+        if inspect.isasyncgen(res):
+            last = None
+            async for chunk in res:
+                last = chunk
+            return _text_from_chat_response(last) if last is not None else None
+        return _text_from_chat_response(res)
     except Exception as e:
         logger.warning(
             "media-fallback: agentscope delegation failed: %s",
@@ -285,12 +303,42 @@ async def _describe_via_agentscope(
     return None
 
 
+def _uses_openai_compat_wire(chat_model: Any, provider_id: str) -> bool:
+    """True when the fallback endpoint speaks OpenAI chat/completions
+    with ``image_url`` / ``video_url`` content blocks.
+
+    Routing by the model's actual formatter is authoritative — an
+    ``OpenAIChatFormatter`` (or subclass) means the provider is
+    OpenAI-compatible regardless of how its config id was named, which
+    fixes custom providers whose id lacks a known family substring. The
+    id-substring heuristic is only a fallback when formatter
+    introspection is unavailable.
+    """
+    try:
+        from agentscope.formatter import (
+            AnthropicChatFormatter,
+            GeminiChatFormatter,
+            OpenAIChatFormatter,
+        )
+
+        fmt = getattr(chat_model, "formatter", None)
+        if fmt is not None:
+            if isinstance(fmt, (GeminiChatFormatter, AnthropicChatFormatter)):
+                return False
+            if isinstance(fmt, OpenAIChatFormatter):
+                return True
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return _is_openai_compat_family(provider_id)
+
+
 async def describe_media_via_fallback(
     *,
     slot_attr: str,
     media_kind: str,
     signed_url: Optional[str],
     prompt: str,
+    media_type: Optional[str] = None,
 ) -> Optional[str]:
     """Describe a media file via the agent's configured fallback model.
 
@@ -298,6 +346,10 @@ async def describe_media_via_fallback(
     ``media_kind``: ``"image"`` / ``"video"``.
     ``signed_url``: a media-server-signed HTTP(S) URL (or None).  A bare
     local path is never accepted — cloud endpoints can't fetch it.
+    ``media_type``: the real mime of the file (e.g. ``image/jpeg``,
+    ``video/webm``).  Used on the native-formatter (Gemini/Anthropic)
+    path where the block carries a declared type the provider validates
+    against the fetched bytes; falls back to a modality wildcard.
 
     Returns the description text, or ``None`` when no fallback is
     configured / usable (caller substitutes the generic hint).
@@ -316,8 +368,7 @@ async def describe_media_via_fallback(
         model_id,
         len(prompt),
     )
-    media_type = f"{media_kind}/mp4" if media_kind == "video" else "image/png"
-    if _is_openai_compat_family(provider_id):
+    if _uses_openai_compat_wire(chat_model, provider_id):
         return await _describe_via_openai_compat(
             media_url=signed_url,
             media_kind=media_kind,
@@ -325,9 +376,14 @@ async def describe_media_via_fallback(
             chat_model=chat_model,
             model_id=model_id,
         )
+    # Native-formatter path: carry the real mime so the provider's
+    # type validation doesn't reject a JPEG announced as PNG.
+    resolved_type = media_type or (
+        f"{media_kind}/*" if media_kind else "application/octet-stream"
+    )
     return await _describe_via_agentscope(
         media_url=signed_url,
-        media_type=media_type,
+        media_type=resolved_type,
         prompt=prompt,
         chat_model=chat_model,
     )

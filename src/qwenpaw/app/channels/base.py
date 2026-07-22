@@ -638,7 +638,14 @@ class BaseChannel(ABC):
     def _stash_chat_id(payload: Any, chat_id: str) -> None:
         """Record the run's chat id on *payload* so the rebuilt request
         carries it into ``request_context`` (see
-        ``AgentBuilder._build_request_context``)."""
+        ``AgentBuilder._build_request_context``).
+
+        Uses the dedicated ``_run_chat_id`` key, NOT ``chat_id``: several
+        channels store their own native destination in ``meta['chat_id']``
+        (Telegram's Bot API chat id, for one) and read it back on the
+        send path — clobbering it routed every reply to a nonexistent
+        chat.
+        """
         if not chat_id:
             return
         try:
@@ -647,11 +654,11 @@ class BaseChannel(ABC):
                 if not isinstance(meta, dict):
                     meta = {}
                     payload["meta"] = meta
-                meta["chat_id"] = chat_id
+                meta["_run_chat_id"] = chat_id
                 return
             meta = getattr(payload, "channel_meta", None)
             if isinstance(meta, dict):
-                meta["chat_id"] = chat_id
+                meta["_run_chat_id"] = chat_id
         except Exception:  # pragma: no cover - defensive
             pass
 

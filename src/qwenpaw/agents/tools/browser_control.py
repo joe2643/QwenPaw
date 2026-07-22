@@ -1439,7 +1439,11 @@ async def _start_managed_cdp_browser(  # pylint: disable=too-many-statements
                 page_id = _next_page_id(state)
                 _register_page(state, page, page_id)
                 state["current_page_id"] = page_id
-    except Exception:
+    except BaseException:
+        # BaseException, not Exception: the bounded connect can raise
+        # asyncio.CancelledError (e.g. /stop cancels the run mid-connect),
+        # which is a BaseException — catching only Exception would leak
+        # both the started playwright instance and the spawned chromium.
         await _stop_playwright_instance(pw)
         try:
             if proc.poll() is None:
@@ -5228,6 +5232,12 @@ async def _action_connect_cdp(state: dict, cdp_url: str) -> ToolChunk:
                 indent=2,
             ),
         )
+    except asyncio.CancelledError:
+        # cancellable_wait raises CancelledError (a BaseException) when
+        # the run is cancelled mid-connect — clean up the started
+        # playwright instance, then let the cancellation propagate.
+        await _stop_playwright_instance(pw)
+        raise
     except asyncio.TimeoutError:
         await _stop_playwright_instance(pw)
         return _tool_response(

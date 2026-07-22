@@ -115,12 +115,15 @@ def test_reports_not_running_when_no_chat_has_a_run():
 
 
 @pytest.mark.asyncio
-async def test_falls_back_to_unscoped_lookup_for_other_sender():
-    """/stop from a sender with no chat of their own still finds the run."""
+async def test_other_user_cannot_stop_someone_elses_task():
+    """Per-user isolation: a /stop from a user who owns no chat in the
+    session must NOT cancel another user's running task."""
     ws = _workspace(running_key="chat-old-running")
     ctx = _context(ws)
-    ctx.user_id = "someone-else"
+    ctx.user_id = "someone-else"  # owns no chat under this user_id
 
     result = await StopCommandHandler().handle(ctx)
 
-    assert "Task Stopped" in result
+    assert "No Active Task" in result
+    # The running task was left untouched.
+    assert ws.task_tracker.stop_calls == []

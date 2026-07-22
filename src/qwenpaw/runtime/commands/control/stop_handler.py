@@ -54,22 +54,16 @@ class StopCommandHandler(BaseControlCommandHandler):
 
         # Scope the lookup to the requesting user so users sharing the same
         # session_id (group members, or DM users whose conversation_id suffix
-        # collides) can only stop their own task.
-        # Every chat for this session, not just the newest: a session
-        # accumulates chats when messages arrive under different user
-        # ids, and the live run may hang off an older one.  Falling back
-        # to the unscoped list covers the case where the /stop sender
-        # differs from whoever triggered the run.
+        # collides) can only stop their OWN task — an unscoped lookup here
+        # would let one user's /stop cancel another user's running task.
+        # Within that scope, consider every chat (not just the newest): a
+        # session accumulates chats over time and the live run may hang off
+        # an older one.
         chat_ids = await workspace.chat_manager.get_chat_ids_by_session(
             target_session_id,
             channel_id,
             user_id=context.user_id,
         )
-        if not chat_ids:
-            chat_ids = await workspace.chat_manager.get_chat_ids_by_session(
-                target_session_id,
-                channel_id,
-            )
         chat_id = chat_ids[0] if chat_ids else None
 
         if chat_id is None:
@@ -83,39 +77,37 @@ class StopCommandHandler(BaseControlCommandHandler):
                 f"`{target_session_id[:40]}`."
             )
 
-        tracker = workspace.task_tracker
-        stopped_ids = []
-        for candidate in chat_ids:
-            if await tracker.request_stop(candidate):
-                stopped_ids.append(candidate)
-
-        # Also reach runs stranded on a draining old instance after a
-        # reload: the run keeps executing on the previous workspace's
-        # tracker, but ``workspace`` here is the current (new) one. The
-        # manager can stop across both.
+        # Prefer the manager, which cancels across the current instance
+        # AND any draining old instances (a reload leaves an in-flight
+        # run on the previous workspace's tracker, unreachable from the
+        # new one). Fall back to the current workspace's tracker only
+        # when the manager isn't wired up.
+        stopped_count = 0
         manager = getattr(workspace, "_manager", None)
         agent_id = getattr(workspace, "agent_id", "")
+        used_manager = False
         if manager is not None and hasattr(manager, "request_stop_session"):
             try:
-                extra = await manager.request_stop_session(agent_id, chat_ids)
-                if extra:
-                    logger.info(
-                        "/stop: cancelled %d run(s) on draining instance(s) "
-                        "for %s",
-                        extra,
-                        agent_id,
-                    )
-                    if not stopped_ids:
-                        stopped_ids = list(chat_ids)
+                stopped_count = await manager.request_stop_session(
+                    agent_id,
+                    chat_ids,
+                )
+                used_manager = True
             except Exception:
                 logger.debug(
                     "/stop: manager cross-instance stop failed",
                     exc_info=True,
                 )
 
-        stopped = bool(stopped_ids)
+        if not used_manager:
+            tracker = workspace.task_tracker
+            for candidate in chat_ids:
+                if await tracker.request_stop(candidate):
+                    stopped_count += 1
+
+        stopped = stopped_count > 0
         if stopped:
-            chat_id = stopped_ids[0]
+            chat_id = chat_ids[0]
 
         cleared = await workspace.channel_manager.clear_queue(
             channel_id,

@@ -86,6 +86,8 @@ async def _maybe_describe_via_fallback(
     media_kind: str,
     signed_url: str | None,
     prompt: str,
+    media_block: "DataBlock | None" = None,
+    media_type: str | None = None,
 ) -> ToolChunk | None:
     """Delegate to the agent's fallback model and wrap the description
     as a successful ToolChunk, or return ``None`` to let the caller
@@ -94,6 +96,12 @@ async def _maybe_describe_via_fallback(
     Only ever fires when the active model can't see the media (the
     caller gates on ``fallback_hint``).  Requires a signed HTTP(S) URL —
     the fallback provider fetches it, so a bare local path is useless.
+
+    ``media_block`` is included in the successful result so the
+    user/frontend still sees the media (the downstream media-strip
+    pipeline removes it before it reaches the — media-blind — primary
+    model).  ``media_type`` is the file's real mime, forwarded so the
+    native-formatter path doesn't mislabel it.
     """
     if not signed_url or not signed_url.startswith(("http://", "https://")):
         return None
@@ -105,6 +113,7 @@ async def _maybe_describe_via_fallback(
             media_kind=media_kind,
             signed_url=signed_url,
             prompt=prompt,
+            media_type=media_type,
         )
     except Exception:
         logger.debug(
@@ -117,10 +126,14 @@ async def _maybe_describe_via_fallback(
         f"[The active model can't see {media_kind}s, so this was "
         f"described by the configured fallback model:]\n\n{description}"
     )
+    content: list = []
+    if media_block is not None:
+        content.append(media_block)
+    content.append(TextBlock(type="text", text=note))
     return ToolChunk(
         is_last=True,
         state=ToolResultState.SUCCESS,
-        content=[TextBlock(type="text", text=note)],
+        content=content,
     )
 
 
@@ -535,11 +548,14 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
         if err is not None:
             return err
         if fallback_hint:
+            url_mime, _ = mimetypes.guess_type(image_path)
             described = await _maybe_describe_via_fallback(
                 slot_attr="fallback_image_model",
                 media_kind="image",
                 signed_url=image_path,
                 prompt=prompt or _IMAGE_FALLBACK_PROMPT,
+                media_block=_media_data_block(image_path, "image"),
+                media_type=url_mime,
             )
             if described is not None:
                 return described
@@ -577,6 +593,10 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
             media_kind="image",
             signed_url=signed_url,
             prompt=prompt or _IMAGE_FALLBACK_PROMPT,
+            media_block=_media_data_block(
+                block_url, "image", media_type=local_mime,
+            ),
+            media_type=local_mime,
         )
         if described is not None:
             return described
@@ -635,11 +655,14 @@ async def view_video(video_path: str, prompt: str = "") -> ToolChunk:
         if err is not None:
             return err
         if fallback_hint:
+            url_mime, _ = mimetypes.guess_type(video_path)
             described = await _maybe_describe_via_fallback(
                 slot_attr="fallback_video_model",
                 media_kind="video",
                 signed_url=video_path,
                 prompt=prompt or _VIDEO_FALLBACK_PROMPT,
+                media_block=_media_data_block(video_path, "video"),
+                media_type=url_mime,
             )
             if described is not None:
                 return described
@@ -680,6 +703,10 @@ async def view_video(video_path: str, prompt: str = "") -> ToolChunk:
             media_kind="video",
             signed_url=signed_url,
             prompt=prompt or _VIDEO_FALLBACK_PROMPT,
+            media_block=_media_data_block(
+                block_url, "video", media_type=local_mime,
+            ),
+            media_type=local_mime,
         )
         if described is not None:
             return described
