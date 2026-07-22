@@ -1328,6 +1328,25 @@ def _find_free_local_port() -> int:
         return int(sock.getsockname()[1])
 
 
+async def _connect_over_cdp_bounded(pw: Any, cdp_url: str) -> Any:
+    """``connect_over_cdp`` with a hard timeout ceiling.
+
+    The websocket handshake against a chromium that started but never
+    presented a usable CDP endpoint (crashed, wrong flags, no display)
+    can block indefinitely.  ``cancellable_wait`` alone is not enough:
+    when a manager call-context is present it ignores ``fallback_secs``
+    and waits on the manager deadline / cancel-event, which for a
+    background channel turn may never fire — that is exactly how a
+    whatsapp turn wedged for minutes.  A plain ``asyncio.wait_for``
+    guarantees the connect can never outlive the ceiling regardless of
+    ctx, and the ``TimeoutError`` surfaces as a normal tool failure.
+    """
+    return await asyncio.wait_for(
+        pw.chromium.connect_over_cdp(cdp_url),
+        timeout=_CDP_CONNECT_TIMEOUT_SECONDS,
+    )
+
+
 async def _wait_for_cdp_ready(
     port: int,
     timeout: float = 15.0,
@@ -1387,7 +1406,8 @@ async def _start_managed_cdp_browser(  # pylint: disable=too-many-statements
         await _wait_for_cdp_ready(chosen_cdp_port)
         async_playwright = _ensure_playwright_async()
         pw = await async_playwright().start()
-        browser = await pw.chromium.connect_over_cdp(
+        browser = await _connect_over_cdp_bounded(
+            pw,
             f"http://127.0.0.1:{chosen_cdp_port}",
         )
         contexts = browser.contexts
@@ -5161,8 +5181,11 @@ async def _action_connect_cdp(state: dict, cdp_url: str) -> ToolChunk:
         pw = await async_playwright().start()
         from ...tool_calls import cancellable_wait
 
+        # Hard ceiling first (never outlive the timeout regardless of
+        # call-context), then cancellable_wait so an explicit /stop or
+        # deadline can still interrupt sooner.
         browser = await cancellable_wait(
-            pw.chromium.connect_over_cdp(cdp_url),
+            _connect_over_cdp_bounded(pw, cdp_url),
             fallback_secs=_CDP_CONNECT_TIMEOUT_SECONDS,
         )
         contexts = browser.contexts

@@ -116,6 +116,15 @@ class MultiAgentManager:
         self._lock = asyncio.Lock()
         self._pending_starts: Dict[str, asyncio.Event] = {}
         self._cleanup_tasks: Set[asyncio.Task] = set()
+        #: Old workspace instances still draining after a reload, per
+        #: agent_id. A reloaded agent keeps its in-flight run on the OLD
+        #: instance's tracker; ``/stop`` resolves the NEW instance, so
+        #: without this the run is unreachable until its delayed cleanup
+        #: (or a full restart). Retained here so
+        #: :meth:`request_stop_session` can reach it. A list, not a set —
+        #: Workspace identity is all we need and it avoids depending on
+        #: the type being hashable.
+        self._draining: Dict[str, list[Workspace]] = {}
         #: Wall-clock time of the last successful reload per agent_id.
         self._last_reload_at: Dict[str, float] = {}
         #: Counter: how many times the cooldown guard skipped a reload.
@@ -310,6 +319,12 @@ class MultiAgentManager:
                 f"{agent_id}.",
             )
 
+            # Retain the draining instance so /stop can reach a run that
+            # is still executing on its (now-detached) tracker.
+            _dr = self._draining.setdefault(agent_id, [])
+            if old_instance not in _dr:
+                _dr.append(old_instance)
+
             async def delayed_cleanup():
                 """Wait for tasks to complete, then stop old instance."""
                 try:
@@ -338,6 +353,13 @@ class MultiAgentManager:
                         f"Error during delayed cleanup for {agent_id}: {e}. "
                         f"New instance is serving requests.",
                     )
+                finally:
+                    draining = self._draining.get(agent_id)
+                    if draining is not None:
+                        if old_instance in draining:
+                            draining.remove(old_instance)
+                        if not draining:
+                            self._draining.pop(agent_id, None)
 
             # Create background task for delayed cleanup and track it
             cleanup_task = asyncio.create_task(delayed_cleanup())
@@ -675,6 +697,46 @@ class MultiAgentManager:
             )
         else:
             logger.info("shutdown_all_runners: all runners drained")
+
+    async def request_stop_session(
+        self,
+        agent_id: str,
+        chat_ids: list[str],
+    ) -> int:
+        """Cancel runs for *chat_ids* across the current AND any draining
+        instances of *agent_id*.
+
+        A reload swaps in a new workspace (new tracker) while the old one
+        keeps draining an in-flight run; the caller's ``workspace`` is the
+        new one, so its tracker alone misses the run. Scanning both closes
+        that gap. Returns the number of runs actually cancelled.
+        """
+        instances: list[Workspace] = []
+        current = self.agents.get(agent_id)
+        if current is not None:
+            instances.append(current)
+        for inst in self._draining.get(agent_id, []):
+            if inst is not current:
+                instances.append(inst)
+
+        stopped = 0
+        for inst in instances:
+            tracker = getattr(inst, "task_tracker", None)
+            if tracker is None:
+                continue
+            for chat_id in chat_ids:
+                try:
+                    if await tracker.request_stop(chat_id):
+                        stopped += 1
+                except Exception:  # pragma: no cover - defensive
+                    logger.debug(
+                        "request_stop_session: stop failed on an instance "
+                        "for %s/%s",
+                        agent_id,
+                        chat_id,
+                        exc_info=True,
+                    )
+        return stopped
 
     async def stop_all(self):
         """Stop all agent instances concurrently.

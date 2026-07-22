@@ -88,6 +88,31 @@ class StopCommandHandler(BaseControlCommandHandler):
         for candidate in chat_ids:
             if await tracker.request_stop(candidate):
                 stopped_ids.append(candidate)
+
+        # Also reach runs stranded on a draining old instance after a
+        # reload: the run keeps executing on the previous workspace's
+        # tracker, but ``workspace`` here is the current (new) one. The
+        # manager can stop across both.
+        manager = getattr(workspace, "_manager", None)
+        agent_id = getattr(workspace, "agent_id", "")
+        if manager is not None and hasattr(manager, "request_stop_session"):
+            try:
+                extra = await manager.request_stop_session(agent_id, chat_ids)
+                if extra:
+                    logger.info(
+                        "/stop: cancelled %d run(s) on draining instance(s) "
+                        "for %s",
+                        extra,
+                        agent_id,
+                    )
+                    if not stopped_ids:
+                        stopped_ids = list(chat_ids)
+            except Exception:
+                logger.debug(
+                    "/stop: manager cross-instance stop failed",
+                    exc_info=True,
+                )
+
         stopped = bool(stopped_ids)
         if stopped:
             chat_id = stopped_ids[0]
