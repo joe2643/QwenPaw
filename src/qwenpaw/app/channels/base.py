@@ -7,6 +7,7 @@ Base Channel: bound to AgentRequest/AgentResponse, unified by process.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -2069,12 +2070,67 @@ class BaseChannel(ABC):
                 f"{to_handle}, skip send",
             )
             return
+        parts = self._drop_duplicate_text_parts(parts, meta)
+        if not parts:
+            return
         logger.debug(
             f"channel send_message_content: to_handle={to_handle} "
             f"parts_count={len(parts)} "
             f"part_types={[getattr(p, 'type', None) for p in parts]}",
         )
         await self.send_content_parts(to_handle, parts, meta)
+
+    #: A text part shorter than this is never deduped — short lines like
+    #: "OK", "done", "✅" legitimately repeat and must pass through.
+    _DEDUP_MIN_TEXT_LEN = 24
+
+    def _drop_duplicate_text_parts(
+        self,
+        parts: List["OutgoingContentPart"],
+        meta: Optional[Dict[str, Any]],
+    ) -> List["OutgoingContentPart"]:
+        """Drop text parts already sent earlier in THIS turn.
+
+        Guards against the model's mid-turn self-repeat loop (it emits
+        the same preamble sentence before every tool call, and each is
+        delivered as a separate message). Deliberately conservative to
+        avoid ever suppressing a legitimate repeat:
+
+        * turn-scoped — the seen-set lives on ``meta`` (``send_meta`` is
+          built once per run), so the same sentence in a LATER turn is
+          always sent;
+        * length-gated — only substantial text (``_DEDUP_MIN_TEXT_LEN``+)
+          is considered; short common lines pass through;
+        * exact-match only — byte-identical stripped text.
+        """
+        if not isinstance(meta, dict):
+            return parts
+        seen = meta.get("_sent_text_hashes")
+        if seen is None:
+            seen = set()
+            meta["_sent_text_hashes"] = seen
+        out: List[OutgoingContentPart] = []
+        for part in parts:
+            text = getattr(part, "text", None)
+            if not isinstance(text, str):
+                out.append(part)
+                continue
+            stripped = text.strip()
+            if len(stripped) < self._DEDUP_MIN_TEXT_LEN:
+                out.append(part)
+                continue
+            key = hashlib.md5(stripped.encode("utf-8")).hexdigest()
+            if key in seen:
+                logger.info(
+                    "channel: dropped duplicate text already sent this "
+                    "turn (len=%d, prefix=%r)",
+                    len(stripped),
+                    stripped[:50],
+                )
+                continue
+            seen.add(key)
+            out.append(part)
+        return out
 
     def _truncate_stream_tool_chunk(
         self,
