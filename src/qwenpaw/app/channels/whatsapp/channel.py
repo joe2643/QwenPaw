@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+from collections import deque
 import os
 import re
 import shutil
@@ -459,6 +460,12 @@ class WhatsAppChannel(BaseChannel):
         self._my_jid = None
         self._bot_phone = ""
         self._bot_lid = ""
+        #: IDs of messages this bot has sent, bounded. Lets reply-to-bot
+        #: detection match a reply's quoted stanza id directly, which is
+        #: robust even when the bot's own LID never resolved (empty
+        #: ``lid=`` at connect breaks JID-based matching in LID-addressed
+        #: groups).
+        self._sent_msg_ids: "deque[str]" = deque(maxlen=1000)
         self._group_history: Dict[
             str,
             list,
@@ -2405,10 +2412,70 @@ class WhatsAppChannel(BaseChannel):
                 key,
             )
 
+    def _refresh_bot_lid_sync(self) -> None:
+        """Re-read the bot's LID from the device row (best-effort, sync).
+
+        Called from the mention check when ``_bot_lid`` is empty: the
+        ``whatsmeow_device.lid`` column is sometimes still unsynced at
+        connect time and gets populated shortly after, but the in-memory
+        value was never refreshed."""
+        try:
+            import sqlite3
+
+            db = str(self._auth_dir / "neonize.db")
+            conn = sqlite3.connect(db, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT lid FROM whatsmeow_device LIMIT 1",
+                ).fetchone()
+            finally:
+                conn.close()
+            lid_str = (row[0] if row else "") or ""
+            if lid_str:
+                bot_lid = (
+                    lid_str.split(":")[0]
+                    if ":" in lid_str
+                    else lid_str.split("@")[0]
+                )
+                if bot_lid:
+                    self._bot_lid = bot_lid
+                    if self._bot_phone:
+                        self._lid_cache[f"{bot_lid}@lid"] = {
+                            "phone": self._bot_phone,
+                            "name": "bot",
+                            "lid": f"{bot_lid}@lid",
+                        }
+                    logger.info(
+                        "whatsapp: bot LID refreshed to %s (was empty at "
+                        "connect)",
+                        bot_lid,
+                    )
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    def _remember_sent_id(self, resp: Any) -> None:
+        """Record the id of a message the bot just sent so a later
+        reply quoting it can be recognised as reply-to-bot."""
+        try:
+            mid = getattr(resp, "ID", None) or (
+                resp.get("ID") if isinstance(resp, dict) else None
+            )
+            if mid:
+                self._sent_msg_ids.append(str(mid))
+        except Exception:  # pragma: no cover - defensive
+            pass
+
     def _is_bot_mentioned(self, msg, body: str) -> bool:
         """Check if bot is mentioned in message or message is a reply to bot."""
         if not self._my_jid:
             return False
+
+        # Refresh the bot's own LID if it never resolved at connect time
+        # (an empty ``lid=`` breaks JID-based reply matching in
+        # LID-addressed groups); the device row is usually populated by
+        # now.
+        if not self._bot_lid:
+            self._refresh_bot_lid_sync()
 
         my_lid = self._bot_lid or getattr(self._my_jid, "User", "") or ""
         my_phone = self._bot_phone or ""
@@ -2461,7 +2528,18 @@ class WhatsAppChannel(BaseChannel):
                         return True
 
             # 3. Reply-to bot message counts as mention
-            if ctx.HasField("quotedMessage") or getattr(ctx, "stanzaId", ""):
+            stanza_id = getattr(ctx, "stanzaId", "") or ""
+            if ctx.HasField("quotedMessage") or stanza_id:
+                # 3a. Most robust: the quoted message id is one the bot
+                # sent. JID-independent, so it works even when the bot's
+                # own LID never resolved (the empty-``lid=`` case).
+                if stanza_id and str(stanza_id) in self._sent_msg_ids:
+                    logger.debug(
+                        "whatsapp: reply-to-bot detected (sent-id match)",
+                    )
+                    return True
+                # 3b. Fallback: the quoted message's sender JID matches
+                # the bot's LID/phone.
                 quoted_participant = getattr(ctx, "participant", "") or ""
                 if isinstance(quoted_participant, str):
                     qp_user = _normalize_user(quoted_participant)
@@ -2470,7 +2548,7 @@ class WhatsAppChannel(BaseChannel):
                 else:
                     qp_user = ""
                 if qp_user and (qp_user == my_lid or qp_user == my_phone):
-                    logger.debug("whatsapp: reply-to-bot detected")
+                    logger.debug("whatsapp: reply-to-bot detected (jid match)")
                     return True
 
         logger.debug(
@@ -2918,9 +2996,10 @@ class WhatsAppChannel(BaseChannel):
                         message=chunk,
                         quoted=quote_msg,
                     )
-                    await self._client.send_message(jid, reply_built)
+                    resp = await self._client.send_message(jid, reply_built)
                 else:
-                    await self._client.send_message(jid, chunk)
+                    resp = await self._client.send_message(jid, chunk)
+                self._remember_sent_id(resp)
             except Exception as e:
                 logger.error("whatsapp: send failed: %s", e)
 
