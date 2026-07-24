@@ -12,6 +12,7 @@ import { Dropdown, Flex, Tooltip } from "antd";
 import type { MenuProps } from "antd";
 import { useCreateNewSession } from "../../hooks/useCreateNewSession";
 import { useIsMobile } from "../../../../hooks/useIsMobile";
+import PlanAction from "../../../../components/PlanPanel/PlanAction";
 
 interface ChatActionGroupProps {
   /** Callback to toggle the right-side history panel */
@@ -65,6 +66,9 @@ const ChatActionGroup: React.FC<ChatActionGroupProps> = ({
 
   return (
     <Flex gap={8} align="center">
+      {/* Plan drawer entry — renders itself only when plan mode is on */}
+      <PlanAction />
+
       {/* Essential actions always visible */}
       <Tooltip title={t("chat.newChatTooltip")} mouseEnterDelay={0.5}>
         <IconButton

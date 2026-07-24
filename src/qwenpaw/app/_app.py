@@ -432,17 +432,19 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
                 exc_info=True,
             )
 
-        # --- Built-in modes (CodingMode, MissionMode) ---
+        # --- Built-in modes (Coding / Mission / Goal / Plan) ---
         try:
             from ..modes.coding import CodingMode
             from ..modes.goal import GoalMode
             from ..modes.mission import MissionMode
+            from ..plan.mode import PlanMode
 
             # pylint: disable-next=protected-access
             workspace_registry._bootstrap_kwargs["builtin_mode_clses"] = [
                 CodingMode,
                 MissionMode,
                 GoalMode,
+                PlanMode,
             ]
             logger.debug("Built-in modes collected")
         except Exception:
