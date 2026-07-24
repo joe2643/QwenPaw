@@ -38,7 +38,7 @@ from .schemas import plan_to_response
 if TYPE_CHECKING:
     from agentscope.message import Msg
 
-    from ..runtime.hooks import HookContext
+    from ..runtime.hooks import HookBase, HookContext
     from ..runtime.prompt_manager import PromptContributor
     from ..runtime.slash_command_registry import CommandSpec
     from ..runtime.tool_registry import ToolDescriptor
@@ -174,6 +174,17 @@ class PlanMode(AgentMode):
         if plan_cfg is not None and getattr(plan_cfg, "enabled", False):
             return True
         return self.notebook(ctx) is not None
+
+    # ------------------------------------------------------------ hooks
+    def hooks(self) -> list["HookBase"]:
+        """Register the per-turn flag reset.
+
+        See :mod:`qwenpaw.plan.hooks` for why this must land in
+        ``PRE_AGENT_BUILD`` rather than ``PRE_EXECUTE``.
+        """
+        from .hooks import PlanTurnResetHook
+
+        return [PlanTurnResetHook(self)]
 
     # ------------------------------------------------------------ commands
     def commands(self) -> list["CommandSpec"]:
