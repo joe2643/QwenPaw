@@ -337,6 +337,12 @@ def _read_chat_log_messages(
         if not entries:
             return None
         msgs = []
+        # The 2.0 writer re-emits an assistant Msg each time it grows
+        # (blocks are appended to the same id across ``_save_to_context``
+        # calls), so the log can hold several partial copies of one turn.
+        # Keep the LAST copy of each id but at the position of its FIRST
+        # appearance, so ordering matches the conversation.
+        pos_by_id: dict[str, int] = {}
         for entry in entries:
             marks = entry.get("marks") or []
             if "hint" in [str(m).lower() for m in marks]:
@@ -351,7 +357,13 @@ def _read_chat_log_messages(
                         content=data.get("content") or [],
                         role=data.get("role") or "system",
                     )
-                msgs.append(msg)
+                mid = data.get("id")
+                if mid and mid in pos_by_id:
+                    msgs[pos_by_id[mid]] = msg
+                else:
+                    if mid:
+                        pos_by_id[mid] = len(msgs)
+                    msgs.append(msg)
             except Exception:  # pylint: disable=broad-exception-caught
                 continue
         if not msgs:

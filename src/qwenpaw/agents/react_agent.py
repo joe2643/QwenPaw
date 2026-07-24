@@ -26,6 +26,7 @@ from agentscope.message import Msg, TextBlock
 from agentscope.state import AgentState
 from agentscope.tool import Toolkit
 
+from .chat_log import append_to_log as chat_log_append
 from .skill_system import get_workspace_skills_dir
 from ..modes.coding import CodingModeMixin
 from ..constant import (
@@ -148,6 +149,97 @@ class QwenPawAgent(CodingModeMixin, Agent):
 
         self._register_tool_call_hooks()
 
+        # ── Chat-log writer (re-ported for agentscope 2.0) ──
+        # The 1.x writer wrapped ``self.memory.add``; 2.0 removed that
+        # layer (``self.memory`` is now a tombstone, context lives in
+        # ``self.state.context``), so the merge of v2.0.0.post2 silently
+        # orphaned ``chat_log.append_to_log`` — every chat since then
+        # wrote zero lines.  Instead of wrapping a hot path we flush an
+        # id-keyed delta of ``state.context`` at three low-frequency
+        # points: incoming messages, pre-compaction, and session save.
+        # ``id -> len(content)`` so an assistant Msg that keeps growing
+        # across ``_save_to_context`` calls gets re-emitted (reader does
+        # last-wins dedup by id).
+        self._chat_logged: dict[str, int] = {}
+
+    def _flush_context_to_log(self) -> None:
+        """Append context messages not yet mirrored into the chat log.
+
+        Best-effort and never raises: the chat log is a recovery aid,
+        so a failure here must not break the reply that already
+        succeeded.  No ``session_id`` (warm-up / smoke calls) ⇒ no-op,
+        matching the 1.x wrapper's behaviour.
+        """
+        try:
+            req_ctx = self._request_context or {}
+            session_id = req_ctx.get("session_id") or ""
+            if not session_id:
+                return
+            state = getattr(self, "state", None)
+            if state is None:
+                return
+            logged = getattr(self, "_chat_logged", None)
+            if logged is None:
+                logged = self._chat_logged = {}
+
+            pending = []
+            for msg in list(state.context):
+                mid = getattr(msg, "id", None)
+                if not mid:
+                    continue
+                content = getattr(msg, "content", None)
+                size = len(content) if isinstance(content, (list, str)) else 0
+                if logged.get(mid) == size:
+                    continue
+                logged[mid] = size
+                pending.append(msg)
+            if not pending:
+                return
+
+            chat_log_append(
+                self._workspace_dir or WORKING_DIR,
+                session_id,
+                pending,
+                None,
+                user_id=req_ctx.get("user_id") or "",
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.debug("chat_log: flush failed", exc_info=True)
+
+    def _mark_context_logged(self) -> None:
+        """Treat the current context as already mirrored.
+
+        Called after ``load_state_dict`` so a resumed session does not
+        re-append its restored window (those turns are already on disk
+        from the run that produced them).
+        """
+        try:
+            state = getattr(self, "state", None)
+            if state is None:
+                return
+            self._chat_logged = {
+                m.id: (
+                    len(m.content)
+                    if isinstance(getattr(m, "content", None), (list, str))
+                    else 0
+                )
+                for m in state.context
+                if getattr(m, "id", None)
+            }
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.debug("chat_log: mark-logged failed", exc_info=True)
+
+    async def _handle_incoming_messages(self, msgs: Any = None) -> Any:
+        """Persist newly-arrived turns before the reasoning loop starts.
+
+        This is the SIGKILL guard: a process hard-killed mid-reasoning
+        never reaches session save, so without this the user's message
+        is lost from both the UI and the agent itself.
+        """
+        result = await super()._handle_incoming_messages(msgs)
+        self._flush_context_to_log()
+        return result
+
     async def compress_context(
         self,
         context_config: Any = None,
@@ -158,6 +250,10 @@ class QwenPawAgent(CodingModeMixin, Agent):
         compression. Otherwise fall back to AgentScope's native path, gated on
         ``context_compact_config.enabled``.
         """
+        # Mirror the context to the chat log BEFORE compaction can evict
+        # the originals — this is the whole point of an append-only log.
+        self._flush_context_to_log()
+
         # ── Always sanitize tool messages before any model call ──
         # Orphan tool_result messages (whose tool_call was evicted by a
         # prior compression) can survive in context across session
@@ -198,6 +294,10 @@ class QwenPawAgent(CodingModeMixin, Agent):
     # these round-trip through self.state (AgentState pydantic model).
     def state_dict(self) -> dict:
         """Serialize the agent's 2.0 ``AgentState`` to a JSON-safe dict."""
+        # Session save is the normal end-of-reply flush point: by now the
+        # assistant Msg has stopped growing, so the log gets its final
+        # form.
+        self._flush_context_to_log()
         state = getattr(self, "state", None)
         if state is None:
             return {}
@@ -236,6 +336,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
             # persist in session JSON from an evicted tool_call and leak
             # across session boundaries when the session is reloaded.
             self._sanitize_loaded_context()
+            # The restored window is already on disk from the run that
+            # produced it — don't re-append it on resume.
+            self._mark_context_logged()
             # Rehydrate the scroll manager's bookkeeping so the restored window
             # is recognized as already durable (no re-append on resume).
             cm = getattr(self, "_context_manager", None)
@@ -259,6 +362,7 @@ class QwenPawAgent(CodingModeMixin, Agent):
             self.state.summary = summary
             # Same sanitize as 2.0 path above.
             self._sanitize_loaded_context()
+            self._mark_context_logged()
             logger.info(
                 "Migrated 1.x session: %d messages + summary(%d chars)",
                 len(msgs),
