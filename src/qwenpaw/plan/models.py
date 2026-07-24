@@ -164,7 +164,9 @@ class Plan(BaseModel):
         if self.state in ("done", "abandoned"):
             return ""
 
-        any_in_progress = any(st.state == "in_progress" for st in self.subtasks)
+        any_in_progress = any(
+            st.state == "in_progress" for st in self.subtasks
+        )
 
         if any_in_progress and self.state == "todo":
             self.state = "in_progress"

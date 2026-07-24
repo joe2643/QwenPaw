@@ -273,3 +273,105 @@ class TestBroadcastModule:
             {"type": "plan_update", "plan": None},
         )
         broadcast.unregister_sse_client(AGENT_ID, q)
+
+
+class TestProductionMount:
+    """Guard the *real* mount points, not a test-local FastAPI app.
+
+    Every other test in this file mounts ``plan_router_mod.router`` by
+    hand, so all of them would still pass if the ``include_router`` lines
+    in ``app/routers/__init__.py`` / ``agent_scoped.py`` were dropped —
+    which is exactly how the 2.0 merge deleted plan mode silently.
+    """
+
+    @staticmethod
+    def _plan_paths(router) -> set[str]:
+        return {
+            path
+            for r in router.routes
+            if "/plan" in (path := getattr(r, "path", ""))
+        }
+
+    def test_mounted_on_the_global_router(self) -> None:
+        from qwenpaw.app.routers import router as production_router
+
+        assert self._plan_paths(production_router) == {
+            "/plan/current",
+            "/plan/config",
+            "/plan/stream",
+        }
+
+    def test_mounted_on_the_agent_scoped_router(self) -> None:
+        from qwenpaw.app.routers import create_agent_scoped_router
+
+        assert self._plan_paths(create_agent_scoped_router()) == {
+            "/agents/{agentId}/plan/current",
+            "/agents/{agentId}/plan/config",
+            "/agents/{agentId}/plan/stream",
+        }
+
+    @pytest.mark.asyncio
+    async def test_agent_scoped_path_serves_the_plan(self) -> None:
+        """Drive a request through the production agent-scoped tree."""
+        from qwenpaw.app.routers import create_agent_scoped_router
+
+        app_ = FastAPI()
+        app_.include_router(create_agent_scoped_router(), prefix="/api")
+
+        mode = await _seeded_mode("sess-1")
+        with _patch_workspace(_workspace(mode)):
+            transport = ASGITransport(app=app_)
+            async with AsyncClient(
+                transport=transport,
+                base_url="http://test",
+            ) as scoped_client:
+                resp = await scoped_client.get(
+                    f"/api/agents/{AGENT_ID}/plan/current",
+                    params={"session_id": "sess-1"},
+                )
+
+        assert resp.status_code == 200
+        assert resp.json()["name"] == "router demo"
+
+    def test_builtin_mode_bootstrap_includes_plan(self) -> None:
+        """``_app.lifespan`` must hand ``PlanMode`` to the workspace.
+
+        Registration happens inside the lifespan coroutine, which cannot
+        be executed here, so the bootstrap list is checked in the source
+        instead.  ``_app`` is deliberately **not** imported: importing it
+        trips ``tauri.entry._ensure_qwenpaw_app_not_loaded``, which fails
+        any later test in the same process that asserts the app has not
+        been loaded yet.
+        """
+        import ast
+        from pathlib import Path
+
+        import qwenpaw
+
+        source = (
+            Path(qwenpaw.__file__).parent / "app" / "_app.py"
+        ).read_text(encoding="utf-8")
+        tree = ast.parse(source)
+
+        imported = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        assigned_lists = [
+            node.value
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.List)
+        ]
+        mode_lists = [
+            [e.id for e in lst.elts if isinstance(e, ast.Name)]
+            for lst in assigned_lists
+        ]
+
+        assert "PlanMode" in imported, "_app.py no longer imports PlanMode"
+        assert any(
+            "PlanMode" in names and "GoalMode" in names
+            for names in mode_lists
+        ), "PlanMode is not in the builtin mode bootstrap list"

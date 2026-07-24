@@ -2043,7 +2043,9 @@
       "enabledDesc": "Agent 回覆進行中時,新訊息會在下一次模型呼叫前注入當前回合(類似 Codex steer)。關閉時改為啟動並行任務。",
       "parallelMaxRuns": "最大並行數",
       "parallelMaxRunsDesc": "關閉 steer 時,同一對話的最大並行任務數。"
-    }
+    },
+    "planMode": "计划模式",
+    "planModeTooltip": "启用后可使用 /plan <描述> 进行结构化任务规划。启用时会注册 plan 相关工具，并显示计划面板。"
   },
   "tools": {
     "title": "内置工具",
@@ -2987,5 +2989,18 @@
       "stop": "停止"
     },
     "gotoSettings": "智能体 Loop 设置"
+  },
+  "plan": {
+    "title": "计划",
+    "noPlan": "暂无活跃计划",
+    "noPlanHint": "使用 /plan <描述> 创建计划",
+    "progress": "进度",
+    "outcome": "结果",
+    "state": {
+      "todo": "待办",
+      "in_progress": "进行中",
+      "done": "已完成",
+      "abandoned": "已放弃"
+    }
   }
 }

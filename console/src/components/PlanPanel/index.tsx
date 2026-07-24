@@ -37,7 +37,9 @@ const STATE_CLASS: Record<string, string> = {
  * sessionApi keeps in sync.
  */
 function getBackendSessionId(): string {
-  return (window as any).currentSessionId || "";
+  return (
+    (window as unknown as { currentSessionId?: string }).currentSessionId || ""
+  );
 }
 
 const PlanPanel: React.FC<PlanPanelProps> = ({ open, onClose }) => {

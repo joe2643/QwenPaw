@@ -1972,7 +1972,9 @@
     "contextStrategyTooltip": "How the agent manages long context. Scroll (recommended) persists evicted turns to a durable history store and recalls them on demand; Native uses in-place compression. Restart QwenPaw for changes to take effect.",
     "contextStrategyScroll": "Scroll",
     "contextStrategyNative": "Native",
-    "backendRestartWarning": "Switching backends does not support hot reload. Save and restart QwenPaw for changes to take effect."
+    "backendRestartWarning": "Switching backends does not support hot reload. Save and restart QwenPaw for changes to take effect.",
+    "planMode": "Plan Modo",
+    "planModeTooltip": "Enable plan mode to use /plan <description> for structured task planning. When enabled, plan tools are registered and the plan panel becomes available."
   },
   "tools": {
     "title": "Integrado Ferramentas",
@@ -2843,5 +2845,18 @@
   },
   "loop": {
     "gotoSettings": "Configurações de Loop do Agente"
+  },
+  "plan": {
+    "title": "Plan",
+    "noPlan": "Nao Ativo plan",
+    "noPlanHint": "Use /plan <description> to create a plan",
+    "progress": "Progress",
+    "outcome": "Outcome",
+    "state": {
+      "todo": "Todo",
+      "in_progress": "In Progress",
+      "done": "Done",
+      "abandoned": "Abandoned"
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useState } from "react";
 import {
   Form,
   Input,
@@ -9,6 +10,8 @@ import {
 } from "@agentscope-ai/design";
 import { useTranslation } from "react-i18next";
 import { useTimezoneOptions } from "../../../../hooks/useTimezoneOptions";
+import { planApi } from "../../../../api/modules/plan";
+import { useAgentStore } from "../../../../stores/agentStore";
 import {
   CONTEXT_MANAGER_BACKEND_OPTIONS,
   MEMORY_MANAGER_BACKEND_OPTIONS,
@@ -40,6 +43,7 @@ export function ReactAgentCard({
   onTimezoneChange,
 }: ReactAgentCardProps) {
   const { t } = useTranslation();
+  const { selectedAgent } = useAgentStore();
   const form = Form.useFormInstance();
   const sameSessionMode = Form.useWatch("same_session_mode", form);
   const sameSessionModeOptions = [
@@ -52,6 +56,44 @@ export function ReactAgentCard({
       label: t("agentConfig.sameSessionModeSteer", "Steer"),
     },
   ];
+
+  // Plan mode lives outside the agent config form: it is stored in
+  // `plan.enabled` and written through its own endpoint, so it is loaded
+  // and saved here instead of via `Form.Item name=...`.
+  const [planEnabled, setPlanEnabled] = useState(false);
+  const [planLoading, setPlanLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    planApi
+      .getPlanConfig()
+      .then((cfg) => {
+        if (!cancelled) setPlanEnabled(Boolean(cfg?.enabled));
+      })
+      .catch(() => {
+        // Endpoint unavailable — leave the switch off rather than crash.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedAgent]);
+
+  const handlePlanToggle = useCallback(
+    async (checked: boolean) => {
+      setPlanLoading(true);
+      const prev = planEnabled;
+      setPlanEnabled(checked);
+      try {
+        const res = await planApi.updatePlanConfig({ enabled: checked });
+        setPlanEnabled(res.enabled);
+      } catch {
+        setPlanEnabled(prev);
+      } finally {
+        setPlanLoading(false);
+      }
+    },
+    [planEnabled],
+  );
 
   return (
     <Card className={styles.formCard} title={t("agentConfig.reactAgentTitle")}>
@@ -272,6 +314,20 @@ export function ReactAgentCard({
         message={t("agentConfig.backendRestartWarning")}
         style={{ marginBottom: 16 }}
       />
+
+      <Form.Item
+        label={t("agentConfig.planMode", "Plan Mode")}
+        tooltip={t(
+          "agentConfig.planModeTooltip",
+          "Enable plan mode to use /plan <description> for structured task planning",
+        )}
+      >
+        <Switch
+          checked={planEnabled}
+          loading={planLoading}
+          onChange={handlePlanToggle}
+        />
+      </Form.Item>
     </Card>
   );
 }

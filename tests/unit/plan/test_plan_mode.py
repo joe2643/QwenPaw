@@ -426,3 +426,62 @@ class TestHintContributor:
 
         mode = PlanMode()
         assert PlanPromptContributor(owner=mode).contribute_sync(_ctx()) is None
+
+
+class TestSessionKeyAgreement:
+    """The tool path and the hint path must resolve the same notebook.
+
+    Tools run without a ``HookContext``, so ``require_notebook()`` falls
+    back to the ``current_session_id`` ContextVar that
+    ``ContextVarsSetupHook`` publishes at ``PRE_DISPATCH``.  The hint
+    contributor resolves from ``ctx.session_id`` instead.  If the two
+    disagreed, ``create_plan`` would write into one notebook while the
+    prompt rendered another — a silent split brain.
+    """
+
+    @pytest.mark.asyncio
+    async def test_tool_and_ctx_resolve_the_same_notebook(self) -> None:
+        from qwenpaw.app.agent_context import set_current_session_id
+
+        mode = PlanMode()
+        ctx = _ctx("sess-xyz")
+        set_current_session_id("sess-xyz")
+        try:
+            # The tool path: no ctx available.
+            nb_tool = mode.require_notebook()
+            await nb_tool.create_plan(
+                name="shared",
+                description="d",
+                expected_outcome="e",
+                subtasks=[
+                    {
+                        "name": "s0",
+                        "description": "d",
+                        "expected_outcome": "e",
+                    },
+                ],
+            )
+            # The prompt path: resolves from ctx.
+            nb_ctx = mode.notebook(ctx)
+        finally:
+            set_current_session_id("")
+
+        assert nb_ctx is nb_tool
+        assert nb_ctx.current_plan.name == "shared"
+
+    @pytest.mark.asyncio
+    async def test_blank_session_id_collapses_to_the_same_default(
+        self,
+    ) -> None:
+        """An empty session id must not fork into two notebooks."""
+        from qwenpaw.app.agent_context import set_current_session_id
+
+        mode = PlanMode()
+        set_current_session_id("")
+        try:
+            nb_tool = mode.require_notebook()
+            nb_ctx = mode.notebook(_ctx(""))
+        finally:
+            set_current_session_id("")
+
+        assert nb_ctx is nb_tool

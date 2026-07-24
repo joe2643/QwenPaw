@@ -1781,7 +1781,9 @@
       "enabledDesc": "エージェントの応答中に送信された新しいメッセージを、次のモデル呼び出しの前に現在のターンへ注入します(Codex steer と同様)。オフの場合は並列実行を開始します。",
       "parallelMaxRuns": "最大並列実行数",
       "parallelMaxRunsDesc": "Steer オフ時の同一チャットの最大並列実行数。"
-    }
+    },
+    "planMode": "プランモード",
+    "planModeTooltip": "/plan <説明> で構造化タスクプランニングを使用できます。有効にするとプラン関連ツールが登録され、プランパネルが表示されます。"
   },
   "tools": {
     "title": "ビルトインツール",
@@ -2840,5 +2842,18 @@
   },
   "loop": {
     "gotoSettings": "エージェント Loop 設定"
+  },
+  "plan": {
+    "title": "プラン",
+    "noPlan": "アクティブなプランがありません",
+    "noPlanHint": "/plan <説明> でプランを作成",
+    "progress": "進捗",
+    "outcome": "結果",
+    "state": {
+      "todo": "未着手",
+      "in_progress": "進行中",
+      "done": "完了",
+      "abandoned": "中止"
+    }
   }
 }

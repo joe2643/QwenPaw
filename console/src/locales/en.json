@@ -2184,7 +2184,9 @@
       "enabledDesc": "New chat messages sent while the agent is replying are injected into the running turn before its next model call (like Codex steer). Off = start a parallel run instead.",
       "parallelMaxRuns": "Max parallel runs",
       "parallelMaxRunsDesc": "Maximum concurrent runs for the same chat when steer is off."
-    }
+    },
+    "planMode": "Plan Mode",
+    "planModeTooltip": "Enable plan mode to use /plan <description> for structured task planning. When enabled, plan tools are registered and the plan panel becomes available."
   },
   "tools": {
     "title": "Built-in Tools",
@@ -2968,5 +2970,18 @@
       "stop": "Stop"
     },
     "gotoSettings": "Agent Loop Settings"
+  },
+  "plan": {
+    "title": "Plan",
+    "noPlan": "No active plan",
+    "noPlanHint": "Use /plan <description> to create a plan",
+    "progress": "Progress",
+    "outcome": "Outcome",
+    "state": {
+      "todo": "Todo",
+      "in_progress": "In Progress",
+      "done": "Done",
+      "abandoned": "Abandoned"
+    }
   }
 }
