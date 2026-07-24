@@ -1,9 +1,21 @@
 # -*- coding: utf-8 -*-
 """Plan-to-hint generation and the plan tool gate.
 
-Ported from the pre-2.0 fork module of the same name.  The behaviour is
-unchanged; the only structural difference is that ``SimplePlanToHint`` no
-longer subclasses ``agentscope.plan._plan_notebook.DefaultPlanToHint`` —
+.. warning:: Enforcement gap versus the 1.x fork
+
+    The hint side of this module is fully wired (see
+    ``plan/contributor.py``), but the two *enforcement* helpers below —
+    :func:`check_plan_tool_gate` and :func:`should_skip_auto_continue` —
+    have **no production caller in 2.0**.  In 1.x ``react_agent`` called
+    the gate before every tool call, so "wait for confirmation" was a
+    hard block.  Here it is only advisory: the model is *told* to wait,
+    and nothing stops it from ignoring that.  Read each function's
+    docstring before assuming plan mode enforces anything.
+
+Ported from the pre-2.0 fork module of the same name.  Hint text and
+notebook semantics are unchanged; the structural difference is that
+``SimplePlanToHint`` no longer subclasses
+``agentscope.plan._plan_notebook.DefaultPlanToHint`` —
 AgentScope 2.x removed the whole ``agentscope.plan`` package, so the four
 template attributes the base class used to supply (``hint_prefix``,
 ``hint_suffix`` and the default template strings) are declared here.
@@ -93,6 +105,17 @@ def check_plan_tool_gate(plan_notebook: Any, tool_name: str) -> str | None:
       plan-management tools may run (checked before ``current_plan``).
     - Initial ``/plan`` gate ``_plan_tool_gate``: only ``create_plan`` until
       a plan exists.
+
+    .. warning:: Currently has no production caller — see the module
+        docstring.  1.x called this from ``react_agent`` before each tool
+        call.  2.0 removed the ``pre_acting`` agent hook, but it *does*
+        have a per-tool-call seam: ``FunctionTool.check_permissions``,
+        which ``governance.PolicyGuardedTool`` and
+        ``runtime.tool_guard.GuardedFunctionTool`` already override.
+        Wiring the gate there is feasible but touches the shared
+        permission path for **every** tool, so it is deliberately left
+        for human review rather than bolted on — see
+        ``memory/2026-07-25-plan-restore.md``.
     """
     if plan_notebook is None:
         return None
@@ -129,7 +152,16 @@ def check_plan_tool_gate(plan_notebook: Any, tool_name: str) -> str | None:
 
 
 def should_skip_auto_continue(plan_notebook: Any) -> bool:
-    """True when auto-continue must be suppressed for the current turn."""
+    """True when auto-continue must be suppressed for the current turn.
+
+    .. warning:: Currently has no production caller, and unlike
+        :func:`check_plan_tool_gate` there is nothing obvious to wire it
+        to: 2.0 keeps ``AUTO_CONTINUE_MESSAGE_TAG`` only as a message tag
+        for memory filtering, and no "should the agent auto-continue?"
+        decision point survives in ``src/qwenpaw/``.  This helper may be
+        an orphan of a 1.x loop that no longer exists — confirm before
+        investing in re-wiring it.
+    """
     if plan_notebook is None:
         return False
 
