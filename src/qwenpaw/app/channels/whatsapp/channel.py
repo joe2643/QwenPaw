@@ -541,6 +541,39 @@ class WhatsAppChannel(BaseChannel):
             )
 
     @classmethod
+    def from_env(
+        cls,
+        process: ProcessHandler,
+        on_reply_sent: OnReplySent = None,
+    ) -> "WhatsAppChannel":
+        """Build the channel from environment variables.
+
+        Every other channel offers this so ``ChannelManager.from_env`` can
+        bring a channel up without an agent.json — used by container and
+        headless deployments.
+        """
+        import os
+
+        allow_from_env = os.getenv("WHATSAPP_ALLOW_FROM", "")
+        allow_from = [s.strip() for s in allow_from_env.split(",") if s.strip()]
+        groups_env = os.getenv("WHATSAPP_GROUPS", "")
+        groups = [s.strip() for s in groups_env.split(",") if s.strip()]
+        return cls(
+            process=process,
+            enabled=os.getenv("WHATSAPP_CHANNEL_ENABLED", "0") == "1",
+            auth_dir=os.getenv("WHATSAPP_AUTH_DIR", ""),
+            on_reply_sent=on_reply_sent,
+            dm_policy=os.getenv("WHATSAPP_DM_POLICY", "open"),
+            group_policy=os.getenv("WHATSAPP_GROUP_POLICY", "open"),
+            allow_from=allow_from,
+            groups=groups,
+            deny_message=os.getenv("WHATSAPP_DENY_MESSAGE", ""),
+            require_mention=os.getenv("WHATSAPP_REQUIRE_MENTION", "0") == "1",
+            send_read_receipts=os.getenv("WHATSAPP_READ_RECEIPTS", "1") == "1",
+            self_chat_mode=os.getenv("WHATSAPP_SELF_CHAT_MODE", "0") == "1",
+        )
+
+    @classmethod
     def from_config(
         cls,
         process: ProcessHandler,
@@ -3472,3 +3505,60 @@ class WhatsAppChannel(BaseChannel):
     def get_to_handle_from_request(self, request) -> str:
         meta = getattr(request, "channel_meta", None) or {}
         return meta.get("chat_jid") or getattr(request, "user_id", "") or ""
+
+    def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
+        """Cron / proactive dispatch: recover the send target from the id.
+
+        Mirrors :meth:`resolve_session_id`. A group session carries the
+        chat JID, which is what ``send`` needs — falling back to
+        ``user_id`` (the base default) would address the *sender* instead
+        and deliver a scheduled group message into a DM.
+        """
+        if session_id.startswith("whatsapp:group:"):
+            return session_id[len("whatsapp:group:") :]
+        if session_id.startswith("whatsapp:"):
+            return session_id[len("whatsapp:") :]
+        return user_id
+
+    async def health_check(self) -> Dict[str, Any]:
+        """Report on the neonize client backing this channel."""
+        if not self.enabled:
+            return {
+                "channel": self.channel,
+                "status": "disabled",
+                "detail": "WhatsApp channel is disabled.",
+            }
+        if not NEONIZE_AVAILABLE:
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": "neonize is not installed.",
+            }
+        if self._client is None:
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": "WhatsApp client has not been created.",
+            }
+        # ``_connected`` can stay True after a forced logout, so trust the
+        # socket over the flag — that mismatch is exactly the zombie state
+        # the QR/pair teardown guard exists for.
+        try:
+            socket_live = bool(self._client.is_connected)
+        except Exception:
+            socket_live = False
+        if not (self._connected and socket_live):
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": (
+                    "WhatsApp socket is not connected "
+                    f"(flag={self._connected}, socket={socket_live}). "
+                    "Re-link the device if this persists."
+                ),
+            }
+        return {
+            "channel": self.channel,
+            "status": "healthy",
+            "detail": "WhatsApp client is connected.",
+        }

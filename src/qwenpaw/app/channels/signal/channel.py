@@ -349,6 +349,41 @@ class SignalChannel(BaseChannel):
         return ""
 
     @classmethod
+    def from_env(
+        cls,
+        process: ProcessHandler,
+        on_reply_sent: OnReplySent = None,
+    ) -> "SignalChannel":
+        """Build the channel from environment variables.
+
+        Every other channel offers this so ``ChannelManager.from_env`` can
+        bring a channel up without an agent.json — used by container and
+        headless deployments.
+        """
+        import os
+
+        allow_from_env = os.getenv("SIGNAL_ALLOW_FROM", "")
+        allow_from = [s.strip() for s in allow_from_env.split(",") if s.strip()]
+        extra_args_env = os.getenv("SIGNAL_EXTRA_ARGS", "")
+        extra_args = [s for s in extra_args_env.split() if s]
+        return cls(
+            process=process,
+            enabled=os.getenv("SIGNAL_CHANNEL_ENABLED", "0") == "1",
+            account=os.getenv("SIGNAL_ACCOUNT", ""),
+            signal_cli_path=os.getenv("SIGNAL_CLI_PATH", "signal-cli"),
+            data_dir=os.getenv("SIGNAL_DATA_DIR", ""),
+            extra_args=extra_args,
+            on_reply_sent=on_reply_sent,
+            dm_policy=os.getenv("SIGNAL_DM_POLICY", "open"),
+            group_policy=os.getenv("SIGNAL_GROUP_POLICY", "open"),
+            allow_from=allow_from,
+            deny_message=os.getenv("SIGNAL_DENY_MESSAGE", ""),
+            require_mention=os.getenv("SIGNAL_REQUIRE_MENTION", "0") == "1",
+            send_read_receipts=os.getenv("SIGNAL_READ_RECEIPTS", "1") == "1",
+            show_typing=os.getenv("SIGNAL_SHOW_TYPING", "1") == "1",
+        )
+
+    @classmethod
     def from_config(
         cls,
         process: ProcessHandler,
@@ -2123,3 +2158,43 @@ class SignalChannel(BaseChannel):
         if group_id:
             return group_id
         return meta.get("source") or getattr(request, "user_id", "") or ""
+
+    def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
+        """Cron / proactive dispatch: recover the send target from the id.
+
+        Mirrors :meth:`resolve_session_id`. A group session carries the
+        group id, which is what ``send`` needs — falling back to
+        ``user_id`` (the base default) would address the *sender* instead
+        and deliver a scheduled group message into a DM.
+        """
+        if session_id.startswith("signal:group:"):
+            return session_id[len("signal:group:") :]
+        if session_id.startswith("signal:"):
+            return session_id[len("signal:") :]
+        return user_id
+
+    async def health_check(self) -> Dict[str, Any]:
+        """Report on the signal-cli subprocess backing this channel."""
+        if not self.enabled:
+            return {
+                "channel": self.channel,
+                "status": "disabled",
+                "detail": "Signal channel is disabled.",
+            }
+        if not self._account:
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": "No Signal account is linked.",
+            }
+        if not getattr(self.client, "connected", False):
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": "signal-cli subprocess is not connected.",
+            }
+        return {
+            "channel": self.channel,
+            "status": "healthy",
+            "detail": f"signal-cli is connected as {self._account}.",
+        }
