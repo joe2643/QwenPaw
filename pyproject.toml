@@ -20,11 +20,18 @@ dependencies = [
     "questionary>=2.1.1",
     "mss>=9.0.0",
     "reme-ai==0.4.1.3",
-    # Rust jieba build — powers the CJK word segmentation the memory
-    # keyword index is configured for (see reme_config._base_components).
-    # Without it JiebaTokenizer cannot start and Chinese BM25 recall
-    # silently degrades to single-character matching.
-    "rjieba>=0.2.1",
+    # CJK word segmentation for the memory keyword index (see
+    # reme_config._base_components). Without it ReMe fails to start
+    # outright: "Failed to start tokenizer:default: No module named
+    # 'jieba'" takes the whole memory manager down with it.
+    #
+    # It must be `jieba`, not the faster Rust `rjieba`. ReMe registers
+    # JiebaTokenizer under the key "jieba" and then forwards that same
+    # string as the constructor's `backend` argument, which is what
+    # selects rjieba-vs-jieba — so the config-driven path can only ever
+    # ask for pure-Python jieba. rjieba is reachable only by
+    # constructing the tokenizer by hand, which we do not do.
+    "jieba>=0.42.1",
     "transformers>=4.30.0",
     "python-dotenv>=1.0.0",
     "python-socks>=2.5.3",

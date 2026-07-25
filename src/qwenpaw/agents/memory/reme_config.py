@@ -565,9 +565,14 @@ def _base_components() -> dict[str, Any]:
         # a query like "記憶搜尋" scores against every doc containing
         # "記" or "搜". jieba segments into words ("點解", "升級",
         # "記憶"), which is what the keyword index actually wants.
-        # ``rjieba`` is the Rust build — same segmentation, far faster
-        # than pure-Python jieba; the tokenizer falls back to the
-        # ``jieba`` package if it is missing.
+        #
+        # This value is both the registry key ReMe resolves to
+        # ``JiebaTokenizer`` *and* the ``backend`` argument it forwards
+        # to that constructor, where it selects pure-Python ``jieba``
+        # over the Rust ``rjieba``. So the ``jieba`` package is a hard
+        # requirement (pinned in pyproject): without it ReMe raises at
+        # startup and the whole memory manager fails to start, rather
+        # than degrading to regex.
         #
         # Note: BM25Index namespaces its on-disk index by a hash of this
         # tokenizer config, so changing the backend starts a fresh index
