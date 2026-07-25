@@ -450,7 +450,13 @@ class TestCoerceToolInputsRawDecode:
             "path": "README.md",
         }
 
-    def test_completely_invalid_json_drops_block(self):
+    def test_completely_invalid_json_keeps_call_with_failure_result(self):
+        """Unusable args must surface as a failed call, not disappear.
+
+        Dropping left the assistant's turn reading as "I announced the
+        call and then called nothing", so the model kept re-issuing it
+        (the cross-provider repeat loop).
+        """
         msg = _msg(
             [
                 {
@@ -462,10 +468,14 @@ class TestCoerceToolInputsRawDecode:
             ],
         )
         result = _coerce_tool_inputs_to_json([msg])
-        assert len(result[0].content) == 0
+        blocks = result[0].content
+        assert [b["type"] for b in blocks] == ["tool_use", "tool_result"]
+        assert blocks[0]["input"] == "{}"  # neutralised, never re-executed
+        assert blocks[1]["id"] == "id1"
+        assert "not valid JSON" in blocks[1]["output"][0]["text"]
 
-    def test_non_dict_recovered_value_drops_block(self):
-        """raw_decode recovering a non-dict (int, list, string) should drop."""
+    def test_non_dict_recovered_value_keeps_call_with_failure_result(self):
+        """raw_decode recovering a non-dict (int, list, string) also fails."""
         for bad_input in ["42trailing", '"hello"garbage', "[1,2,3]extra"]:
             msg = _msg(
                 [
@@ -478,9 +488,10 @@ class TestCoerceToolInputsRawDecode:
                 ],
             )
             result = _coerce_tool_inputs_to_json([msg])
-            assert (
-                len(result[0].content) == 0
-            ), f"Expected block to be dropped for input: {bad_input!r}"
+            types = [b["type"] for b in result[0].content]
+            assert types == ["tool_use", "tool_result"], (
+                f"Expected call+failure result for input: {bad_input!r}"
+            )
 
 
 # ---------------------------------------------------------------------------

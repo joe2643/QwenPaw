@@ -54,13 +54,14 @@ def test_malformed_truncated_json_is_dropped_in_single_pass() -> None:
     # Single call — must terminate, not loop.
     result = _coerce_tool_inputs_to_json([msg])
 
-    # The malformed block must have been dropped (no tool_call blocks remain).
-    remaining = [
-        b
-        for b in result[0].content
-        if _block_attr(b, "type") in ("tool_call", "tool_use")
-    ]
-    assert remaining == [], "malformed tool_call block should be dropped"
+    # The call is kept but neutralised, and paired with a failure result so
+    # the model can see it did not run. (Dropping it silently was itself a
+    # loop source: with nothing to react to the model re-issued the call.)
+    types = [_block_attr(b, "type") for b in result[0].content]
+    assert types == ["tool_call", "tool_result"]
+    call, failure = result[0].content
+    assert json.loads(call.input) == {}
+    assert _block_attr(failure, "id") == "call-1"
 
 
 def test_recoverable_trailing_garbage_is_repaired_in_single_pass() -> None:
@@ -128,8 +129,18 @@ def test_malformed_block_does_not_corrupt_adjacent_blocks() -> None:
         if _block_attr(b, "type") in ("tool_call", "tool_use")
     ]
     ids = [_block_attr(b, "id") for b in remaining]
-    assert ids == ["good-1", "good-2"]
-    assert "bad-1" not in ids
+    # All three calls survive; only the malformed one is neutralised and
+    # gains a failure result. The good neighbours are untouched.
+    assert ids == ["good-1", "bad-1", "good-2"]
+    by_id = {_block_attr(b, "id"): b for b in remaining}
+    assert json.loads(by_id["good-1"].input) == {"path": "."}
+    assert json.loads(by_id["bad-1"].input) == {}
+    failures = [
+        b
+        for b in result[0].content
+        if _block_attr(b, "type") in ("tool_result", "tool_use_result")
+    ]
+    assert [_block_attr(b, "id") for b in failures] == ["bad-1"]
 
 
 def test_coercion_is_idempotent() -> None:

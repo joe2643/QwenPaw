@@ -2,6 +2,7 @@
 """GuardedFunctionTool — permission-checked tool wrapper."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from typing import Any
@@ -384,6 +385,32 @@ async def _ask_user_approval(
             pending.request_id,
             TOOL_GUARD_APPROVAL_TIMEOUT_SECONDS,
         )
+    except asyncio.CancelledError:
+        # /stop (or any run cancellation) while the user has not answered
+        # yet. CancelledError is a BaseException, so the ``except
+        # Exception`` arm below never saw it and the pending record was
+        # left behind — an orphan that keeps showing in the approval UI
+        # and blocks the next call for the same tool via
+        # ``cancel_stale_pending_for_tool_call``. Deny it, then let the
+        # cancellation continue to propagate.
+        logger.info(
+            "GuardedFunctionTool: run cancelled while awaiting approval "
+            "for tool=%s request_id=%s; denying the pending request",
+            tool_name,
+            pending.request_id[:8],
+        )
+        try:
+            await svc.resolve_request(
+                pending.request_id,
+                ApprovalDecision.DENIED,
+            )
+        except Exception:  # pragma: no cover - best-effort cleanup
+            logger.debug(
+                "GuardedFunctionTool: failed to deny pending %s on cancel",
+                pending.request_id[:8],
+                exc_info=True,
+            )
+        raise
     except Exception as exc:
         logger.error(
             "GuardedFunctionTool: wait_for_approval crashed (%s); denying",
