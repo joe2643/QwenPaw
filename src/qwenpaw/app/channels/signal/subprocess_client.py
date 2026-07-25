@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import glob
 import json
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -135,9 +137,11 @@ class SignalSubprocessClient:
         signal_cli_path: str = "signal-cli",
         extra_args: Optional[List[str]] = None,
         data_dir: Optional[Path | str] = None,
+        java_home: str = "",
     ):
         self._account = account
         self._signal_cli_path = signal_cli_path
+        self._java_home = java_home
         self._extra_args = list(extra_args or [])
         if data_dir is None or data_dir == "":
             self._data_dir: Optional[Path] = None
@@ -187,6 +191,7 @@ class SignalSubprocessClient:
                 self._signal_cli_path,
             )
             return False
+        await self._preflight_version()
         self._supervisor_task = asyncio.create_task(
             self._supervise(),
             name="signal_supervisor",
@@ -677,14 +682,127 @@ class SignalSubprocessClient:
 
     # ── Subprocess supervision ────────────────────────────────────────
 
+    # Where an unpacked signal-cli release usually ends up. The release
+    # tarball already ships ``bin/signal-cli``, a launcher that honours
+    # ``JAVA_HOME`` — so finding it is enough, and users do not need to
+    # hand-write a wrapper script just to point us at the JAR.
+    _CLI_SEARCH_GLOBS = (
+        "~/opt/signal-cli-*/bin/signal-cli",
+        "~/.local/opt/signal-cli-*/bin/signal-cli",
+        "~/.local/share/signal-cli/bin/signal-cli",
+        "/opt/signal-cli-*/bin/signal-cli",
+        "/opt/signal-cli/bin/signal-cli",
+        "/usr/local/opt/signal-cli-*/bin/signal-cli",
+        "/usr/local/bin/signal-cli",
+    )
+
+    @staticmethod
+    def _version_key(path: Path) -> tuple:
+        """Sort key that orders signal-cli-0.14.5 above signal-cli-0.9.x."""
+        match = re.search(r"signal-cli-(\d+(?:\.\d+)*)", str(path))
+        if not match:
+            return (0,)
+        return tuple(int(p) for p in match.group(1).split("."))
+
+    @classmethod
+    def discover_signal_cli(cls) -> Optional[str]:
+        """Return the newest signal-cli found in the usual install spots.
+
+        Only used when the configured path does not resolve, so an
+        explicit ``signal_cli_path`` always wins.
+        """
+        found: List[Path] = []
+        for pattern in cls._CLI_SEARCH_GLOBS:
+            expanded = os.path.expanduser(pattern)
+            for hit in glob.glob(expanded):
+                path = Path(hit)
+                if path.is_file() and os.access(path, os.X_OK):
+                    found.append(path)
+        if not found:
+            return None
+        return str(max(found, key=cls._version_key))
+
     def _binary_available(self) -> bool:
         # Allow absolute paths; otherwise look on PATH
         if (
             os.path.sep in self._signal_cli_path
             or self._signal_cli_path.startswith("./")
         ):
-            return Path(self._signal_cli_path).is_file()
-        return shutil.which(self._signal_cli_path) is not None
+            if Path(self._signal_cli_path).is_file():
+                return True
+        elif shutil.which(self._signal_cli_path) is not None:
+            return True
+
+        # Fall back to the standard install locations before giving up —
+        # an unpacked release that is simply not on $PATH is by far the
+        # most common setup failure.
+        discovered = self.discover_signal_cli()
+        if discovered:
+            logger.info(
+                "signal: %r not resolvable; using discovered %s",
+                self._signal_cli_path,
+                discovered,
+            )
+            self._signal_cli_path = discovered
+            return True
+        return False
+
+    # Structured group mentions (``mentions`` / ``bodyRanges`` in the
+    # receive envelope) only arrive from 0.14 onwards.
+    _MIN_MENTION_VERSION = (0, 14)
+
+    async def _preflight_version(self) -> None:
+        """Log the signal-cli version, and say so when it is too old.
+
+        Best-effort and never raises. An old build does not fail — it
+        silently omits the ``mentions`` array, so ``require_mention``
+        drops every group message with no visible cause. Surfacing the
+        version once at startup turns that into something diagnosable.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self._signal_cli_path,
+                "--version",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                env=self._spawn_env(),
+            )
+            raw, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except Exception:
+            logger.debug("signal: version preflight failed", exc_info=True)
+            return
+
+        text = (raw or b"").decode("utf-8", "replace").strip()
+        match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
+        if not match:
+            logger.info("signal: signal-cli version unknown (%r)", text[:80])
+            return
+        version = (int(match.group(1)), int(match.group(2)))
+        if version < self._MIN_MENTION_VERSION:
+            logger.warning(
+                "signal: signal-cli %s is older than %s — it omits the "
+                "'mentions' array, so require_mention will drop every group "
+                "message. Upgrade the release, or set channels.signal."
+                "java_home if a newer JAR fails to start on the default JDK.",
+                ".".join(str(p) for p in version),
+                ".".join(str(p) for p in self._MIN_MENTION_VERSION),
+            )
+        else:
+            logger.info("signal: %s", text.splitlines()[0][:80])
+
+    def _spawn_env(self) -> Optional[dict]:
+        """Environment for the child, or None to inherit ours unchanged.
+
+        The release launcher runs ``$JAVA_HOME/bin/java`` when JAVA_HOME
+        is set. Pinning it here is what removes the wrapper script from
+        setup: a v0.14.x JAR needs a newer JDK than many distros default
+        to, and running it on an old one fails at class-file version.
+        """
+        if not self._java_home:
+            return None
+        env = os.environ.copy()
+        env["JAVA_HOME"] = self._java_home
+        return env
 
     def _build_cmd(self) -> List[str]:
         cmd = [self._signal_cli_path]
@@ -832,13 +950,21 @@ class SignalSubprocessClient:
         # opaque upload failure.  Skips cleanly when there aren't any.
         await self._reap_account_orphans()
         cmd = self._build_cmd()
-        logger.info("signal: spawning %s", " ".join(cmd))
+        if self._java_home:
+            logger.info(
+                "signal: spawning %s (JAVA_HOME=%s)",
+                " ".join(cmd),
+                self._java_home,
+            )
+        else:
+            logger.info("signal: spawning %s", " ".join(cmd))
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=self._spawn_env(),
                 # New session detaches from copaw's controlling
                 # terminal so TTY signals (SIGINT, SIGHUP) from a
                 # dev shell don't take signal-cli down with us.

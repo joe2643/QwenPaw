@@ -832,35 +832,47 @@ Pick the distribution that matches your platform. All expose the same `signal-cl
 **Recommended setup (Linux, all features):**
 
 ```bash
-# 1. Install Java 25 runtime (Ubuntu 24.10+ has it in main apt):
+# 1. Install a Java 25 runtime (Ubuntu 24.10+ has it in main apt):
 sudo apt install -y openjdk-25-jre
-# On older distros, pull Eclipse Temurin 25 tarball from https://adoptium.net/
+# On older distros, pull the Eclipse Temurin 25 tarball from https://adoptium.net/
 
-# 2. Download signal-cli JAR bundle (v0.14.3 tested):
+# 2. Unpack the signal-cli release:
 mkdir -p ~/opt && cd ~/opt
-curl -L https://github.com/AsamK/signal-cli/releases/download/v0.14.3/signal-cli-0.14.3.tar.gz \
+curl -L https://github.com/AsamK/signal-cli/releases/download/v0.14.5/signal-cli-0.14.5.tar.gz \
     | tar xz
-
-# 3. Pin signal-cli to JDK 25 without changing system default via a wrapper:
-mkdir -p ~/opt/bin
-cat > ~/opt/bin/signal-cli <<'SH'
-#!/bin/sh
-export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
-exec "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED \
-    -classpath "/home/$(whoami)/opt/signal-cli-0.14.3/lib/*" \
-    org.asamk.signal.Main "$@"
-SH
-chmod +x ~/opt/bin/signal-cli
 ```
 
-This wrapper is what you'll point `signal_cli_path` at — the system-default `java` can stay on JDK 21 for other tools.
+That's it — no wrapper script and no `$PATH` edit. The release ships its own
+`bin/signal-cli` launcher, and QwenPaw searches the usual unpack locations
+(`~/opt/signal-cli-*/bin/signal-cli` and friends, newest version first) when
+`signal_cli_path` doesn't resolve on its own.
+
+Set `signal_cli_path` explicitly only if you keep signal-cli somewhere
+unusual; an explicit path always wins over discovery.
+
+**If the JAR won't start on your system Java** (a v0.14.x JAR needs a newer
+JDK than several distros default to, and fails at class-file version), point
+the channel at the right JDK instead of changing your system default:
+
+```json
+"signal": {
+    "java_home": "/usr/lib/jvm/java-25-openjdk"
+}
+```
+
+The release launcher honours `JAVA_HOME`, so this pins the JDK for signal-cli
+alone. Everything else on the box keeps using whatever `java` it used before.
 
 Confirm it works:
 
 ```bash
-~/opt/bin/signal-cli --version
-# signal-cli 0.14.3
+~/opt/signal-cli-0.14.5/bin/signal-cli --version
+# signal-cli 0.14.5
 ```
+
+QwenPaw logs the version it resolved on channel start, and warns explicitly
+if it is older than 0.14 — those builds omit the `mentions` array, which
+makes `require_mention` drop every group message with no other symptom.
 
 ### Register or link an account
 
@@ -898,7 +910,6 @@ The UUID is only read for group-mention detection (to match Signal's structured 
 "signal": {
     "enabled": true,
     "account": "+85212345678",
-    "signal_cli_path": "/home/<user>/opt/bin/signal-cli",
     "dm_policy": "allowlist",
     "group_policy": "allowlist",
     "allow_from": ["+85298765432", "uuid:00000000-0000-4000-8000-000000000002"],
@@ -915,7 +926,8 @@ The UUID is only read for group-mention detection (to match Signal's structured 
 | -------------------- | --------- | --------------- | --------------------------------------------------------------------------------------------------------- |
 | `account`            | string    | `""` (required) | Phone number registered with signal-cli, E.164 format                                                     |
 | `account_uuid`       | string    | `""`            | Bot account UUID (from `accounts.json`); used to detect self-mentions in groups                           |
-| `signal_cli_path`    | string    | `"signal-cli"`  | Path or PATH-lookup name of the signal-cli binary. Use an absolute path if it's not on `$PATH`.           |
+| `signal_cli_path`    | string    | `"signal-cli"`  | Path or PATH-lookup name of the signal-cli binary. Usually unnecessary: when it doesn't resolve, the usual unpack locations are searched, newest version first. |
+| `java_home`          | string    | `""`            | JDK used to run the signal-cli JAR. Empty uses the system default. Set this instead of writing a wrapper script when the JAR needs a newer JDK than your system default. |
 | `extra_args`         | list[str] | `[]`            | Extra CLI flags appended to the spawn command, e.g. `["--trust-new-identities", "always"]`                |
 | `show_typing`        | bool      | `true`          | Continuous typing-indicator loop during streaming                                                         |
 | `send_read_receipts` | bool      | `true`          | Send read receipts                                                                                        |

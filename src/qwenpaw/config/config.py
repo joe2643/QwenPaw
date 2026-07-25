@@ -544,7 +544,21 @@ class SignalConfig(BaseChannelConfig):
     """Bot account UUID (optional, used for mention detection in groups)."""
 
     signal_cli_path: str = "signal-cli"
-    """Path to the signal-cli binary. Looked up on PATH when not absolute."""
+    """Path to the signal-cli binary. Looked up on PATH when not absolute,
+    and when that fails the usual unpack locations
+    (``~/opt/signal-cli-*/bin/signal-cli`` and friends) are searched, newest
+    version first — so an unpacked release that simply isn't on ``$PATH``
+    still works without configuration."""
+
+    java_home: str = ""
+    """JDK to run the signal-cli JAR with. Empty uses the system default.
+
+    The release tarball's ``bin/signal-cli`` launcher honours ``JAVA_HOME``,
+    so setting this pins the JDK for signal-cli alone and leaves the system
+    default alone — which is the entire job the hand-written wrapper script
+    in older setup instructions was doing. A v0.14.x JAR needs a newer JDK
+    than several distros ship as default; running it on an old one fails at
+    class-file version."""
 
     data_dir: str = ""
     """signal-cli data directory (``-c`` flag). Empty means:

@@ -220,6 +220,7 @@ class SignalChannel(BaseChannel):
         enabled: bool = False,
         account: str = "",
         signal_cli_path: str = "signal-cli",
+        java_home: str = "",
         data_dir: str = "",
         extra_args: Optional[List[str]] = None,
         on_reply_sent: OnReplySent = None,
@@ -294,6 +295,7 @@ class SignalChannel(BaseChannel):
         self.client = SignalSubprocessClient(
             account=account,
             signal_cli_path=signal_cli_path,
+            java_home=java_home,
             extra_args=extra_args,
             data_dir=self._data_dir,
         )
@@ -371,6 +373,7 @@ class SignalChannel(BaseChannel):
             enabled=os.getenv("SIGNAL_CHANNEL_ENABLED", "0") == "1",
             account=os.getenv("SIGNAL_ACCOUNT", ""),
             signal_cli_path=os.getenv("SIGNAL_CLI_PATH", "signal-cli"),
+            java_home=os.getenv("SIGNAL_JAVA_HOME", ""),
             data_dir=os.getenv("SIGNAL_DATA_DIR", ""),
             extra_args=extra_args,
             on_reply_sent=on_reply_sent,
@@ -404,6 +407,7 @@ class SignalChannel(BaseChannel):
             enabled=bool(c.get("enabled", False)),
             account=c.get("account") or "",
             signal_cli_path=c.get("signal_cli_path") or "signal-cli",
+            java_home=c.get("java_home") or "",
             data_dir=c.get("data_dir") or "",
             workspace_dir=workspace_dir,
             extra_args=c.get("extra_args") or [],
