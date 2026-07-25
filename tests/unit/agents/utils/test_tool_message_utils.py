@@ -15,6 +15,7 @@ import json
 from unittest.mock import MagicMock
 
 from qwenpaw.agents.utils.tool_message_utils import (
+    _block_attr,
     _coerce_tool_inputs_to_json,
     _dedup_tool_blocks,
     _remove_invalid_tool_blocks,
@@ -469,10 +470,19 @@ class TestCoerceToolInputsRawDecode:
         )
         result = _coerce_tool_inputs_to_json([msg])
         blocks = result[0].content
-        assert [b["type"] for b in blocks] == ["tool_use", "tool_result"]
-        assert blocks[0]["input"] == "{}"  # neutralised, never re-executed
-        assert blocks[1]["id"] == "id1"
-        assert "not valid JSON" in blocks[1]["output"][0]["text"]
+        # Read through _block_attr: the synthetic result is a real
+        # ToolResultBlock even when the call it pairs with is a legacy
+        # dict block, so subscripting would be representation-specific.
+        assert [_block_attr(b, "type") for b in blocks] == [
+            "tool_use",
+            "tool_result",
+        ]
+        assert _block_attr(blocks[0], "input") == "{}"  # neutralised
+        assert _block_attr(blocks[1], "id") == "id1"
+        # Behaviour, not exact wording (the sentence lives upstream).
+        out = _block_attr(blocks[1], "output")
+        text = _block_attr(out[0], "text").lower()
+        assert "not executed" in text or "did not run" in text
 
     def test_non_dict_recovered_value_keeps_call_with_failure_result(self):
         """raw_decode recovering a non-dict (int, list, string) also fails."""
@@ -488,7 +498,9 @@ class TestCoerceToolInputsRawDecode:
                 ],
             )
             result = _coerce_tool_inputs_to_json([msg])
-            types = [b["type"] for b in result[0].content]
+            types = [
+                _block_attr(b, "type") for b in result[0].content
+            ]
             assert types == ["tool_use", "tool_result"], (
                 f"Expected call+failure result for input: {bad_input!r}"
             )

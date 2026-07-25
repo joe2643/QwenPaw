@@ -43,7 +43,11 @@ def test_invalid_args_get_a_failure_result():
                if getattr(b, "type", None) == "tool_result"]
     assert len(results) == 1
     assert results[0].id == "call_1"
-    assert "not valid JSON" in results[0].output[0].text
+    # Assert the behaviour (the model is told the call did not run and
+    # why), not the exact sentence — the wording lives upstream.
+    text = results[0].output[0].text.lower()
+    assert "not executed" in text or "did not run" in text
+    assert "json" in text
 
 
 def test_invalid_args_are_neutralised():
@@ -100,7 +104,16 @@ def test_empty_args_still_become_empty_object():
     assert results[0].output[0].text == "real result"
 
 
-def test_existing_result_is_not_duplicated():
+def test_existing_result_for_malformed_call_is_replaced_not_duplicated():
+    """A stale result on a malformed call is replaced, never duplicated.
+
+    The call's arguments are unparseable, so the sanitiser neutralises the
+    stored input to "{}". Keeping a result that was produced from the
+    *original* arguments would then contradict the call it is paired with,
+    so the malformed id is tracked and its old result dropped before the
+    synthetic failure is appended. Either way the invariant that matters
+    holds: exactly one result per call, so the pair stays well-formed.
+    """
     from agentscope.message import ToolResultBlock
 
     msgs = _turn(TRUNCATED)
@@ -115,4 +128,6 @@ def test_existing_result_is_not_duplicated():
     results = [b for b in out[-1].content
                if getattr(b, "type", None) == "tool_result"]
     assert len(results) == 1
-    assert results[0].output[0].text == "real result"
+    assert results[0].id == "call_1"
+    text = results[0].output[0].text.lower()
+    assert "not executed" in text or "did not run" in text

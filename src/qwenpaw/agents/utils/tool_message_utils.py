@@ -34,6 +34,50 @@ def _is_tool_result(block: Any) -> bool:
     return _block_attr(block, "type") in _TOOL_RESULT_TYPES
 
 
+def _tool_call_json_error_text(block: Any) -> str:
+    """Build model-visible feedback for an invalid tool-call input."""
+    name = str(_block_attr(block, "name") or "unknown")
+    return (
+        f"Tool call `{name}` was not executed because its JSON "
+        "arguments were invalid or incomplete. Please retry with valid "
+        "JSON arguments, and split large payloads into smaller tool calls "
+        "if needed."
+    )
+
+
+def _mark_tool_call_as_failed(block: Any) -> None:
+    """Keep a failed tool_call in the request with safe empty input."""
+    if isinstance(block, dict):
+        block["input"] = "{}"
+        block["state"] = "finished"
+        return
+
+    from agentscope.message import ToolCallState
+
+    block.input = "{}"
+    block.state = ToolCallState.FINISHED
+
+
+def _tool_call_json_error_result(block: Any) -> Any | None:
+    """Build a synthetic error result for an invalid tool-call input."""
+    call_id = _block_attr(block, "id")
+    if not call_id:
+        return None
+
+    from agentscope.message import TextBlock, ToolResultBlock, ToolResultState
+
+    name = str(_block_attr(block, "name") or "unknown")
+    return ToolResultBlock(
+        type="tool_result",
+        id=str(call_id),
+        name=name,
+        output=[
+            TextBlock(type="text", text=_tool_call_json_error_text(block)),
+        ],
+        state=ToolResultState.ERROR,
+    )
+
+
 def extract_tool_ids(msg) -> tuple[set[str], set[str]]:
     """Return (tool_call_ids, tool_result_ids) found in a single message.
 
@@ -389,37 +433,7 @@ def _repair_empty_tool_inputs(
     return result if changed else msgs
 
 
-# pylint: disable=too-many-branches
-_INVALID_ARGS_MESSAGE = (
-    "This call did not run: its arguments were not valid JSON and could "
-    "not be recovered (most often a truncated or unescaped string). "
-    "Re-issue the call with properly escaped JSON arguments; for very "
-    "large payloads, write in smaller chunks."
-)
-
-
-def _build_invalid_args_result(call_id: str, name: str, template: Any) -> Any:
-    """Build a tool_result marking a call whose arguments were unusable.
-
-    Mirrors *template*'s representation: a dict block for legacy dict
-    history, otherwise a real ``ToolResultBlock``.
-    """
-    if isinstance(template, dict):
-        return {
-            "type": "tool_result",
-            "id": call_id,
-            "name": name,
-            "output": [{"type": "text", "text": _INVALID_ARGS_MESSAGE}],
-        }
-    from agentscope.message import TextBlock, ToolResultBlock
-
-    return ToolResultBlock(
-        id=call_id,
-        name=name,
-        output=[TextBlock(type="text", text=_INVALID_ARGS_MESSAGE)],
-    )
-
-
+# pylint: disable=too-many-branches,too-many-statements
 def _coerce_tool_inputs_to_json(msgs: list) -> list:
     """Ensure every tool_call block's ``input`` field is a valid JSON string.
 
@@ -434,34 +448,33 @@ def _coerce_tool_inputs_to_json(msgs: list) -> list:
     * ``dict`` / ``list`` → ``json.dumps``.
     * Empty string ``""`` → ``"{}"`` (treat as no-args call).
     * Non-empty non-JSON string (e.g. truncated streaming artefact) →
-      keep the call but neutralise its arguments and attach a failure
-      ``tool_result`` so the model *sees* that the call did not run.
-
-    .. note:: Why not drop the block?
-
-       Dropping was the original behaviour, on the reasoning that
-       replacing the arguments with ``{}`` would run the tool with wrong
-       arguments.  That reasoning does not apply here: this function
-       normalises **history** on its way into a request — those calls
-       are never re-executed, they are only shown to the model.
-
-       Dropping made the assistant's own turn read as "I said I would
-       write the file, and then called nothing".  With no result and no
-       error to react to, the model re-announced the same sentence and
-       re-issued the same call, which was dropped again — an unbounded
-       repeat loop observed across three unrelated providers (glm-5.2,
-       qwen3.8-max, grok-4.5) and the reason two audit sub-agents never
-       finished writing their reports.  Surfacing the failure lets the
-       model correct its arguments instead of retrying blind.
+      keep the call with safe empty input and append a synthetic error
+      ``tool_result`` so the next request sees a normal tool_call/tool_result
+      pair instead of retrying the bad arguments.
     """
+    malformed_tool_ids: set[str] = set()
+    kept_msgs: list = []
+
     for msg in msgs:
         if not isinstance(getattr(msg, "content", None), list):
+            kept_msgs.append(msg)
             continue
 
         new_blocks: list = []
         changed_this_msg = False
 
         for block in msg.content:
+            if (
+                _is_tool_result(block)
+                and _block_attr(
+                    block,
+                    "id",
+                )
+                in malformed_tool_ids
+            ):
+                changed_this_msg = True
+                continue
+
             if not _is_tool_call(block):
                 new_blocks.append(block)
                 continue
@@ -471,7 +484,7 @@ def _coerce_tool_inputs_to_json(msgs: list) -> list:
             # downstream code stays safe.
             raw = _block_attr(block, "input", "")
 
-            invalid_call = False
+            drop_block = False
             coerced_input: str = raw if isinstance(raw, str) else "{}"
 
             if isinstance(raw, str):
@@ -514,19 +527,30 @@ def _coerce_tool_inputs_to_json(msgs: list) -> list:
                         except (json.JSONDecodeError, ValueError):
                             logger.warning(
                                 "tool_call input is not valid JSON; "
-                                "neutralising args and attaching a failure "
-                                "result: id=%r, name=%r, input_preview=%s",
+                                "marking call failed with synthetic result: "
+                                "id=%r, name=%r, input_preview=%s",
                                 _block_attr(block, "id"),
                                 _block_attr(block, "name"),
                                 repr(raw[:120]),
                             )
-                            coerced_input = "{}"
-                            invalid_call = True
+                            drop_block = True
             elif isinstance(raw, (dict, list)):
                 coerced_input = json.dumps(raw, ensure_ascii=False)
             else:
                 # None / bytes / int / … → treat as empty.
                 coerced_input = "{}"
+
+            if drop_block:
+                block_id = _block_attr(block, "id")
+                if block_id:
+                    malformed_tool_ids.add(block_id)
+                _mark_tool_call_as_failed(block)
+                new_blocks.append(block)
+                error_result = _tool_call_json_error_result(block)
+                if error_result is not None:
+                    new_blocks.append(error_result)
+                changed_this_msg = True
+                continue
 
             if coerced_input != raw:
                 if isinstance(block, dict):
@@ -537,31 +561,14 @@ def _coerce_tool_inputs_to_json(msgs: list) -> list:
 
             new_blocks.append(block)
 
-            if invalid_call:
-                # Pair the neutralised call with an explicit failure so the
-                # model can see it did not run — without a result the
-                # pairing pass would strip the call again and the model
-                # would loop re-issuing it.
-                call_id = _block_attr(block, "id") or ""
-                existing = {
-                    _block_attr(b, "id")
-                    for b in msg.content
-                    if _is_tool_result(b)
-                }
-                if call_id and call_id not in existing:
-                    new_blocks.append(
-                        _build_invalid_args_result(
-                            call_id,
-                            _block_attr(block, "name") or "",
-                            template=block,
-                        ),
-                    )
-                    changed_this_msg = True
-
         if changed_this_msg:
             msg.content = new_blocks
+            if not new_blocks:
+                continue
 
-    return msgs
+        kept_msgs.append(msg)
+
+    return kept_msgs if len(kept_msgs) != len(msgs) else msgs
 
 
 def _sanitize_tool_messages(msgs: list) -> list:
