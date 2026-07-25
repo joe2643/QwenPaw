@@ -22,6 +22,11 @@ dependencies = [
     "questionary>=2.1.1",
     "mss>=9.0.0",
     "reme-ai==0.4.1.0",
+    # Rust jieba build — powers the CJK word segmentation the memory
+    # keyword index is configured for (see reme_config._base_components).
+    # Without it JiebaTokenizer cannot start and Chinese BM25 recall
+    # silently degrades to single-character matching.
+    "rjieba>=0.2.1",
     "transformers>=4.30.0",
     "python-dotenv>=1.0.0",
     "python-socks>=2.5.3",

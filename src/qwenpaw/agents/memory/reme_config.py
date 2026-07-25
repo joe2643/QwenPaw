@@ -555,7 +555,20 @@ def _base_config() -> dict[str, Any]:
 
 def _base_components() -> dict[str, Any]:
     return {
-        "tokenizer": {"default": {"backend": "regex"}},
+        # Word-level segmentation for CJK. The ``regex`` backend splits
+        # Chinese into single characters, so BM25 matches on 1-grams and
+        # a query like "記憶搜尋" scores against every doc containing
+        # "記" or "搜". jieba segments into words ("點解", "升級",
+        # "記憶"), which is what the keyword index actually wants.
+        # ``rjieba`` is the Rust build — same segmentation, far faster
+        # than pure-Python jieba; the tokenizer falls back to the
+        # ``jieba`` package if it is missing.
+        #
+        # Note: BM25Index namespaces its on-disk index by a hash of this
+        # tokenizer config, so changing the backend starts a fresh index
+        # rather than corrupting the existing one — keyword recall is
+        # rebuilt as memories are re-indexed.
+        "tokenizer": {"default": {"backend": "jieba"}},
         # The actual model object is injected by ReMeLightMemoryManager before
         # ReMe starts.  These fields exist only to satisfy ReMe's config model.
         "as_llm": {
