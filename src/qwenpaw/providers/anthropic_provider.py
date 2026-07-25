@@ -396,22 +396,41 @@ def _inject_identity_system(system: Any, identity: str) -> list[dict]:
 _EPHEMERAL_CACHE: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
 
 
+# Anthropic rejects ``cache_control`` inside a thinking block:
+#   messages.N.content.0.thinking.cache_control: Extra inputs are not
+#   permitted
+# An assistant turn can easily end on one (extended thinking with no
+# trailing text), so the breakpoint has to skip past them.
+_UNCACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
 def _mark_last_cache(blocks: list[Any]) -> list[Any]:
     """Return a list with ``cache_control: ephemeral`` on the last dict
-    element.  No-op when empty / last is not a dict / marker already
-    present.  Only the last element is shallow-copied; earlier ones
-    pass through by reference.
+    element that accepts one.  No-op when empty / no eligible block /
+    marker already present.  Only the chosen element is shallow-copied;
+    the others pass through by reference.
+
+    Blocks are scanned from the end because the *last* cacheable block
+    is the correct breakpoint — caching is a prefix operation, so a
+    marker placed earlier would shorten the cached prefix.  A non-dict
+    element stops the scan rather than being skipped: that shape is
+    malformed and the API rejects it regardless, so the helper stays
+    out of the way instead of guessing.
     """
     if not blocks:
         return blocks
-    last = blocks[-1]
-    if not isinstance(last, dict):
-        return blocks
-    if last.get("cache_control") == _EPHEMERAL_CACHE:
-        return blocks
-    out = list(blocks)
-    out[-1] = {**last, "cache_control": _EPHEMERAL_CACHE}
-    return out
+    for idx in range(len(blocks) - 1, -1, -1):
+        block = blocks[idx]
+        if not isinstance(block, dict):
+            return blocks
+        if block.get("type") in _UNCACHEABLE_BLOCK_TYPES:
+            continue
+        if block.get("cache_control") == _EPHEMERAL_CACHE:
+            return blocks
+        out = list(blocks)
+        out[idx] = {**block, "cache_control": _EPHEMERAL_CACHE}
+        return out
+    return blocks
 
 
 def _mark_messages_cache(messages: Any) -> Any:

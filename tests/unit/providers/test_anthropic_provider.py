@@ -396,3 +396,90 @@ async def test_update_config_updates_only_non_none_values() -> None:
     assert provider_info.api_key_prefix == "sk-ant-"
     assert provider_info.is_custom
     assert not provider_info.support_connection_check
+
+
+# ---------------------------------------------------------------------------
+# Prompt-cache breakpoints must skip thinking blocks
+# ---------------------------------------------------------------------------
+
+
+def _cached(block):
+    return block.get("cache_control") is not None
+
+
+def test_cache_marker_skips_thinking_only_turn():
+    """Regression: a thinking-only assistant turn 400'd the whole request.
+
+    Anthropic rejects cache_control inside a thinking block
+    ("messages.N.content.0.thinking.cache_control: Extra inputs are not
+    permitted"). Extended thinking with no trailing text ends a turn on
+    exactly that shape, and because the marker goes on the *trailing*
+    messages the bad block was picked every turn — the agent could not
+    reply at all until the session was cleared.
+    """
+    from qwenpaw.providers.anthropic_provider import _mark_messages_cache
+
+    messages = [
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "...", "signature": "sig"},
+            ],
+        },
+    ]
+    out = _mark_messages_cache(messages)
+    assert not _cached(out[-1]["content"][0])
+
+
+def test_cache_marker_falls_back_to_last_cacheable_block():
+    """A trailing thinking block must not cost us the breakpoint."""
+    from qwenpaw.providers.anthropic_provider import _mark_last_cache
+
+    blocks = [
+        {"type": "text", "text": "answer"},
+        {"type": "thinking", "thinking": "x", "signature": "sig"},
+    ]
+    out = _mark_last_cache(blocks)
+
+    assert _cached(out[0]) and not _cached(out[1])
+
+
+def test_cache_marker_prefers_the_last_cacheable_block():
+    """Caching is a prefix operation, so the marker belongs as late as
+    possible — an earlier breakpoint would shorten the cached prefix."""
+    from qwenpaw.providers.anthropic_provider import _mark_last_cache
+
+    blocks = [
+        {"type": "thinking", "thinking": "x", "signature": "sig"},
+        {"type": "text", "text": "a"},
+        {"type": "text", "text": "b"},
+    ]
+    out = _mark_last_cache(blocks)
+
+    assert not _cached(out[0]) and not _cached(out[1]) and _cached(out[2])
+
+
+def test_cache_marker_skips_redacted_thinking():
+    from qwenpaw.providers.anthropic_provider import _mark_last_cache
+
+    blocks = [{"type": "redacted_thinking", "data": "opaque"}]
+    assert _mark_last_cache(blocks) is blocks
+
+
+def test_cache_marker_is_idempotent():
+    """Re-marking must return the input unchanged, not stack markers."""
+    from qwenpaw.providers.anthropic_provider import _mark_last_cache
+
+    once = _mark_last_cache([{"type": "text", "text": "a"}])
+    assert _mark_last_cache(once) is once
+
+
+def test_cache_marker_no_op_when_nothing_is_cacheable():
+    from qwenpaw.providers.anthropic_provider import _mark_last_cache
+
+    assert _mark_last_cache([]) == []
+    # A non-dict element is malformed and the API rejects it either way,
+    # so the scan stops rather than guessing an earlier breakpoint.
+    original = [{"type": "text", "text": "a"}, "tail"]
+    assert _mark_last_cache(original) is original
