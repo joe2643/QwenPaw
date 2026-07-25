@@ -452,33 +452,34 @@ export function ChannelDrawer({
 
   // ── Access control fields (shared across multiple channels) ──────────────
 
+  // ``dm_policy`` / ``group_policy`` / ``allow_from`` used to live here as
+  // editable fields. They are legacy: ``migrate_legacy_access_control``
+  // deletes all three from the channel config on every load, folding them
+  // into ``access_control_dm`` / ``access_control_group`` and the
+  // access_control.json whitelist. Because the console PUTs a *complete*
+  // channel object, ``access_control_dm`` is always already present, so
+  // that migration's "only if absent" guard never fires — the policy the
+  // user picked was dropped and silently reverted to Open on next load,
+  // and the allowlist they typed reappeared empty because it had moved
+  // into the whitelist store. Bind to the fields that actually persist,
+  // and let the Access Control drawer own the member list.
   const renderAccessControlFields = () => (
     <>
       <Form.Item
-        name="dm_policy"
-        label={t("channels.dmPolicy")}
-        tooltip={t("channels.dmPolicyTooltip")}
-        initialValue="open"
+        name="access_control_dm"
+        label={t("channels.accessControlDm")}
+        valuePropName="checked"
+        tooltip={t("channels.accessControlDmTooltip")}
       >
-        <Select
-          options={[
-            { value: "open", label: t("channels.policyOpen") },
-            { value: "allowlist", label: t("channels.policyAllowlist") },
-          ]}
-        />
+        <Switch />
       </Form.Item>
       <Form.Item
-        name="group_policy"
-        label={t("channels.groupPolicy")}
-        tooltip={t("channels.groupPolicyTooltip")}
-        initialValue="open"
+        name="access_control_group"
+        label={t("channels.accessControlGroup")}
+        valuePropName="checked"
+        tooltip={t("channels.accessControlGroupTooltip")}
       >
-        <Select
-          options={[
-            { value: "open", label: t("channels.policyOpen") },
-            { value: "allowlist", label: t("channels.policyAllowlist") },
-          ]}
-        />
+        <Switch />
       </Form.Item>
       <Form.Item
         name="require_mention"
@@ -487,38 +488,6 @@ export function ChannelDrawer({
         tooltip={t("channels.requireMentionTooltip")}
       >
         <Switch />
-      </Form.Item>
-      <Form.Item
-        name="allow_from"
-        label={t("channels.allowFrom")}
-        tooltip={t("channels.allowFromTooltip")}
-      >
-        <Select
-          mode="tags"
-          placeholder={t("channels.allowFromPlaceholder")}
-          tokenSeparators={[","]}
-          // For Signal, populate with known contacts from
-          // signal-cli's account.db — value is the phone (preferred,
-          // since allowlist often matches on phone), with UUID shown in
-          // the option label. Users can still type free-form to add
-          // values not in the directory (e.g. uuid: prefix or unknown
-          // phones).
-          options={
-            activeKey === "signal" && sigContacts.length
-              ? sigContacts.map((c) => {
-                  const value = c.number || (c.uuid ? `uuid:${c.uuid}` : "");
-                  const label = [
-                    c.name,
-                    c.number,
-                    c.uuid && `uuid:${c.uuid.slice(0, 8)}…`,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ");
-                  return { value, label: label || value };
-                })
-              : undefined
-          }
-        />
       </Form.Item>
     </>
   );
