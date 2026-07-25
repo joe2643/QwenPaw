@@ -14,8 +14,15 @@ Covers:
 import json
 from unittest.mock import MagicMock
 
+from agentscope.message import (
+    TextBlock,
+    ToolCallBlock,
+    ToolCallState,
+    ToolResultBlock,
+    ToolResultState,
+)
+
 from qwenpaw.agents.utils.tool_message_utils import (
-    _block_attr,
     _coerce_tool_inputs_to_json,
     _dedup_tool_blocks,
     _remove_invalid_tool_blocks,
@@ -45,6 +52,27 @@ def _tool_use(tid, name="my_tool"):
 
 def _tool_result(tid):
     return {"type": "tool_result", "id": tid}
+
+
+def _tool_result_blocks(msg):
+    return [
+        block
+        for block in msg.content
+        if isinstance(block, ToolResultBlock)
+        or (isinstance(block, dict) and block.get("type") == "tool_result")
+    ]
+
+
+def _first_text(block):
+    output = getattr(block, "output", [])
+    first = output[0]
+    if isinstance(first, TextBlock):
+        return first.text
+    return first["text"]
+
+
+def _state_value(state):
+    return getattr(state, "value", state)
 
 
 # ---------------------------------------------------------------------------
@@ -451,13 +479,7 @@ class TestCoerceToolInputsRawDecode:
             "path": "README.md",
         }
 
-    def test_completely_invalid_json_keeps_call_with_failure_result(self):
-        """Unusable args must surface as a failed call, not disappear.
-
-        Dropping left the assistant's turn reading as "I announced the
-        call and then called nothing", so the model kept re-issuing it
-        (the cross-provider repeat loop).
-        """
+    def test_completely_invalid_json_drops_block(self):
         msg = _msg(
             [
                 {
@@ -469,23 +491,46 @@ class TestCoerceToolInputsRawDecode:
             ],
         )
         result = _coerce_tool_inputs_to_json([msg])
-        blocks = result[0].content
-        # Read through _block_attr: the synthetic result is a real
-        # ToolResultBlock even when the call it pairs with is a legacy
-        # dict block, so subscripting would be representation-specific.
-        assert [_block_attr(b, "type") for b in blocks] == [
-            "tool_use",
-            "tool_result",
-        ]
-        assert _block_attr(blocks[0], "input") == "{}"  # neutralised
-        assert _block_attr(blocks[1], "id") == "id1"
-        # Behaviour, not exact wording (the sentence lives upstream).
-        out = _block_attr(blocks[1], "output")
-        text = _block_attr(out[0], "text").lower()
-        assert "not executed" in text or "did not run" in text
+        assert result[0].content[0]["input"] == "{}"
+        assert result[0].content[0]["state"] == "finished"
+        results = _tool_result_blocks(result[0])
+        assert len(results) == 1
+        assert isinstance(results[0], ToolResultBlock)
+        assert results[0].id == "id1"
+        assert _state_value(results[0].state) == ToolResultState.ERROR.value
+        text = _first_text(results[0])
+        assert "Tool call `t` was not executed" in text
+        assert "valid JSON arguments" in text
+        assert "tool_call_id" not in text
+        assert "id1" not in text
+        assert "totally not json" not in text
 
-    def test_non_dict_recovered_value_keeps_call_with_failure_result(self):
-        """raw_decode recovering a non-dict (int, list, string) also fails."""
+    def test_pydantic_block_invalid_json_becomes_error_tool_result(self):
+        msg = _msg(
+            [
+                ToolCallBlock(
+                    type="tool_call",
+                    id="id1",
+                    name="t",
+                    input="not json",
+                ),
+            ],
+        )
+
+        result = _coerce_tool_inputs_to_json([msg])
+
+        call = result[0].content[0]
+        assert isinstance(call, ToolCallBlock)
+        assert call.input == "{}"
+        assert _state_value(call.state) == ToolCallState.FINISHED.value
+        results = _tool_result_blocks(result[0])
+        assert len(results) == 1
+        assert isinstance(results[0], ToolResultBlock)
+        assert results[0].id == "id1"
+        assert _state_value(results[0].state) == ToolResultState.ERROR.value
+
+    def test_non_dict_recovered_value_becomes_error_tool_result(self):
+        """raw_decode recovering a non-dict should not create a tool call."""
         for bad_input in ["42trailing", '"hello"garbage', "[1,2,3]extra"]:
             msg = _msg(
                 [
@@ -498,12 +543,11 @@ class TestCoerceToolInputsRawDecode:
                 ],
             )
             result = _coerce_tool_inputs_to_json([msg])
-            types = [
-                _block_attr(b, "type") for b in result[0].content
-            ]
-            assert types == ["tool_use", "tool_result"], (
-                f"Expected call+failure result for input: {bad_input!r}"
-            )
+            results = _tool_result_blocks(result[0])
+            assert len(results) == 1
+            text = _first_text(results[0])
+            assert "Tool call `t` was not executed" in text
+            assert bad_input not in text
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +621,40 @@ class TestSanitizeToolMessages:
         for m in result:
             u, _ = extract_tool_ids(m)
             assert "id1" not in u
+
+    def test_malformed_tool_call_pair_becomes_error_tool_result(self):
+        msgs = [
+            _msg(
+                [
+                    {
+                        "type": "tool_call",
+                        "id": "call_bad_json",
+                        "name": "write_file",
+                        "input": (
+                            '{"file_path": "/tmp/out.py", '
+                            '"content": "unterminated'
+                        ),
+                    },
+                ],
+            ),
+            _msg([_tool_result("call_bad_json")]),
+        ]
+
+        result = _sanitize_tool_messages(msgs)
+
+        assert len(result) == 1
+        assert result[0].content[0]["input"] == "{}"
+        assert result[0].content[0]["state"] == "finished"
+        results = _tool_result_blocks(result[0])
+        assert len(results) == 1
+        assert results[0].id == "call_bad_json"
+        text = _first_text(results[0])
+        assert "Tool call `write_file` was not executed" in text
+        assert "tool_call_id" not in text
+        assert "call_bad_json" not in text
+        uses, results = extract_tool_ids(result[0])
+        assert uses == {"call_bad_json"}
+        assert results == {"call_bad_json"}
 
     def test_empty_messages_returns_empty(self):
         result = _sanitize_tool_messages([])

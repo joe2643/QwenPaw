@@ -505,7 +505,18 @@ _VIDEO_FALLBACK_PROMPT = (
 )
 
 
-@tool_descriptor(requires_sandbox=("file_read",), async_execution=True)
+@tool_descriptor(
+    requires_sandbox=("file_read",),
+    async_execution=True,
+    tool_type="file",
+    target_param="image_path",
+    policy_name="ViewImage",
+    default_policy="allow",
+    policy_reason="Image view (global)",
+    ui_description="Load an image into LLM context for visual analysis",
+    ui_icon="🖼️",
+    display_to_user=False,
+)
 async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
     """Load an image file into the LLM context so the model can see it.
 
@@ -614,7 +625,18 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
     )
 
 
-@tool_descriptor(requires_sandbox=("file_read",), async_execution=True)
+@tool_descriptor(
+    requires_sandbox=("file_read",),
+    async_execution=True,
+    tool_type="file",
+    target_param="video_path",
+    policy_name="ViewVideo",
+    default_policy="allow",
+    policy_reason="Video view (global)",
+    ui_description="Load a video into LLM context for visual analysis",
+    ui_icon="🎥",
+    display_to_user=False,
+)
 async def view_video(video_path: str, prompt: str = "") -> ToolChunk:
     """Load a video file into the LLM context so the model can see it.
 

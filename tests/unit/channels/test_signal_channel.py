@@ -531,39 +531,48 @@ async def test_update_config_returns_false_when_subprocess_dead() -> None:
 
 
 async def test_reload_refreshes_tool_filter_after_in_place_patch() -> None:
-    """Regression: toggling ``filter_tool_messages`` in agent.json while
-    the service is running must take effect on hot-reload.
+    """Regression: hiding tool messages in agent.json while the service is
+    running must take effect on hot-reload.
 
     Signal.update_config() soft-patches live state and returns True, so
     the reload orchestrator skips clone() (the only path that re-applies
-    these flags). The renderer is cached in __init__, so unless the reload
-    explicitly refreshes it via ``_apply_render_flags``, tool-call messages
-    keep leaking to the channel until a full restart.
+    these settings). The renderer is cached in __init__, so unless the
+    reload explicitly refreshes it via ``_apply_render_flags``, tool-call
+    messages keep leaking to the channel until a full restart.
+
+    v2.0.1 replaced the negative per-flag kwargs (``filter_tool_messages``
+    / ``filter_thinking``) with a positive ``ChannelDisplayConfig``
+    (``show_tool_calls`` / ``show_tool_results`` / ``show_thinking``), so
+    the same contract is expressed inverted here.
     """
-    ch = _make_channel(filter_tool_messages=False)
+    from qwenpaw.app.channels.renderer import ChannelDisplayConfig
+
+    ch = _make_channel(display_config=ChannelDisplayConfig())
     ch.client.connected = True
-    assert ch._render_style.filter_tool_messages is False
-    assert ch._renderer.style.filter_tool_messages is False
+    assert ch._render_style.display_config.show_tool_calls is True
+    assert ch._renderer.style.display_config.show_tool_calls is True
 
     new_cfg = {
         "enabled": True,
         "account": "+85200000001",  # same as fixture default
         "signal_cli_path": "signal-cli",
-        "filter_tool_messages": True,
+        "show_tool_calls": False,
+        "show_tool_results": False,
     }
 
     res = await ch.update_config(new_cfg)
     assert res is True, "soft-patch path returns True (no full restart)"
     # update_config alone does NOT rebuild the cached renderer — this stale
     # renderer is exactly the leak the orchestrator must repair.
-    assert ch._renderer.style.filter_tool_messages is False
+    assert ch._renderer.style.display_config.show_tool_calls is True
 
     # What the reload orchestrator now does after an in-place patch:
     ch._apply_render_flags(new_cfg)
-    assert ch._filter_tool_messages is True
-    assert ch._render_style.filter_tool_messages is True
+    assert ch._display_config.show_tool_calls is False
+    assert ch._render_style.display_config.show_tool_calls is False
     # Cached renderer rebuilt — it now drops tool-call messages.
-    assert ch._renderer.style.filter_tool_messages is True
+    assert ch._renderer.style.display_config.show_tool_calls is False
+    assert ch._renderer.style.display_config.show_tool_results is False
 
 
 # ───────────────────────────── inbound flow ──────────────────────────

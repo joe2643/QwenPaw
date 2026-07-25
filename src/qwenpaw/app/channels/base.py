@@ -36,7 +36,7 @@ from qwenpaw.schemas import (
     MessageType,
 )
 
-from .renderer import MessageRenderer, RenderStyle
+from .renderer import ChannelDisplayConfig, MessageRenderer, RenderStyle
 from .schema import ChannelType
 from .access_control import get_access_control_store
 from ...config.utils import load_config
@@ -131,9 +131,7 @@ class BaseChannel(ABC):
         self,
         process: ProcessHandler,
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
-        filter_thinking: bool = False,
+        display_config: ChannelDisplayConfig | None = None,
         dm_policy: str = "open",
         group_policy: str = "open",
         allow_from: Optional[list] = None,
@@ -146,9 +144,7 @@ class BaseChannel(ABC):
     ):
         self._process = process
         self._on_reply_sent = on_reply_sent
-        self._show_tool_details = show_tool_details
-        self._filter_tool_messages = filter_tool_messages
-        self._filter_thinking = filter_thinking
+        self._display_config = display_config or ChannelDisplayConfig()
         self._no_text_debounce = no_text_debounce
         self.streaming_enabled = streaming_enabled
         # Legacy fields — stored for backward compat but not used for
@@ -170,9 +166,7 @@ class BaseChannel(ABC):
             if not tc.display_to_user
         )
         self._render_style = RenderStyle(
-            show_tool_details=show_tool_details,
-            filter_tool_messages=filter_tool_messages,
-            filter_thinking=filter_thinking,
+            display_config=self._display_config,
             internal_tools=internal_tools,
         )
         self._renderer = MessageRenderer(self._render_style)
@@ -746,6 +740,22 @@ class BaseChannel(ABC):
         # ("N pending input(s) never drained before run end").
         self._stash_chat_id(payload, chat.id)
 
+        # Refresh updated_at so the session list surfaces this chat as the
+        # latest activity (issue #6131). get_or_create_chat returns an
+        # existing chat unchanged, so without this the timestamp stays stale.
+        try:
+            await self._workspace.chat_manager.touch_chat(chat.id)
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                "failed to touch chat updated_at: chat_id=%s",
+                chat.id,
+                exc_info=True,
+            )
+
+        # NOTE: no ``attach_or_start`` here. Upstream calls it at this point,
+        # but the steer race-recovery loop below owns that call so it can pass
+        # ``max_concurrent_runs`` — starting a run here first would spawn it
+        # with the default concurrency and defeat steer's serial contract.
         same_session_mode = self._get_same_session_mode()
         pending_msgs: list = []
         if same_session_mode == "steer" and not self._is_control_payload(
@@ -937,7 +947,10 @@ class BaseChannel(ABC):
         msg_id = getattr(event, "id", None)
         if msg_id:
             msg_id_to_stream_type[msg_id] = stream_type
-        if stream_type == "reasoning" and self._filter_thinking:
+        if (
+            stream_type == "reasoning"
+            and not self._display_config.show_thinking
+        ):
             return True
         streaming_buffers[stream_type] = ""
         await self.on_streaming_start(
@@ -972,7 +985,10 @@ class BaseChannel(ABC):
             or stream_type not in streaming_buffers
         ):
             return False
-        if stream_type == "reasoning" and self._filter_thinking:
+        if (
+            stream_type == "reasoning"
+            and not self._display_config.show_thinking
+        ):
             return True
 
         # Detect content index change → split into a new streaming box
@@ -1081,7 +1097,10 @@ class BaseChannel(ABC):
         if stream_type not in self._STREAMABLE_TYPES:
             return False
         if stream_type in streaming_buffers:
-            if stream_type == "reasoning" and self._filter_thinking:
+            if (
+                stream_type == "reasoning"
+                and not self._display_config.show_thinking
+            ):
                 streaming_buffers.pop(stream_type, None)
                 return True
 
@@ -1167,6 +1186,8 @@ class BaseChannel(ABC):
             send_meta = {**send_meta, "bot_prefix": bot_prefix}
 
         to_handle = self.get_to_handle_from_request(request)
+        session_id = getattr(request, "session_id", "") or ""
+        self._clear_session_turn_usage(session_id)
 
         await self._before_consume_process(request)
 
@@ -1309,6 +1330,7 @@ class BaseChannel(ABC):
 
             err_msg = self._get_response_error_message(last_response)
             if err_msg:
+                self._clear_session_turn_usage(session_id)
                 await self._on_consume_error(
                     request,
                     to_handle,
@@ -1320,6 +1342,12 @@ class BaseChannel(ABC):
                     to_handle,
                     send_meta,
                 )
+                for sse in await self._commit_turn_usage(
+                    request,
+                    session_id,
+                    emit_sse=True,
+                ):
+                    yield sse
 
             if self._on_reply_sent:
                 args = self.get_on_reply_sent_args(request, to_handle)
@@ -1330,6 +1358,7 @@ class BaseChannel(ABC):
                 f"channel task cancelled: "
                 f"session={getattr(request, 'session_id', '')[:30]}",
             )
+            self._clear_session_turn_usage(session_id)
             if process_iterator is not None:
                 await process_iterator.aclose()
             raise
@@ -1340,6 +1369,7 @@ class BaseChannel(ABC):
                 f"session={getattr(request, 'session_id', 'N/A')[:30]}, "
                 f"agent={to_handle}",
             )
+            self._clear_session_turn_usage(session_id)
             await self._on_consume_error(
                 request,
                 to_handle,
@@ -1466,10 +1496,8 @@ class BaseChannel(ABC):
         process: ProcessHandler,
         config: Any,
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
+        display_config: ChannelDisplayConfig | None = None,
         no_text_debounce: bool = True,
-        filter_thinking: bool = False,
     ) -> "BaseChannel":
         raise NotImplementedError
 
@@ -1772,6 +1800,8 @@ class BaseChannel(ABC):
         loop (e.g. DingTalk _process_one_request with webhook sends).
         """
         last_response = None
+        session_id = getattr(request, "session_id", "") or ""
+        self._clear_session_turn_usage(session_id)
         try:
             async for event in self._process(request):
                 obj = getattr(event, "object", None)
@@ -1805,6 +1835,7 @@ class BaseChannel(ABC):
                     await self.on_event_response(request, event)
             err_msg = self._get_response_error_message(last_response)
             if err_msg:
+                self._clear_session_turn_usage(session_id)
                 await self._on_consume_error(
                     request,
                     to_handle,
@@ -1816,11 +1847,24 @@ class BaseChannel(ABC):
                     to_handle,
                     send_meta,
                 )
+                await self._commit_turn_usage(
+                    request,
+                    session_id,
+                    emit_sse=False,
+                )
             if self._on_reply_sent:
                 args = self.get_on_reply_sent_args(request, to_handle)
                 self._on_reply_sent(self.channel, *args)
+        except asyncio.CancelledError:
+            logger.info(
+                "channel task cancelled: session=%s",
+                getattr(request, "session_id", "")[:30],
+            )
+            self._clear_session_turn_usage(session_id)
+            raise
         except Exception:
             logger.exception("channel consume_one failed")
+            self._clear_session_turn_usage(session_id)
             await self._on_consume_error(
                 request,
                 to_handle,
@@ -1868,7 +1912,7 @@ class BaseChannel(ABC):
         status = getattr(event, "status", None)
         if status != RunStatus.InProgress:
             return False
-        if self._filter_tool_messages:
+        if not self._display_config.show_tool_results:
             return False
         data = getattr(event, "data", None) or {}
         if not isinstance(data, dict) or "output" not in data:
@@ -2006,6 +2050,99 @@ class BaseChannel(ABC):
         """Hook called after all events processed without error.
 
         Override for post-processing (e.g. Feishu DONE reaction).
+        """
+
+    @staticmethod
+    def _clear_session_turn_usage(session_id: str) -> None:
+        """Drop any staged per-session usage (turn start / cancel / error)."""
+        if not session_id:
+            return
+        import importlib
+
+        mod = importlib.import_module("qwenpaw.token_usage.model_wrapper")
+        mod.TokenRecordingModelWrapper.pop_usage_for_session(session_id)
+
+    async def _commit_turn_usage(
+        self,
+        request: "AgentRequest",
+        session_id: str,
+        *,
+        emit_sse: bool = True,
+    ) -> List[str]:
+        """Resolve, persist, and optionally emit a ``turn_usage`` SSE."""
+        if not session_id:
+            return []
+        try:
+            import importlib
+
+            turn_usage = importlib.import_module(
+                "qwenpaw.token_usage.turn_usage",
+            )
+            token_usage = importlib.import_module("qwenpaw.token_usage")
+
+            workspace = self._workspace
+            session = (
+                getattr(workspace, "session", None)
+                if workspace is not None
+                else None
+            )
+            agent_id = (
+                getattr(workspace, "agent_id", "default")
+                if workspace is not None
+                else "default"
+            )
+            user_id = getattr(request, "user_id", "") or ""
+            channel = getattr(request, "channel", "") or self.channel
+            turn, ctx, agent_state = await turn_usage.resolve_turn_usage(
+                session_id=session_id,
+                agent_id=agent_id,
+                session=session,
+                user_id=user_id,
+                channel=channel,
+            )
+            if turn is None and ctx is None:
+                return []
+            self._on_turn_usage_ready(turn, ctx)
+            if turn:
+                logger.info("Usage for session %s: %s", session_id, turn)
+            if session is not None:
+                try:
+                    await token_usage.persist_turn_usage(
+                        session=session,
+                        session_id=session_id,
+                        user_id=user_id,
+                        channel=channel,
+                        turn=turn,
+                        ctx=ctx,
+                        agent_state=agent_state,
+                    )
+                except Exception:
+                    logger.warning(
+                        "turn usage persist skipped",
+                        exc_info=True,
+                    )
+            if not emit_sse:
+                return []
+            payload: Dict[str, Any] = {
+                "type": "turn_usage",
+                "session_id": session_id,
+                "usage": turn,
+                "context_usage": ctx,
+            }
+            return [
+                f"data: {json.dumps(payload, ensure_ascii=False)}\n\n",
+            ]
+        except Exception:
+            logger.warning("turn usage commit skipped", exc_info=True)
+            return []
+
+    def _on_turn_usage_ready(
+        self,
+        turn: Optional[Dict[str, Any]],
+        ctx: Optional[Dict[str, Any]],
+    ) -> None:
+        """Hook: channel-specific side effect once per-turn usage is staged
+        (e.g. console prints a terminal status line). Default: no-op.
         """
 
     async def _on_consume_error(
@@ -2288,9 +2425,8 @@ class BaseChannel(ABC):
 
         Subclasses must implement from_config(process, config, on_reply_sent).
 
-        show_tool_details is global config (not in channel config), so we
-        preserve from self. filter_tool_messages and filter_thinking are
-        per-channel config, so we read from new config.
+        Global tool detail visibility is preserved while per-channel display
+        settings are reloaded from the new configuration.
 
         workspace_dir is the agent's per-agent credential/state root. It
         is NOT in `config` (it's agent-level, not channel-level), so we
@@ -2307,16 +2443,9 @@ class BaseChannel(ABC):
             "process": self._process,
             "config": config,
             "on_reply_sent": self._on_reply_sent,
-            "show_tool_details": getattr(self, "_show_tool_details", True),
-            "filter_tool_messages": getattr(
+            "display_config": ChannelDisplayConfig.from_config(
                 config,
-                "filter_tool_messages",
-                False,
-            ),
-            "filter_thinking": getattr(
-                config,
-                "filter_thinking",
-                False,
+                show_tool_details=self._display_config.show_tool_details,
             ),
         }
         ws = getattr(self, "_workspace_dir", None)
@@ -2334,16 +2463,16 @@ class BaseChannel(ABC):
         return False
 
     def _apply_render_flags(self, config) -> None:
-        """Refresh per-channel render-filter flags from a hot-reloaded
-        config and rebuild the cached renderer.
+        """Refresh per-channel display settings from a hot-reloaded config
+        and rebuild the cached renderer.
 
-        ``filter_tool_messages`` / ``filter_thinking`` are per-channel
-        config consumed at render time through ``self._render_style`` /
-        ``self._renderer``, both built once in ``__init__``. A channel's
-        in-place ``update_config()`` patches live transport state and
-        returns ``True``, which makes the reload orchestrator skip
-        ``clone()`` — the only other path that re-applies these flags.
-        Without this refresh, toggling ``filter_tool_messages`` in
+        ``show_thinking`` / ``show_tool_calls`` / ``show_tool_results`` and
+        the two truncation caps are per-channel config consumed at render
+        time through ``self._render_style`` / ``self._renderer``, both built
+        once in ``__init__``. A channel's in-place ``update_config()``
+        patches live transport state and returns ``True``, which makes the
+        reload orchestrator skip ``clone()`` — the only other path that
+        re-applies these settings. Without this refresh, toggling them in
         ``agent.json`` while the service runs silently no-ops until a full
         channel restart, so tool-call messages keep leaking to the channel.
 
@@ -2352,43 +2481,23 @@ class BaseChannel(ABC):
         """
         import dataclasses
 
-        if isinstance(config, dict):
-            ftm = bool(
-                config.get(
-                    "filter_tool_messages",
-                    self._filter_tool_messages,
-                ),
-            )
-            fth = bool(config.get("filter_thinking", self._filter_thinking))
-        else:
-            ftm = bool(
-                getattr(
-                    config,
-                    "filter_tool_messages",
-                    self._filter_tool_messages,
-                ),
-            )
-            fth = bool(
-                getattr(config, "filter_thinking", self._filter_thinking),
-            )
+        new_display = ChannelDisplayConfig.from_config(
+            config,
+            show_tool_details=self._display_config.show_tool_details,
+        )
 
         # Compare against the renderer's live values (the actual source of
-        # truth at render time), NOT self._filter_tool_messages — a
-        # subclass update_config() may already have mutated the latter,
-        # which would make a naive guard think nothing changed and skip
-        # the renderer rebuild (the WhatsApp case).
-        if (
-            ftm == self._render_style.filter_tool_messages
-            and fth == self._render_style.filter_thinking
-        ):
+        # truth at render time), NOT self._display_config — a subclass
+        # update_config() may already have mutated the latter, which would
+        # make a naive guard think nothing changed and skip the renderer
+        # rebuild (the WhatsApp case).
+        if new_display == self._render_style.display_config:
             return
 
-        self._filter_tool_messages = ftm
-        self._filter_thinking = fth
+        self._display_config = new_display
         self._render_style = dataclasses.replace(
             self._render_style,
-            filter_tool_messages=ftm,
-            filter_thinking=fth,
+            display_config=new_display,
         )
         self._renderer = MessageRenderer(self._render_style)
 

@@ -44,6 +44,7 @@ from ..base import (
     ProcessHandler,
 )
 from ..media_utils import resolve_media_url
+from ..renderer import ChannelDisplayConfig
 from .._format import format_local_timestamp as _format_local_timestamp
 from .subprocess_client import SignalSubprocessClient
 
@@ -222,9 +223,7 @@ class SignalChannel(BaseChannel):
         data_dir: str = "",
         extra_args: Optional[List[str]] = None,
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
-        filter_thinking: bool = False,
+        display_config: "ChannelDisplayConfig | None" = None,
         dm_policy: str = "open",
         group_policy: str = "open",
         allow_from: Optional[list] = None,
@@ -242,9 +241,7 @@ class SignalChannel(BaseChannel):
         super().__init__(
             process,
             on_reply_sent=on_reply_sent,
-            show_tool_details=show_tool_details,
-            filter_tool_messages=filter_tool_messages,
-            filter_thinking=filter_thinking,
+            display_config=display_config,
             dm_policy=dm_policy,
             group_policy=group_policy,
             allow_from=allow_from,
@@ -357,9 +354,7 @@ class SignalChannel(BaseChannel):
         process: ProcessHandler,
         config: Union[SignalConfig, dict],
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
-        filter_thinking: bool = False,
+        display_config: "ChannelDisplayConfig | None" = None,
         workspace_dir: Optional[Path] = None,
         **kwargs,
     ) -> "SignalChannel":
@@ -378,9 +373,7 @@ class SignalChannel(BaseChannel):
             workspace_dir=workspace_dir,
             extra_args=c.get("extra_args") or [],
             on_reply_sent=on_reply_sent,
-            show_tool_details=show_tool_details,
-            filter_tool_messages=filter_tool_messages,
-            filter_thinking=filter_thinking,
+            display_config=display_config,
             dm_policy=c.get("dm_policy") or "open",
             group_policy=c.get("group_policy") or "open",
             allow_from=c.get("allow_from") or [],
@@ -2040,7 +2033,7 @@ class SignalChannel(BaseChannel):
                     txt = getattr(part, "text", None)
                     if not txt or txt in text_parts:
                         continue
-                    if self._filter_thinking:
+                    if not self._display_config.show_thinking:
                         from ....schemas import MessageType
 
                         if (

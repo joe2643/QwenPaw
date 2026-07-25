@@ -59,6 +59,7 @@ from ..base import (
     ProcessHandler,
     OutgoingContentPart,
 )
+from ..renderer import ChannelDisplayConfig
 
 logger = logging.getLogger(__name__)
 
@@ -397,9 +398,7 @@ class WhatsAppChannel(BaseChannel):
         auth_dir: str = "",
         workspace_dir: Optional[Path] = None,
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
-        filter_thinking: bool = False,
+        display_config: "ChannelDisplayConfig | None" = None,
         dm_policy: str = "open",
         group_policy: str = "open",
         allow_from: Optional[list] = None,
@@ -416,9 +415,7 @@ class WhatsAppChannel(BaseChannel):
         super().__init__(
             process,
             on_reply_sent=on_reply_sent,
-            show_tool_details=show_tool_details,
-            filter_tool_messages=filter_tool_messages,
-            filter_thinking=filter_thinking,
+            display_config=display_config,
             dm_policy=dm_policy,
             group_policy=group_policy,
             allow_from=allow_from,
@@ -549,9 +546,7 @@ class WhatsAppChannel(BaseChannel):
         process: ProcessHandler,
         config: Union[WhatsAppConfig, dict],
         on_reply_sent: OnReplySent = None,
-        show_tool_details: bool = True,
-        filter_tool_messages: bool = False,
-        filter_thinking: bool = False,
+        display_config: "ChannelDisplayConfig | None" = None,
         workspace_dir: Path | None = None,
         **kwargs,
     ) -> "WhatsAppChannel":
@@ -567,9 +562,7 @@ class WhatsAppChannel(BaseChannel):
             auth_dir=c.get("auth_dir") or "",
             workspace_dir=workspace_dir,
             on_reply_sent=on_reply_sent,
-            show_tool_details=show_tool_details,
-            filter_tool_messages=filter_tool_messages,
-            filter_thinking=filter_thinking,
+            display_config=display_config,
             dm_policy=c.get("dm_policy") or "open",
             group_policy=c.get("group_policy") or "open",
             allow_from=c.get("allow_from") or [],
@@ -675,8 +668,7 @@ class WhatsAppChannel(BaseChannel):
         self.allow_from = set(c.get("allow_from") or [])
         self.deny_message = c.get("deny_message") or ""
         self.require_mention = c.get("require_mention", False)
-        self._filter_tool_messages = c.get("filter_tool_messages", False)
-        self._filter_thinking = c.get("filter_thinking", False)
+        self._apply_render_flags(c)
 
         logger.info("whatsapp: config updated in-place (neonize preserved)")
         return True
@@ -3360,7 +3352,7 @@ class WhatsAppChannel(BaseChannel):
                     txt = getattr(part, "text", None)
                     if not txt or txt in text_parts:
                         continue
-                    if self._filter_thinking:
+                    if not self._display_config.show_thinking:
                         from ....schemas import MessageType
 
                         if (

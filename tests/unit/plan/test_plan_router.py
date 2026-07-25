@@ -334,14 +334,18 @@ class TestProductionMount:
         assert resp.json()["name"] == "router demo"
 
     def test_builtin_mode_bootstrap_includes_plan(self) -> None:
-        """``_app.lifespan`` must hand ``PlanMode`` to the workspace.
+        """The bootstrap kwargs must hand ``PlanMode`` to the workspace.
 
-        Registration happens inside the lifespan coroutine, which cannot
+        Registration happens inside the bootstrap coroutine, which cannot
         be executed here, so the bootstrap list is checked in the source
-        instead.  ``_app`` is deliberately **not** imported: importing it
-        trips ``tauri.entry._ensure_qwenpaw_app_not_loaded``, which fails
-        any later test in the same process that asserts the app has not
-        been loaded yet.
+        instead.  The module is deliberately **not** imported: importing
+        the app trips ``tauri.entry._ensure_qwenpaw_app_not_loaded``,
+        which fails any later test in the same process that asserts the
+        app has not been loaded yet.
+
+        v2.0.1 moved this list out of ``_app.py`` into
+        ``app/workspace/bootstrap_factory.py``; the mode registration
+        moved with it.
         """
         import ast
         from pathlib import Path
@@ -349,7 +353,10 @@ class TestProductionMount:
         import qwenpaw
 
         source = (
-            Path(qwenpaw.__file__).parent / "app" / "_app.py"
+            Path(qwenpaw.__file__).parent
+            / "app"
+            / "workspace"
+            / "bootstrap_factory.py"
         ).read_text(encoding="utf-8")
         tree = ast.parse(source)
 
@@ -370,7 +377,9 @@ class TestProductionMount:
             for lst in assigned_lists
         ]
 
-        assert "PlanMode" in imported, "_app.py no longer imports PlanMode"
+        assert (
+            "PlanMode" in imported
+        ), "bootstrap_factory.py no longer imports PlanMode"
         assert any(
             "PlanMode" in names and "GoalMode" in names
             for names in mode_lists
