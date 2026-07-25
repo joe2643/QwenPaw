@@ -836,31 +836,43 @@ Signal 频道通过 **stdin/stdout 子进程** 方式直接调用官方 [`signal
 sudo apt install -y openjdk-25-jre
 # 旧发行版从 Eclipse Temurin 25 拉包：https://adoptium.net/
 
-# 2. 下载 signal-cli JAR 包（v0.14.3 已测试）：
+# 2. 解压 signal-cli 发行包：
 mkdir -p ~/opt && cd ~/opt
-curl -L https://github.com/AsamK/signal-cli/releases/download/v0.14.3/signal-cli-0.14.3.tar.gz \
+curl -L https://github.com/AsamK/signal-cli/releases/download/v0.14.5/signal-cli-0.14.5.tar.gz \
     | tar xz
-
-# 3. 用 wrapper 脚本固定 signal-cli 用 JDK 25，系统默认 java 不变：
-mkdir -p ~/opt/bin
-cat > ~/opt/bin/signal-cli <<'SH'
-#!/bin/sh
-export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64
-exec "$JAVA_HOME/bin/java" --enable-native-access=ALL-UNNAMED \
-    -classpath "/home/$(whoami)/opt/signal-cli-0.14.3/lib/*" \
-    org.asamk.signal.Main "$@"
-SH
-chmod +x ~/opt/bin/signal-cli
 ```
 
-之后 `signal_cli_path` 指向这个 wrapper —— 系统默认 `java` 可以继续留在 JDK 21 给别的工具用。
+到此为止 —— 不需要 wrapper 脚本，也不需要改 `$PATH`。发行包自带
+`bin/signal-cli` 启动脚本，而当 `signal_cli_path` 自身解析不到时，QwenPaw
+会按常见解压位置搜索（`~/opt/signal-cli-*/bin/signal-cli` 等），并优先取最
+新版本。
+
+只有把 signal-cli 放在非常规位置时才需要显式设置 `signal_cli_path`；显式路
+径始终优先于自动搜索。
+
+**如果 JAR 在你的系统 Java 上起不来**（v0.14.x 的 JAR 需要比部分发行版默认
+更新的 JDK，否则会因 class-file 版本报错），不必改系统默认，直接给这个
+channel 指定 JDK 即可：
+
+```json
+"signal": {
+    "java_home": "/usr/lib/jvm/java-25-openjdk"
+}
+```
+
+发行包的启动脚本会读取 `JAVA_HOME`，所以这只固定 signal-cli 用哪个 JDK，机
+器上其他程序仍用原来的 `java`。
 
 验证安装：
 
 ```bash
-~/opt/bin/signal-cli --version
-# signal-cli 0.14.3
+~/opt/signal-cli-0.14.5/bin/signal-cli --version
+# signal-cli 0.14.5
 ```
+
+QwenPaw 会在 channel 启动时记录实际解析到的版本；低于 0.14 会显式告警 ——
+这些版本不返回 `mentions` 数组，会导致 `require_mention` 静默丢弃所有群聊消
+息，而没有任何其他症状。
 
 ### 注册或链接账号
 
@@ -898,7 +910,6 @@ UUID 仅用于识别群内 @机器人自己（匹配 Signal 结构化 `mentions`
 "signal": {
     "enabled": true,
     "account": "+85212345678",
-    "signal_cli_path": "/home/<user>/opt/bin/signal-cli",
     "dm_policy": "allowlist",
     "group_policy": "allowlist",
     "allow_from": ["+85298765432", "uuid:00000000-0000-4000-8000-000000000002"],
@@ -915,7 +926,8 @@ UUID 仅用于识别群内 @机器人自己（匹配 Signal 结构化 `mentions`
 | -------------------- | --------- | -------------- | ------------------------------------------------------------------------------------------------- |
 | `account`            | string    | `""`（必填）   | 在 signal-cli 注册的电话号码，E.164 格式                                                          |
 | `account_uuid`       | string    | `""`           | Bot 账号的 UUID（取自 `accounts.json`），用于检测群内 @机器人自己                                 |
-| `signal_cli_path`    | string    | `"signal-cli"` | signal-cli 二进制的路径或 `$PATH` 中的名称。若未在 `$PATH`，请填绝对路径                          |
+| `signal_cli_path`    | string    | `"signal-cli"` | signal-cli 二进制的路径或 `$PATH` 中的名称。通常无需填写：解析不到时会按常见解压位置搜索，优先取最新版本                          |
+| `java_home`          | string    | `""`           | 运行 signal-cli JAR 所用的 JDK；留空使用系统默认。当 JAR 需要比系统默认更新的 JDK 时，设置此项即可，不必再写 wrapper 脚本                          |
 | `extra_args`         | list[str] | `[]`           | 追加到 spawn 命令尾部的额外参数，如 `["--trust-new-identities", "always"]`                        |
 | `show_typing`        | bool      | `true`         | 生成响应期间持续刷新 "输入中" 状态                                                                |
 | `send_read_receipts` | bool      | `true`         | 发送已读回执                                                                                      |
