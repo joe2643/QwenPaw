@@ -555,6 +555,15 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
 
     _bg_task = asyncio.create_task(_background_startup())
 
+    # ---- Claude OAuth keepalive ----
+    # Started outside _background_startup so a failure in any earlier
+    # startup step can't silently skip it.  Refresh tokens expire on
+    # *idleness*, so without a heartbeat the chain dies whenever nothing
+    # routes to claude-opus for long enough (2026-07-26 → 2026-08-08).
+    from ..providers.claude_auth import start_keepalive
+
+    _claude_keepalive_task = start_keepalive()
+
     # ================================================================
     # Shutdown diagnostic — triggered by SIGTERM *before* uvicorn
     # starts waiting for in-flight HTTP requests.  Without this, a
@@ -630,6 +639,11 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
             _bg_task.cancel()
             with suppress(asyncio.CancelledError):
                 await _bg_task
+
+        if not _claude_keepalive_task.done():
+            _claude_keepalive_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await _claude_keepalive_task
 
         # ==================== Execute Shutdown Hooks ====================
         plugin_registry = getattr(app.state, "plugin_registry", None)

@@ -444,6 +444,7 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
     still valid.  Does NOT trigger a refresh — it just reports.
     """
     from ...providers.claude_auth import (
+        _DEAD_REFRESH_TOKENS,
         ClaudeAuth,
         _resolve_credentials_path,
     )
@@ -453,6 +454,27 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
         auth = ClaudeAuth()
         creds = auth._creds  # populated synchronously by ClaudeAuth.__init__
         assert creds is not None
+        # A parseable file is not the same as a working login: once the
+        # refresh-token chain has idled out, the tokens on disk are junk
+        # and copaw is only serving because it borrowed the CLI's access
+        # token.  Reporting "logged in · expires in 0s" there would be
+        # actively misleading, and re-login is exactly what the user must
+        # do — so report it as logged-out, which also makes the panel
+        # surface the copy-able login command.
+        if creds.refresh_token in _DEAD_REFRESH_TOKENS:
+            return ClaudeOAuthStatus(
+                logged_in=False,
+                credentials_path=str(creds.credentials_path),
+                expires_in_s=creds.seconds_until_expiry,
+                scopes=list(creds.scopes),
+                subscription=creds.subscription_type,
+                error=(
+                    "Refresh token expired — the chain idled out (it dies "
+                    "after some days with no traffic). copaw is running on "
+                    "a borrowed access_token from the Claude Code CLI, "
+                    "which is a stopgap; re-login to restore its own."
+                ),
+            )
         return ClaudeOAuthStatus(
             logged_in=True,
             credentials_path=str(creds.credentials_path),

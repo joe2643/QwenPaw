@@ -86,11 +86,83 @@ CLAUDE_BASE_BETAS = (
 # in-flight request never races the expiration edge.
 REFRESH_SAFETY_MARGIN_S = 5 * 60
 
+# How often the keepalive loop pokes ``ensure_fresh()``.  Rationale: the
+# access_token lives 8h (observed ``expires_in`` is always 28799s) while
+# the *refresh* token dies after some days of non-use — measured on this
+# deployment as "survives 2d3h idle, dead after 13d idle" (2026-08-11).
+# Refresh tokens rotate on every use, so any traffic at all keeps the
+# chain alive; the outage happened because nothing called claude-opus for
+# 13 days.  A 4h tick means the token is refreshed within 4h of expiring,
+# i.e. the chain rotates 2-3x/day for ~3 HTTP calls/day of cost.
+KEEPALIVE_INTERVAL_S = 4 * 60 * 60
+
+# ``ensure_fresh`` gives up this many seconds after a keepalive failure
+# before trying again, so a transient network blip doesn't wait 4h.
+KEEPALIVE_RETRY_INTERVAL_S = 15 * 60
+
+# Refresh tokens the OAuth endpoint has told us are dead (``invalid_grant``).
+# Module-level because ``AnthropicProvider._get_oauth()`` builds a *fresh*
+# ``ClaudeAuth`` per model call — without this every call would burn a
+# doomed HTTP round-trip before falling back.
+_DEAD_REFRESH_TOKENS: set[str] = set()
+
+# Throttle for the "running on a borrowed token" warning; same reason as
+# above — per-call instances would otherwise log it on every single turn.
+_BORROW_WARN_INTERVAL_S = 10 * 60
+_last_borrow_warn_at: float = 0.0
+
+
+class ClaudeOAuthChainExpired(RuntimeError):
+    """copaw's own refresh-token chain is dead and nothing could be
+    borrowed.  Carries the exact re-login command so the error surfaced
+    in a channel reply is actionable instead of a bare ``400``.
+    """
+
 
 def _resolve_credentials_path() -> Path:
     """Resolve the credentials file, honouring ``CLAUDE_CONFIG_DIR``."""
     home = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
     return Path(os.path.expanduser(home)) / ".credentials.json"
+
+
+def _cli_credentials_path() -> Path:
+    """The *interactive* Claude Code CLI's credentials file — always
+    ``~/.claude``, ignoring ``CLAUDE_CONFIG_DIR`` (which points at
+    copaw's own isolated dir)."""
+    return Path(os.path.expanduser("~/.claude")) / ".credentials.json"
+
+
+def _cli_fallback_enabled() -> bool:
+    return os.environ.get(
+        "QWENPAW_CLAUDE_OAUTH_CLI_FALLBACK",
+        "1",
+    ).strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _relogin_hint(path: Path) -> str:
+    return (
+        f"CLAUDE_CONFIG_DIR={path.parent} claude   # then /login "
+        "(NOT `claude setup-token` — it writes no refreshToken)"
+    )
+
+
+def _is_invalid_grant(resp: httpx.Response) -> bool:
+    """True when a 400 from the token endpoint means "this refresh token
+    is no good" rather than a transient/server-side failure.
+
+    Observed body (2026-08-11)::
+
+        {"error": "invalid_grant",
+         "error_description": "Refresh token expired"}
+
+    A malformed/HTML body (Cloudflare interstitial) is deliberately NOT
+    treated as invalid_grant — we must not condemn a live refresh token
+    on the strength of a WAF page.
+    """
+    try:
+        return (resp.json() or {}).get("error") == "invalid_grant"
+    except (ValueError, json.JSONDecodeError):
+        return False
 
 
 @dataclass
@@ -101,6 +173,11 @@ class ClaudeCredential:
     credentials_path: Path
     scopes: list[str]
     subscription_type: str | None = None
+    # Set when ``access_token`` was borrowed read-only from another
+    # credentials file because our own chain expired.  Purely
+    # informational — the borrow path never writes and never refreshes,
+    # so the lender's chain is untouched.
+    borrowed_from: Path | None = None
 
     @property
     def seconds_until_expiry(self) -> int:
@@ -109,6 +186,10 @@ class ClaudeCredential:
     @property
     def needs_refresh(self) -> bool:
         return self.seconds_until_expiry <= REFRESH_SAFETY_MARGIN_S
+
+    @property
+    def is_borrowed(self) -> bool:
+        return self.borrowed_from is not None
 
 
 class ClaudeAuth:
@@ -196,7 +277,151 @@ class ClaudeAuth:
     # Refresh                                                        #
     # ------------------------------------------------------------- #
 
-    async def _refresh(self) -> None:
+    def _peek_disk_refresh_token(self) -> str | None:
+        """Read just the refreshToken off disk without mutating state."""
+        try:
+            raw = json.loads(self._path.read_text())
+        except (OSError, json.JSONDecodeError):
+            return None
+        token = (raw.get("claudeAiOauth") or {}).get("refreshToken")
+        return str(token) if token else None
+
+    def _borrow_cli_access_token(self) -> bool:
+        """Last resort when our own chain is dead: run on the *interactive*
+        Claude Code CLI's access_token.
+
+        Strictly read-only — we copy the access_token into memory and never
+        touch the lender's refresh_token.  That distinction is the whole
+        point: claude.ai OAuth rotates refresh tokens, so *refreshing* with
+        ``~/.claude``'s token would invalidate it and force the human to
+        re-login their CLI (the exact collision the isolated
+        ``CLAUDE_CONFIG_DIR`` exists to prevent).  Reading a still-valid
+        access_token rotates nothing.
+
+        Returns True when a usable token was adopted.
+        """
+        global _last_borrow_warn_at
+
+        assert self._creds is not None
+        if not _cli_fallback_enabled():
+            return False
+
+        cli_path = _cli_credentials_path()
+        try:
+            # If copaw *is* the CLI dir there is nothing to borrow from —
+            # the dead chain is the only chain.
+            if cli_path.resolve() == self._path.resolve():
+                return False
+        except OSError:
+            return False
+        if not cli_path.exists():
+            return False
+
+        try:
+            oauth = (
+                json.loads(cli_path.read_text()).get("claudeAiOauth") or {}
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning(
+                "[ClaudeAuth] cannot read fallback credentials %s: %s",
+                cli_path,
+                exc,
+            )
+            return False
+
+        access = oauth.get("accessToken")
+        expires_at = oauth.get("expiresAt")
+        if not access or not isinstance(expires_at, (int, float)):
+            return False
+
+        left = int((int(expires_at) - time.time() * 1000) / 1000)
+        if left <= REFRESH_SAFETY_MARGIN_S:
+            logger.warning(
+                "[ClaudeAuth] fallback credentials %s are stale too "
+                "(%ds left) — cannot borrow.  Re-login: %s",
+                cli_path,
+                left,
+                _relogin_hint(self._path),
+            )
+            return False
+
+        self._creds = ClaudeCredential(
+            access_token=str(access),
+            # Deliberately keep OUR (dead) refresh_token, never the
+            # lender's: it keeps us in the borrow path on the next
+            # expiry instead of silently hijacking their chain.
+            refresh_token=self._creds.refresh_token,
+            expires_at_ms=int(expires_at),
+            credentials_path=self._path,
+            scopes=self._creds.scopes,
+            subscription_type=self._creds.subscription_type,
+            borrowed_from=cli_path,
+        )
+
+        now = time.time()
+        if now - _last_borrow_warn_at >= _BORROW_WARN_INTERVAL_S:
+            _last_borrow_warn_at = now
+            logger.warning(
+                "[ClaudeAuth] %s has an expired refresh-token chain — "
+                "running on a borrowed access_token from %s (%ds left, "
+                "read-only, nothing rotated).  This is a stopgap: "
+                "re-login with  %s",
+                self._path,
+                cli_path,
+                left,
+                _relogin_hint(self._path),
+            )
+        return True
+
+    def _fall_back_or_raise(self) -> None:
+        if self._borrow_cli_access_token():
+            return
+        raise ClaudeOAuthChainExpired(
+            f"Claude OAuth refresh token in {self._path} has expired "
+            "(no traffic for long enough that the chain aged out) and no "
+            f"usable token could be borrowed from {_cli_credentials_path()}. "
+            f"Re-login with:  {_relogin_hint(self._path)}",
+        )
+
+    async def _on_invalid_grant(
+        self,
+        attempted: str,
+        *,
+        retry_on_rotation: bool,
+    ) -> None:
+        """Decide whether an ``invalid_grant`` means "someone else rotated
+        under us" (recoverable) or "our chain is dead" (fall back).
+
+        The first case is real: ``AnthropicProvider`` builds a fresh
+        ``ClaudeAuth`` per model call, so the per-instance ``_lock`` cannot
+        coalesce a model call racing the keepalive loop.  The loser sees
+        ``invalid_grant`` for a token the winner already rotated away.
+        Condemning the chain there would be a false positive, so re-read
+        disk first and retry once with whatever landed.
+        """
+        assert self._creds is not None
+        if retry_on_rotation:
+            disk_token = self._peek_disk_refresh_token()
+            if disk_token and disk_token != attempted:
+                logger.info(
+                    "[ClaudeAuth] invalid_grant on a refresh_token that has "
+                    "since been rotated on disk by another refresher — "
+                    "reloading and retrying once",
+                )
+                self._load()
+                await self._refresh(retry_on_rotation=False)
+                return
+
+        logger.error(
+            "[ClaudeAuth] refresh token in %s is expired/revoked "
+            "(invalid_grant).  Re-login: %s",
+            self._path,
+            _relogin_hint(self._path),
+        )
+        _DEAD_REFRESH_TOKENS.add(attempted)
+        self._fall_back_or_raise()
+
+    async def _refresh(self, *, retry_on_rotation: bool = True) -> None:
         assert self._creds is not None
         endpoint = os.environ.get(
             "QWENPAW_CLAUDE_OAUTH_TOKEN_URL",
@@ -207,18 +432,25 @@ class ClaudeAuth:
             endpoint,
             self._creds.seconds_until_expiry,
         )
+        attempted = self._creds.refresh_token
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
                 endpoint,
                 data={
                     "grant_type": "refresh_token",
                     "client_id": CLAUDE_OAUTH_CLIENT_ID,
-                    "refresh_token": self._creds.refresh_token,
+                    "refresh_token": attempted,
                 },
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
             )
+            if resp.status_code == 400 and _is_invalid_grant(resp):
+                await self._on_invalid_grant(
+                    attempted,
+                    retry_on_rotation=retry_on_rotation,
+                )
+                return
             resp.raise_for_status()
             body = resp.json()
 
@@ -289,7 +521,15 @@ class ClaudeAuth:
         # same event loop coalesce into one refresh round-trip.
         async with self._lock:
             if self._creds.needs_refresh:
-                await self._refresh()
+                if self._creds.refresh_token in _DEAD_REFRESH_TOKENS:
+                    # Condemned by an earlier attempt — possibly in another
+                    # ClaudeAuth instance, which is exactly why the set is
+                    # module-level (the provider builds one per model call).
+                    # Skip the doomed round-trip and re-read the lender's
+                    # file so we pick up whatever it last refreshed.
+                    self._fall_back_or_raise()
+                else:
+                    await self._refresh()
             return self._creds
 
     def default_headers(self) -> dict[str, str]:
@@ -333,6 +573,84 @@ class ClaudeAuth:
 
 
 # -------------------------------------------------------------------------
+# Keepalive
+# -------------------------------------------------------------------------
+
+
+async def keepalive_loop(interval_s: int | None = None) -> None:
+    """Poke ``ensure_fresh()`` on a timer so the refresh chain never idles out.
+
+    Refresh tokens rotate on use and expire after some days *without* use,
+    so the chain's health is a function of traffic, not of wall time.  This
+    deployment lost it exactly that way: a nightly job happened to call
+    claude-opus every day at 23:00, which incidentally kept the chain warm;
+    when that job stopped routing to claude-opus on 2026-07-26 nothing else
+    called it, and 13 days later the refresh token was dead.
+
+    This makes the keepalive explicit rather than an accident of the model
+    fallback order.  It costs one token-endpoint POST per expiry (~3/day)
+    and never runs inference, so it burns no model quota.
+    """
+    interval = interval_s if interval_s is not None else int(
+        os.environ.get(
+            "QWENPAW_CLAUDE_OAUTH_KEEPALIVE_S",
+            KEEPALIVE_INTERVAL_S,
+        ),
+    )
+    if interval <= 0:
+        logger.info("[ClaudeAuth] keepalive disabled (interval=%s)", interval)
+        return
+
+    logger.info("[ClaudeAuth] keepalive started (every %ds)", interval)
+    warned_missing = False
+    while True:
+        delay = interval
+        try:
+            creds = await ClaudeAuth().ensure_fresh()
+            warned_missing = False
+            if creds.is_borrowed:
+                logger.warning(
+                    "[ClaudeAuth] keepalive: own chain still dead, running "
+                    "borrowed from %s — re-login to restore: %s",
+                    creds.borrowed_from,
+                    _relogin_hint(creds.credentials_path),
+                )
+            else:
+                logger.debug(
+                    "[ClaudeAuth] keepalive ok — expires in %ds",
+                    creds.seconds_until_expiry,
+                )
+        except (FileNotFoundError, ValueError) as exc:
+            # Not logged in (or the file is malformed).  Keep looping at
+            # the shorter cadence so a later `/login` is picked up, but
+            # only say so once per outage.
+            if not warned_missing:
+                warned_missing = True
+                logger.info("[ClaudeAuth] keepalive idle: %s", exc)
+            delay = KEEPALIVE_RETRY_INTERVAL_S
+        except ClaudeOAuthChainExpired as exc:
+            # Dead chain and nothing to borrow — nothing a retry can fix,
+            # so stay on the slow cadence and keep the reason visible.
+            logger.error("[ClaudeAuth] keepalive: %s", exc)
+        except Exception:  # pragma: no cover - defensive
+            logger.warning(
+                "[ClaudeAuth] keepalive refresh failed; retrying in %ds",
+                KEEPALIVE_RETRY_INTERVAL_S,
+                exc_info=True,
+            )
+            delay = KEEPALIVE_RETRY_INTERVAL_S
+        await asyncio.sleep(delay)
+
+
+def start_keepalive(interval_s: int | None = None) -> asyncio.Task:
+    """Spawn :func:`keepalive_loop` as a background task."""
+    return asyncio.create_task(
+        keepalive_loop(interval_s),
+        name="claude-oauth-keepalive",
+    )
+
+
+# -------------------------------------------------------------------------
 # CLI smoke test — `python -m qwenpaw.providers.claude_auth`
 # -------------------------------------------------------------------------
 
@@ -353,6 +671,9 @@ async def _smoke() -> None:
     print(f"subscription:     {creds.subscription_type}")
     print(f"scopes:           {creds.scopes}")
     print(f"expires_in:       {creds.seconds_until_expiry}s")
+    if creds.is_borrowed:
+        print(f"BORROWED FROM:    {creds.borrowed_from}  (own chain expired)")
+        print(f"re-login:         {_relogin_hint(creds.credentials_path)}")
     print(f"headers:          {masked}")
 
 
