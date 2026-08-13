@@ -7,7 +7,11 @@ from typing import Any, Callable, Literal, Type
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..config.config import DoomLoopConfig, DoomLoopStageConfig
+from ..config.config import (
+    MAX_LOOP_ITERATIONS,
+    DoomLoopConfig,
+    DoomLoopStageConfig,
+)
 from .gates.base import StopGate
 from .gates.completion import CompletionRubricGate
 from .gates.doom_loop import DoomLoopGate
@@ -25,7 +29,10 @@ class _Params(BaseModel):
 class IterationParams(_Params):
     """Iteration gate parameters."""
 
-    max_iterations: int = Field(default=40, ge=1, le=500)
+    # Shares MAX_LOOP_ITERATIONS with IterationGateConfig: this validates
+    # the same number a second time when the gate is constructed, so a
+    # tighter bound here would reject configs the model already accepted.
+    max_iterations: int = Field(default=40, ge=1, le=MAX_LOOP_ITERATIONS)
 
 
 class DoomLoopParams(_Params):

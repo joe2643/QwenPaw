@@ -56,6 +56,15 @@ import type {
 import styles from "../index.module.less";
 import loopStyles from "./AgentLoopCard.module.less";
 
+// Mirrors MAX_LOOP_ITERATIONS in src/qwenpaw/config/config.py, which the
+// backend enforces on both the config model and the gate params. Keep them
+// equal: a lower bound here only hides valid values, and a higher one lets
+// the user submit something the server rejects. (Note antd clamps stepping
+// but not a typed-then-submitted value, so this is a hint, not a guard —
+// the server is the authority.) The Mission pipeline deliberately keeps its
+// own tighter cap of 100.
+const MAX_LOOP_ITERATIONS = 2000;
+
 function IterationSection() {
   const { t } = useTranslation();
   const form = Form.useFormInstance();
@@ -83,7 +92,11 @@ function IterationSection() {
             "Maximum number of loop turns before stopping",
           )}
         >
-          <InputNumber min={1} max={500} style={{ width: 200 }} />
+          <InputNumber
+            min={1}
+            max={MAX_LOOP_ITERATIONS}
+            style={{ width: 200 }}
+          />
         </Form.Item>
       )}
     </div>
@@ -455,7 +468,11 @@ function GoalModeTab() {
           name={["loop", "goal", "max_iterations"]}
           label={t("agentConfig.loopMode.maxGoalTurns", "Maximum goal turns")}
         >
-          <InputNumber min={1} max={500} style={{ width: 220 }} />
+          <InputNumber
+            min={1}
+            max={MAX_LOOP_ITERATIONS}
+            style={{ width: 220 }}
+          />
         </Form.Item>
       </LockedGateCard>
       <LockedGateCard
@@ -842,7 +859,11 @@ function GateParamsEditor({
         name={[...base, "max_iterations"]}
         label={t("agentConfig.loopMode.maxIterations", "Maximum iterations")}
       >
-        <InputNumber min={1} max={500} style={{ width: "100%" }} />
+        <InputNumber
+          min={1}
+          max={MAX_LOOP_ITERATIONS}
+          style={{ width: "100%" }}
+        />
       </Form.Item>
     );
   }

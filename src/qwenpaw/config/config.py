@@ -1288,6 +1288,20 @@ class DoomLoopConfig(BaseModel):
     )
 
 
+# Upper bound for every loop-iteration cap.  Must stay in sync with
+# ``loop/catalog.py``'s ``IterationParams`` (which imports it) and the
+# Console's ``InputNumber max`` in ``AgentLoopCard.tsx`` — the config model
+# and the gate-construction params validate the same number twice, so a
+# value one accepts and the other rejects means a config that saves fine
+# and then explodes when the gate is built.
+#
+# Raised from 500 to 2000 on 2026-08-13 at the user's request (they wanted
+# 999).  This is a runaway guard, not a recommendation: each iteration is
+# one model call, so a four-figure ceiling can burn a lot of tokens before
+# it trips.
+MAX_LOOP_ITERATIONS = 2000
+
+
 class IterationGateConfig(BaseModel):
     """Standalone iteration gate configuration."""
 
@@ -1298,7 +1312,7 @@ class IterationGateConfig(BaseModel):
     max_iterations: Optional[int] = Field(
         default=None,
         ge=1,
-        le=500,
+        le=MAX_LOOP_ITERATIONS,
         description=(
             "Maximum loop turns before stopping. "
             "Falls back to AgentsRunningConfig.max_iters "
@@ -1422,7 +1436,7 @@ def normalize_custom_loop_mode_name(name: str) -> str:
 class GoalLoopModeConfig(BaseModel):
     """Editable values for the fixed built-in Goal pipeline."""
 
-    max_iterations: int = Field(default=20, ge=1, le=500)
+    max_iterations: int = Field(default=20, ge=1, le=MAX_LOOP_ITERATIONS)
     max_tokens: int = Field(default=300_000, ge=1)
 
 

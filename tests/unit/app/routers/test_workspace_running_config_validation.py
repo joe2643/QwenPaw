@@ -5,9 +5,12 @@
 hand, so — unlike a typed FastAPI body parameter — a pydantic
 ``ValidationError`` escaped the handler and surfaced as
 ``500 Internal Server Error``.  Observed 2026-08-13: setting
-``loop.iteration.max_iterations`` to 999 (the model caps at 500) made the
-whole Agent config page unsaveable, with no indication of which field or
-limit was at fault.
+``loop.iteration.max_iterations`` to 999 (the model then capped at 500)
+made the whole Agent config page unsaveable, with no indication of which
+field or limit was at fault.
+
+The cap has since been raised to ``MAX_LOOP_ITERATIONS`` (2000), so these
+use a value above *that* to exercise the rejection path.
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from qwenpaw.app.routers.workspace import (
     _format_validation_errors,
     put_agents_running_config,
 )
+from qwenpaw.config.config import MAX_LOOP_ITERATIONS
 
 
 class _Model(BaseModel):
@@ -39,16 +43,16 @@ def _error_from(**kwargs) -> ValidationError:
 
 class TestFormatValidationErrors:
     def test_names_the_field_the_reason_and_the_bad_value(self):
-        msg = _format_validation_errors(_error_from(capped=999))
+        msg = _format_validation_errors(_error_from(capped=5000))
 
         assert "capped" in msg
         assert "less than or equal to 500" in msg
-        assert "999" in msg
+        assert "5000" in msg
 
     def test_is_a_single_line(self):
         """It lands in a toast — ``str(exc)`` would paste a multi-line
         block plus a docs URL."""
-        msg = _format_validation_errors(_error_from(capped=999))
+        msg = _format_validation_errors(_error_from(capped=5000))
 
         assert "\n" not in msg
         assert "https://" not in msg
@@ -94,15 +98,15 @@ class TestPutRunningConfigRejection:
             with pytest.raises(HTTPException) as excinfo:
                 await put_agents_running_config(
                     self._request(
-                        {"loop": {"iteration": {"max_iterations": 999}}},
+                        {"loop": {"iteration": {"max_iterations": 5000}}},
                     ),
                 )
 
         assert excinfo.value.status_code == 400
         detail = str(excinfo.value.detail)
         assert "max_iterations" in detail
-        assert "500" in detail
-        assert "999" in detail
+        assert str(MAX_LOOP_ITERATIONS) in detail  # the limit
+        assert "5000" in detail  # the rejected input
 
     @pytest.mark.asyncio
     async def test_invalid_body_never_reaches_save(self):
@@ -117,7 +121,7 @@ class TestPutRunningConfigRejection:
             with pytest.raises(HTTPException):
                 await put_agents_running_config(
                     self._request(
-                        {"loop": {"iteration": {"max_iterations": 999}}},
+                        {"loop": {"iteration": {"max_iterations": 5000}}},
                     ),
                 )
 
@@ -139,3 +143,39 @@ class TestPutRunningConfigRejection:
 
         assert result.loop.iteration.max_iterations == 200
         save_mock.assert_called_once()
+
+
+class TestIterationCapIsShared:
+    """The config model and the gate-construction params in
+    ``loop/catalog.py`` validate the same number twice. If they drift, a
+    config saves cleanly and then explodes when the gate is built — so pin
+    both to ``MAX_LOOP_ITERATIONS``.
+    """
+
+    @staticmethod
+    def _upper_bound(model, field):
+        for meta in model.model_fields[field].metadata:
+            if hasattr(meta, "le"):
+                return meta.le
+        raise AssertionError(f"{model.__name__}.{field} has no le constraint")
+
+    def test_config_model_and_gate_params_agree(self):
+        from qwenpaw.config.config import IterationGateConfig
+        from qwenpaw.loop.catalog import IterationParams
+
+        assert (
+            self._upper_bound(IterationGateConfig, "max_iterations")
+            == MAX_LOOP_ITERATIONS
+        )
+        assert (
+            self._upper_bound(IterationParams, "max_iterations")
+            == MAX_LOOP_ITERATIONS
+        )
+
+    def test_999_is_accepted_by_both(self):
+        """The value that triggered the original report."""
+        from qwenpaw.config.config import IterationGateConfig
+        from qwenpaw.loop.catalog import IterationParams
+
+        assert IterationGateConfig(max_iterations=999).max_iterations == 999
+        assert IterationParams(max_iterations=999).max_iterations == 999
