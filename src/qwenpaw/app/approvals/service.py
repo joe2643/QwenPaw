@@ -118,6 +118,16 @@ class ApprovalService:
                     pending.channel,
                 )
             if channel_instance is None:
+                # Silence here is what hid the dropped-prompt bug for
+                # months: the request still blocks the tool call for the
+                # full timeout, so a missing handle must be visible.
+                logger.warning(
+                    "No channel instance for approval request_id=%s "
+                    "channel=%s — prompt not delivered, the call will "
+                    "block until it times out",
+                    pending.request_id[:8],
+                    pending.channel,
+                )
                 return
             channel_meta = (pending.extra or {}).get("channel_meta")
             delivery_session_id = (

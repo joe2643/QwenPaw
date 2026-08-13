@@ -1574,8 +1574,32 @@ class BaseChannel(ABC):
         if payload is None:
             raise ValueError("payload is None")
         if hasattr(payload, "session_id") and hasattr(payload, "input"):
-            return payload
-        return self.build_agent_request_from_native(payload)
+            request = payload
+        else:
+            request = self.build_agent_request_from_native(payload)
+        # Attach the live channel so tool-guard approval prompts can be
+        # pushed back to the user: ``runtime/builder.py`` copies this into
+        # the guard ctx as ``_channel_instance``, and
+        # ``ApprovalService._notify_channel`` needs it to send.
+        #
+        # This used to be set only in ``_stream_with_tracker``, so every
+        # request arriving through the queue path (``_consume_with_tracker``
+        # — WhatsApp, Signal, …) carried None.  ``_notify_channel`` then hit
+        # its ``if channel_instance is None: return`` and dropped the prompt
+        # without sending or logging anything, so the tool call just blocked
+        # for the full 300s timeout with no visible cause.  Measured before
+        # this fix: 132 approval timeouts vs 14 approvals.  Setting it on
+        # the shared builder covers every entry path, present and future.
+        try:
+            request.channel_instance = self
+        except Exception:  # pragma: no cover - exotic/frozen payload types
+            logger.warning(
+                "%s: could not attach channel_instance to request — "
+                "tool-guard approval prompts will not reach this channel",
+                self.channel,
+                exc_info=True,
+            )
+        return request
 
     def get_to_handle_from_request(self, request: "AgentRequest") -> str:
         """
@@ -2206,6 +2230,31 @@ class BaseChannel(ABC):
                 f"channel send_message_content: no parts for to_handle="
                 f"{to_handle}, skip send",
             )
+            return
+        # Belt-and-suspenders: drop pure auto_memory fixed-sentence parts
+        # if any path still rendered them as outbound text.
+        try:
+            from ...constant import AUTO_MEMORY_SEARCH_TEXT as _AMS_TEXT
+        except Exception:  # pragma: no cover
+            _AMS_TEXT = (
+                "I'll check memory for relevant context before answering."
+            )
+        filtered: List[OutgoingContentPart] = []
+        for part in parts:
+            text = getattr(part, "text", None)
+            if (
+                isinstance(text, str)
+                and text.strip() == _AMS_TEXT
+                and len(parts) == 1
+            ):
+                logger.debug(
+                    "channel send_message_content: drop pure "
+                    "AUTO_MEMORY_SEARCH_TEXT part",
+                )
+                continue
+            filtered.append(part)
+        parts = filtered
+        if not parts:
             return
         parts = self._drop_duplicate_text_parts(parts, meta)
         if not parts:
