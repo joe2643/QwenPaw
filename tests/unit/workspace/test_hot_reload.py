@@ -108,6 +108,12 @@ class TestReloadChannelService:
     # the per-channel process is ``ws.stream_query`` (a bound method of the
     # workspace itself), which is always available — so there is no
     # "runner missing → skip" path left to exercise.
+    #
+    # That reasoning was right about this module but the *call site* in
+    # ``Workspace.start()`` kept gating on ``services.get("runner")``, which
+    # 2.0 never registers — so this whole function silently stopped being
+    # called. See ``TestWorkspaceInvokesReload`` below: testing the reload
+    # in isolation is what let the dead caller hide.
 
     @pytest.mark.asyncio
     async def test_empty_channels_no_error(self):
@@ -493,3 +499,124 @@ class TestHotReloadChannelState:
         ch._process = new_process
 
         assert ch._process is new_ws.stream_query
+
+
+# ---------------------------------------------------------------------------
+# Tests for the CALL SITE in Workspace.start()
+#
+# The regression these exist to catch: reload_channel_service was correct and
+# fully covered above, but Workspace.start() gated the call on
+# ``services.get("runner")`` — a service Runtime 2.0 (86d4a3f9) deleted. The
+# gate was therefore always falsy, the reload never ran, and Console channel
+# edits stopped reaching the running channels with no error logged anywhere.
+# Testing a function in isolation cannot catch a caller that stopped calling
+# it, so these drive Workspace.start() itself.
+# ---------------------------------------------------------------------------
+
+
+class TestWorkspaceInvokesReload:
+    @staticmethod
+    def _make_workspace(services, reused):
+        from qwenpaw.app.workspace.workspace import Workspace
+
+        ws = object.__new__(Workspace)
+        ws._started = False
+        ws.agent_id = "test"
+        ws._service_manager = MagicMock()
+        ws._service_manager.start_all = AsyncMock()
+        ws._service_manager.services = services
+        ws._service_manager.reused_services = reused
+        return ws
+
+    @pytest.mark.asyncio
+    async def test_reload_runs_without_any_runner_service(self):
+        """THE regression: 2.0 registers no ``runner``, and that must not
+        stop the reload from running."""
+        from qwenpaw.app.workspace.workspace import Workspace
+
+        cm = _make_mock_channel_manager([_make_mock_channel("whatsapp")])
+        ws = self._make_workspace(
+            services={"channel_manager": cm},  # note: no "runner"
+            reused={"channel_manager"},
+        )
+
+        with (
+            patch(
+                "qwenpaw.app.workspace.workspace.load_agent_config",
+                return_value=MagicMock(),
+            ),
+            patch.object(Workspace, "_migrate_legacy_weixin_data"),
+            patch(
+                "qwenpaw.agents.skill_system.ensure_skill_pool_initialized",
+            ),
+            patch(
+                "qwenpaw.app.workspace.service_factories."
+                "reload_channel_service",
+                new_callable=AsyncMock,
+            ) as reload_mock,
+        ):
+            await ws.start()
+
+        reload_mock.assert_awaited_once_with(ws, cm)
+
+    @pytest.mark.asyncio
+    async def test_reload_skipped_when_channel_manager_is_freshly_built(self):
+        """A non-reused manager is built against the new workspace already,
+        so there is nothing to rebind."""
+        from qwenpaw.app.workspace.workspace import Workspace
+
+        cm = _make_mock_channel_manager([])
+        ws = self._make_workspace(
+            services={"channel_manager": cm},
+            reused=set(),
+        )
+
+        with (
+            patch(
+                "qwenpaw.app.workspace.workspace.load_agent_config",
+                return_value=MagicMock(),
+            ),
+            patch.object(Workspace, "_migrate_legacy_weixin_data"),
+            patch(
+                "qwenpaw.agents.skill_system.ensure_skill_pool_initialized",
+            ),
+            patch(
+                "qwenpaw.app.workspace.service_factories."
+                "reload_channel_service",
+                new_callable=AsyncMock,
+            ) as reload_mock,
+        ):
+            await ws.start()
+
+        reload_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reused_but_missing_manager_warns_not_silent(self, caplog):
+        """The state that hid the original bug must be loud."""
+        from qwenpaw.app.workspace.workspace import Workspace
+
+        ws = self._make_workspace(
+            services={},
+            reused={"channel_manager"},
+        )
+
+        with (
+            patch(
+                "qwenpaw.app.workspace.workspace.load_agent_config",
+                return_value=MagicMock(),
+            ),
+            patch.object(Workspace, "_migrate_legacy_weixin_data"),
+            patch(
+                "qwenpaw.agents.skill_system.ensure_skill_pool_initialized",
+            ),
+            patch(
+                "qwenpaw.app.workspace.service_factories."
+                "reload_channel_service",
+                new_callable=AsyncMock,
+            ) as reload_mock,
+            caplog.at_level("WARNING"),
+        ):
+            await ws.start()
+
+        reload_mock.assert_not_awaited()
+        assert "channel_manager" in caplog.text

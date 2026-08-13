@@ -498,14 +498,31 @@ class Workspace:
             # 3. Start all services via ServiceManager
             await self._service_manager.start_all()
 
-            # 3. Refresh reused channel_manager to point to new runner
+            # 4. Refresh a reused channel_manager: rebind its channels to
+            # this workspace's ``stream_query`` and propagate the new
+            # per-channel config.
+            #
+            # This used to also require a ``runner`` service, but Runtime
+            # 2.0 (86d4a3f9) deleted it — request processing moved onto
+            # ``Workspace.stream_query``, which is what
+            # ``reload_channel_service`` actually consumes.  The stale gate
+            # therefore evaluated to None forever and silently disabled the
+            # entire reload, so Console channel edits stopped applying to
+            # the running channels until a process restart.  Visible
+            # symptom (2026-08-13): a WhatsApp re-pair + Save paired fine
+            # but never restarted the channel, leaving it offline with no
+            # error anywhere.
+            reused = "channel_manager" in self._service_manager.reused_services
             cm = self._service_manager.services.get("channel_manager")
-            runner = self._service_manager.services.get("runner")
-            if (
-                cm
-                and runner
-                and "channel_manager" in self._service_manager.reused_services
-            ):
+            if reused and cm is None:
+                # Never fail silently again: this is the state that hid the
+                # bug for months.
+                logger.warning(
+                    "channel_manager is marked reused but absent from "
+                    "services — skipping channel config reload; Console "
+                    "channel edits will not apply until a restart",
+                )
+            elif reused:
                 from .service_factories import reload_channel_service
 
                 await reload_channel_service(self, cm)
