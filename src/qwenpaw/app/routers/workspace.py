@@ -21,7 +21,7 @@ from pathlib import Path
 from fastapi import APIRouter, Body, HTTPException, UploadFile, File, Request
 from fastapi.responses import ORJSONResponse, Response, StreamingResponse
 from watchfiles import awatch, Change
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ..utils import check_upload_size, safe_join, schedule_agent_reload
 from ...config import (
@@ -941,6 +941,26 @@ def _deep_merge_dicts(base: dict, patch: dict) -> dict:
     return out
 
 
+def _format_validation_errors(exc: ValidationError) -> str:
+    """Render a pydantic ValidationError as one actionable line.
+
+    ``str(exc)`` is a multi-line block with a docs URL per error, which
+    reads badly in a Console toast.  Keep the two things the user needs:
+    which field, and what the constraint was — e.g.
+    ``loop.iteration.max_iterations: Input should be less than or equal
+    to 500 (got 999)``.
+    """
+    parts: list[str] = []
+    for err in exc.errors():
+        field = ".".join(str(p) for p in err.get("loc", ())) or "(body)"
+        msg = err.get("msg", "invalid value")
+        if "input" in err:
+            parts.append(f"{field}: {msg} (got {err['input']!r})")
+        else:
+            parts.append(f"{field}: {msg}")
+    return "; ".join(parts)
+
+
 @router.put(
     "/running-config",
     response_model=AgentsRunningConfig,
@@ -979,7 +999,19 @@ async def put_agents_running_config(
         raw,
     )
     merged["approval_level"] = None
-    new_running = AgentsRunningConfig.model_validate(merged)
+    try:
+        new_running = AgentsRunningConfig.model_validate(merged)
+    except ValidationError as exc:
+        # An out-of-range value from the client is a bad request, not a
+        # server fault.  Letting the raw pydantic error escape produced a
+        # 500 whose only user-visible text was "Internal Server Error" —
+        # naming neither the field nor the limit, so the save looked
+        # broken rather than rejected (2026-08-13: max_iterations=999
+        # against le=500, which left the whole page unsaveable).
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid running config: {_format_validation_errors(exc)}",
+        ) from exc
     agent_config.running = new_running
     save_agent_config(workspace.agent_id, agent_config)
 
