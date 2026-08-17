@@ -678,29 +678,47 @@ async def execute_shell_command(
                 shell_executable,
             )
         else:
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                bufsize=0,
-                cwd=str(working_dir),
-                env=env,
-                start_new_session=True,
-                executable=shell_executable,
-            )
+            # stdout/stderr go to temp files rather than pipes.  A
+            # detached grandchild — ``chromium --remote-debugging-port &``
+            # is the case that surfaced this — inherits the write end of a
+            # pipe and keeps it open after the shell itself exits.
+            # ``communicate()`` waits for EOF from *every* holder, so it
+            # blocks until that grandchild dies, which for a browser means
+            # never.  With file redirection ``proc.wait()`` only waits for
+            # the shell, so daemon-launching commands return at once
+            # instead of stalling the whole agent turn.  The Windows path
+            # (``_execute_subprocess_sync``) has redirected to files since
+            # the identical bug was found there with Chrome.
+            stdout_fd, stdout_path = tempfile.mkstemp(prefix="qwenpaw_out_")
+            stderr_fd, stderr_path = tempfile.mkstemp(prefix="qwenpaw_err_")
+            stdout_file = os.fdopen(stdout_fd, "wb")
+            stderr_file = os.fdopen(stderr_fd, "wb")
+            try:
+                proc = await asyncio.create_subprocess_shell(
+                    cmd,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    cwd=str(working_dir),
+                    env=env,
+                    start_new_session=True,
+                    executable=shell_executable,
+                )
+            finally:
+                # The child dup'd its own descriptors; the parent copies
+                # would otherwise keep the files open for the whole run.
+                stdout_file.close()
+                stderr_file.close()
 
             try:
-                # Apply timeout to communicate directly; wait()+communicate()
-                # can hang if descendants keep stdout/stderr pipes open.
                 from ...tool_calls import cancellable_wait
 
-                stdout, stderr = await cancellable_wait(
-                    proc.communicate(),
+                await cancellable_wait(
+                    proc.wait(),
                     fallback_secs=timeout,
                 )
-                stdout_str = smart_decode(stdout)
-                stderr_str = smart_decode(stderr)
                 returncode = proc.returncode
+                stdout_str = _read_temp_file(stdout_path)
+                stderr_str = _read_temp_file(stderr_path)
 
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 stderr_suffix = (
@@ -720,21 +738,6 @@ async def execute_shell_command(
                     except asyncio.TimeoutError:
                         os.killpg(pgid, signal.SIGKILL)
                         await asyncio.wait_for(proc.wait(), timeout=2)
-
-                    # Drain remaining output.
-                    try:
-                        stdout, stderr = await asyncio.wait_for(
-                            proc.communicate(),
-                            timeout=1,
-                        )
-                    except asyncio.TimeoutError:
-                        stdout, stderr = b"", b""
-                    stdout_str = smart_decode(stdout)
-                    stderr_str = smart_decode(stderr)
-                    if stderr_str:
-                        stderr_str += f"\n{stderr_suffix}"
-                    else:
-                        stderr_str = stderr_suffix
                 except (ProcessLookupError, OSError):
                     # Process already gone or pgid lookup failed — fall back
                     # to direct kill on the process itself.
@@ -743,8 +746,21 @@ async def execute_shell_command(
                         await proc.wait()
                     except (ProcessLookupError, OSError):
                         pass
-                    stdout_str = ""
+                # Whatever the command managed to write before being
+                # killed is still on disk — no pipe to drain, so a
+                # grandchild that outlived the kill cannot block this.
+                stdout_str = _read_temp_file(stdout_path)
+                stderr_str = _read_temp_file(stderr_path)
+                if stderr_str:
+                    stderr_str += f"\n{stderr_suffix}"
+                else:
                     stderr_str = stderr_suffix
+            finally:
+                for _tmp_path in (stdout_path, stderr_path):
+                    try:
+                        os.unlink(_tmp_path)
+                    except OSError:
+                        pass
 
         if returncode == 0:
             if stdout_str:

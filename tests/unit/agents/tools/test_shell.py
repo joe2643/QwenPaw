@@ -44,6 +44,32 @@ from qwenpaw.sandbox import (
 )
 
 
+def _fake_subprocess(stdout=b"", stderr=b"", returncode=0):
+    """Stand-in for ``asyncio.create_subprocess_shell``.
+
+    The POSIX path redirects the child to temp files instead of pipes —
+    a detached grandchild inherits a pipe's write end and keeps it open
+    after the shell exits, which made ``communicate()`` block forever —
+    so a faithful fake writes into the handles it is given and exposes
+    ``wait()`` rather than ``communicate()``.
+    """
+    out_bytes, err_bytes, code = stdout, stderr, returncode
+
+    async def _spawn(*_args, **kwargs):
+        for key, data in (("stdout", out_bytes), ("stderr", err_bytes)):
+            handle = kwargs.get(key)
+            if handle is not None and data:
+                handle.write(data)
+                handle.flush()
+        proc = MagicMock()
+        proc.wait = AsyncMock(return_value=code)
+        proc.returncode = code
+        proc.pid = 12345
+        return proc
+
+    return _spawn
+
+
 # ---------------------------------------------------------------------------
 # _shell_basename
 # ---------------------------------------------------------------------------
@@ -391,16 +417,9 @@ class TestExecuteShellCommand:
         async def fake_wait_for(coro, timeout=None):
             return await coro
 
-        mock_proc = MagicMock()
-        mock_proc.communicate = AsyncMock(
-            return_value=(b"hello\n", b""),
-        )
-        mock_proc.returncode = 0
-        mock_proc.pid = 12345
-
         with patch(
             "qwenpaw.agents.tools.shell.asyncio.create_subprocess_shell",
-            AsyncMock(return_value=mock_proc),
+            _fake_subprocess(stdout=b"hello\n"),
         ), patch(
             "qwenpaw.agents.tools.shell.asyncio.wait_for",
             side_effect=fake_wait_for,
@@ -470,14 +489,9 @@ class TestExecuteShellCommand:
         async def fake_wait_for(coro, timeout=None):
             return await coro
 
-        mock_proc = MagicMock()
-        mock_proc.communicate = AsyncMock(return_value=(b"", b""))
-        mock_proc.returncode = 0
-        mock_proc.pid = 12345
-
         with patch(
             "qwenpaw.agents.tools.shell.asyncio.create_subprocess_shell",
-            AsyncMock(return_value=mock_proc),
+            _fake_subprocess(),
         ), patch(
             "qwenpaw.agents.tools.shell.asyncio.wait_for",
             side_effect=fake_wait_for,
