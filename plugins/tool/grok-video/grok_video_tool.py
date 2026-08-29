@@ -32,9 +32,11 @@ Plain ``http://`` is rejected: xAI cannot fetch non-TLS image URLs.
 
 Credential resolution: plugin config → xAI OAuth (~/.xai/auth.json) →
 ``XAI_API_KEY`` env var.
-"""
 
-from __future__ import annotations
+NOTE: do not add ``from __future__ import annotations`` here — agentscope
+builds tool input schemas via ``pydantic.create_model`` in its own module
+namespace, where stringified names like ``Optional`` are unresolvable.
+"""
 
 import asyncio
 import base64

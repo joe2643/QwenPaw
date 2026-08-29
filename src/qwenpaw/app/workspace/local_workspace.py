@@ -17,12 +17,15 @@ All tool consumers call ``list_tools()`` — the only public interface:
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any
 
 from agentscope.workspace import LocalWorkspace as AgentScopeLocalWorkspace
 
 if TYPE_CHECKING:
     from ...runtime.tool_registry import ToolRegistry
+
+logger = logging.getLogger(__name__)
 
 
 class QwenPawLocalWorkspace(AgentScopeLocalWorkspace):
@@ -86,14 +89,24 @@ class QwenPawLocalWorkspace(AgentScopeLocalWorkspace):
             denied=denied,
         )
 
-        return [
-            PolicyGuardedTool(
-                d.func,
-                governor=self._governor,
-                request_context=request_context,
-            )
-            for d in descs
-        ]
+        tools: list[Any] = []
+        for d in descs:
+            try:
+                tools.append(
+                    PolicyGuardedTool(
+                        d.func,
+                        governor=self._governor,
+                        request_context=request_context,
+                    )
+                )
+            except Exception:  # noqa: BLE001 - one bad tool must not
+                # break the whole agent (e.g. unresolvable string
+                # annotations breaking pydantic schema generation).
+                logger.exception(
+                    "list_tools: skipping tool %r (wrapper build failed)",
+                    d.name,
+                )
+        return tools
 
     # -------------------------------------------------------------- internal
 
