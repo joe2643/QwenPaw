@@ -220,10 +220,12 @@ class TestProcessAudioDataBlock:
             await process_file_and_media_blocks_in_message(msg)
 
         assert len(msg.content) == 2
+        # Upload notes are grouped at the top in <system-note> tags.
         assert isinstance(msg.content[0], TextBlock)
-        assert msg.content[0].text == "[Voice message]: (audio file received)"
+        assert "<system-note>" in msg.content[0].text
+        assert str(audio_path.resolve()) in msg.content[0].text
         assert isinstance(msg.content[1], TextBlock)
-        assert str(audio_path.resolve()) in msg.content[1].text
+        assert msg.content[1].text == "[Voice message]: (audio file received)"
 
     @pytest.mark.asyncio
     async def test_native_audio_remains_data_block(
@@ -289,7 +291,12 @@ class TestProcessLocalImageDataBlock:
         first_msg = Msg(name="user", role="user", content=[first_block])
 
         await process_file_and_media_blocks_in_message(first_msg)
-        first_source = first_msg.content[0].source
+        # Skip the prepended <system-note> upload hint; the frozen image
+        # block follows it.
+        first_data_block = next(
+            b for b in first_msg.content if getattr(b, "type", None) == "data"
+        )
+        first_source = first_data_block.source
 
         Image.new("RGB", (2, 2), color="blue").save(image_path)
         second_block = DataBlock(
@@ -300,8 +307,11 @@ class TestProcessLocalImageDataBlock:
         )
         second_msg = Msg(name="user", role="user", content=[second_block])
         await process_file_and_media_blocks_in_message(second_msg)
+        second_data_block = next(
+            b for b in second_msg.content if getattr(b, "type", None) == "data"
+        )
 
         assert isinstance(first_source, Base64Source)
-        assert isinstance(second_msg.content[0].source, Base64Source)
-        assert first_msg.content[0].source.data == first_source.data
-        assert second_msg.content[0].source.data != first_source.data
+        assert isinstance(second_data_block.source, Base64Source)
+        assert first_data_block.source.data == first_source.data
+        assert second_data_block.source.data != first_source.data
