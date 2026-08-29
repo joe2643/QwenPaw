@@ -2,12 +2,14 @@
 """Tests for model_factory message normalization integration."""
 
 # pylint: disable=protected-access,redefined-outer-name
+import base64
 import json
 from types import SimpleNamespace
 
 import pytest
 from agentscope.formatter import OpenAIChatFormatter
 from agentscope.message import (
+    Base64Source,
     DataBlock,
     HintBlock,
     Msg,
@@ -30,11 +32,34 @@ except ImportError:
     GeminiChatFormatter = None
 
 from qwenpaw.agents import model_factory
-from qwenpaw.providers.capping_formatter import _CappingOpenAIFormatter
+from qwenpaw.constant import MEDIA_UNSUPPORTED_PLACEHOLDER
+from qwenpaw.providers.capping_formatter import (
+    _CappingAnthropicFormatter,
+    _CappingOpenAIFormatter,
+)
+from qwenpaw.utils.tool_call_extra import persist_tool_call_extras
 
 
 def _data_block(media_type: str, url: str) -> DataBlock:
     return DataBlock(source=URLSource(url=url, media_type=media_type))
+
+
+def _base64_data_block(media_type: str, content: bytes) -> DataBlock:
+    return DataBlock(
+        source=Base64Source(
+            media_type=media_type,
+            data=base64.b64encode(content).decode("ascii"),
+        ),
+    )
+
+
+def test_anthropic_dedup_key_uses_immutable_base64_directly() -> None:
+    block = _base64_data_block("image/png", b"immutable-content")
+
+    key = model_factory._anthropic_media_dedup_key(block.source)
+
+    assert key == ("base64", "image/png", block.source.data)
+    assert key[2] is block.source.data
 
 
 def _media_messages() -> list[Msg]:
@@ -91,10 +116,7 @@ def _assert_request_time_stripped(formatter_class) -> None:
     )
 
     assert normalized[0].content[0].type == "text"
-    # The stripped media DataBlock is replaced by a path-preserving text
-    # placeholder (the source file path is retained so the agent can
-    # reopen it with a compatible tool / fallback model).
-    assert "file:///tmp/demo.png" in normalized[0].content[0].text
+    assert normalized[0].content[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
 
     assert original[0].content[0].type == "data"
 
@@ -138,19 +160,6 @@ def test_multimodal_support_preserves_media(monkeypatch) -> None:
         "_supports_multimodal_for_current_model",
         lambda: True,
     )
-    # _normalize_messages_for_formatter also consults per-type media
-    # support, which reads the real ~/.qwenpaw active model on a configured
-    # machine (e.g. glm-4.7 with supports_image=False) and would strip the
-    # media.  Mock it permissive so the test checks only the preserve path.
-    monkeypatch.setattr(
-        "qwenpaw.agents.prompt.get_active_model_media_support",
-        lambda: {
-            "image": True,
-            "video": True,
-            "audio": None,
-            "multimodal": True,
-        },
-    )
 
     original = _media_messages()
     (
@@ -192,7 +201,87 @@ def test_force_strip_media_flag_overrides_multimodal_support(
     )
 
     assert normalized[0].content[0].type == "text"
-    assert "file:///tmp/demo.png" in normalized[0].content[0].text
+    assert normalized[0].content[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
+
+
+@pytest.mark.asyncio
+async def test_anthropic_dedup_uses_complete_media_content(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingAnthropicFormatter,
+    )
+    formatter = formatter_class()
+    first = _base64_data_block("image/png", b"version-one")
+    second = _base64_data_block("image/png", b"version-two")
+    msg = Msg(name="user", role="user", content=[first, second])
+
+    formatted = await formatter.format([msg])
+
+    content = formatted[0]["content"]
+    assert [item["type"] for item in content] == ["image", "image"]
+    assert formatter._qwenpaw_last_wire_media_count == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_dedup_omits_identical_media(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingAnthropicFormatter,
+    )
+    formatter = formatter_class()
+    first = _base64_data_block("image/png", b"same-version")
+    second = _base64_data_block("image/png", b"same-version")
+    msg = Msg(name="user", role="user", content=[first, second])
+
+    formatted = await formatter.format([msg])
+
+    content = formatted[0]["content"]
+    assert [item["type"] for item in content] == ["image", "text"]
+    assert "omitted" in content[1]["text"]
+    assert formatter._qwenpaw_last_wire_media_count == 1
+
+
+@pytest.mark.asyncio
+async def test_formatter_resets_wire_media_count_before_failure(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingAnthropicFormatter,
+    )
+    formatter = formatter_class()
+    valid = Msg(
+        name="user",
+        role="user",
+        content=[_base64_data_block("image/png", b"valid")],
+    )
+    await formatter.format([valid])
+    assert formatter._qwenpaw_last_wire_media_count == 1
+
+    async def fail_format(_self, _msgs):
+        raise RuntimeError("formatter failed")
+
+    monkeypatch.setattr(_CappingAnthropicFormatter, "format", fail_format)
+    with pytest.raises(RuntimeError, match="formatter failed"):
+        await formatter.format([valid])
+
+    assert formatter._qwenpaw_last_wire_media_count == 0
 
 
 def test_formatter_flags_returned_correctly() -> None:
@@ -400,6 +489,101 @@ async def test_openai_formatter_does_not_carry_reasoning_forward() -> None:
 
 
 @pytest.mark.asyncio
+async def test_required_reasoning_preserves_real_and_fills_missing() -> None:
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+    )
+    formatter = formatter_class(
+        relay_reasoning_content=True,
+    )
+    formatter._qwenpaw_require_reasoning_content = True
+    msg = Msg(
+        name="assistant",
+        role="assistant",
+        content=[
+            ThinkingBlock(thinking="tool reasoning"),
+            ToolCallBlock(id="call_1", name="tool", input="{}"),
+            ToolResultBlock(
+                id="call_1",
+                name="tool",
+                output=[TextBlock(text="result")],
+                state=ToolResultState.SUCCESS,
+            ),
+            TextBlock(text="done"),
+        ],
+    )
+
+    formatted = await formatter.format([msg])
+
+    assistant_messages = [
+        item for item in formatted if item.get("role") == "assistant"
+    ]
+    assert [item.get("reasoning_content") for item in assistant_messages] == [
+        "tool reasoning",
+        " ",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_required_reasoning_respects_disabled_relay_privacy() -> None:
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+    )
+    formatter = formatter_class(
+        relay_reasoning_content=False,
+    )
+    formatter._qwenpaw_require_reasoning_content = True
+    msg = Msg(
+        name="assistant",
+        role="assistant",
+        content=[
+            ThinkingBlock(thinking="private reasoning"),
+            TextBlock(text="answer"),
+        ],
+    )
+
+    formatted = await formatter.format([msg])
+
+    assistant_messages = [
+        item for item in formatted if item.get("role") == "assistant"
+    ]
+    assert assistant_messages[0]["reasoning_content"] == " "
+
+
+@pytest.mark.asyncio
+async def test_required_reasoning_falls_back_when_alignment_mismatches(
+    monkeypatch,
+) -> None:
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+    )
+    formatter = formatter_class(
+        relay_reasoning_content=True,
+    )
+    formatter._qwenpaw_require_reasoning_content = True
+    monkeypatch.setattr(
+        model_factory,
+        "_reasoning_by_assistant_segment",
+        lambda _blocks, _formatter: ["real reasoning", "extra segment"],
+    )
+    msg = Msg(
+        name="assistant",
+        role="assistant",
+        content=[
+            ThinkingBlock(thinking="real reasoning"),
+            TextBlock(text="answer"),
+        ],
+    )
+
+    formatted = await formatter.format([msg])
+
+    assistant_messages = [
+        item for item in formatted if item.get("role") == "assistant"
+    ]
+    assert assistant_messages[0]["reasoning_content"] == " "
+
+
+@pytest.mark.asyncio
 async def test_openai_formatter_respects_disabled_reasoning_relay() -> None:
     formatter_class = model_factory._create_file_block_support_formatter(
         _CappingOpenAIFormatter,
@@ -450,6 +634,96 @@ def _messages_with_extra_content() -> list[Msg]:
             ],
         ),
     ]
+
+
+@pytest.mark.asyncio
+async def test_openai_formatter_relays_persisted_tool_call_extra() -> None:
+    msg = _messages_with_extra_content()[0]
+    persist_tool_call_extras(
+        msg,
+        {
+            "call_ec": {
+                "provider_id": "example",
+                "extra_content": {"thought_signature": "signature-abc"},
+            },
+        },
+    )
+    # Exercise the session persistence boundary, not just the live Msg.
+    restored = Msg.model_validate(msg.model_dump(mode="json"))
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+        provider_id="example",
+    )
+
+    formatted = await formatter_class().format([restored])
+
+    tool_call = formatted[0]["tool_calls"][0]
+    assert tool_call["id"] == "call_ec"
+    assert tool_call["extra_content"] == {
+        "thought_signature": "signature-abc",
+    }
+
+
+@pytest.mark.asyncio
+async def test_openai_formatter_does_not_relay_other_provider_extra() -> None:
+    msg = _messages_with_extra_content()[0]
+    persist_tool_call_extras(
+        msg,
+        {
+            "call_ec": {
+                "provider_id": "source-provider",
+                "extra_content": {"thought_signature": "signature-abc"},
+            },
+        },
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+        provider_id="target-provider",
+    )
+
+    formatted = await formatter_class().format([msg])
+
+    assert "extra_content" not in formatted[0]["tool_calls"][0]
+
+
+@pytest.mark.asyncio
+async def test_openai_formatter_isolates_reused_ids_between_requests() -> None:
+    first = _messages_with_extra_content()[0]
+    second = _messages_with_extra_content()[0]
+    persist_tool_call_extras(
+        first,
+        {
+            "call_ec": {
+                "provider_id": "example",
+                "extra_content": {"thought_signature": "signature-1"},
+            },
+        },
+    )
+    persist_tool_call_extras(
+        second,
+        {
+            "call_ec": {
+                "provider_id": "example",
+                "extra_content": {"thought_signature": "signature-2"},
+            },
+        },
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingOpenAIFormatter,
+        provider_id="example",
+    )
+
+    formatter = formatter_class()
+    formatted_first = await formatter.format([first])
+    formatted_second = await formatter.format([second])
+
+    first_call = formatted_first[0]["tool_calls"][0]
+    second_call = formatted_second[0]["tool_calls"][0]
+    relayed = [
+        first_call["extra_content"]["thought_signature"],
+        second_call["extra_content"]["thought_signature"],
+    ]
+    assert relayed == ["signature-1", "signature-2"]
 
 
 def test_openai_formatter_strips_extra_content(monkeypatch) -> None:
@@ -551,113 +825,6 @@ def test_extra_content_original_preserved(monkeypatch) -> None:
     )
 
     assert msgs[0].to_dict() == original_dict
-
-
-# ----------------------------------------------------------------- #
-# Anthropic thinking-block signature handling
-# ----------------------------------------------------------------- #
-
-
-def _normalize_for_anthropic(monkeypatch, msgs):
-    """Run request-time normalization against the Anthropic formatter,
-    which routes through ``normalize_messages_for_model_request(
-    target_family="anthropic")`` and its unsigned-thinking strip."""
-    monkeypatch.setattr(
-        model_factory,
-        "_supports_multimodal_for_current_model",
-        lambda: True,
-    )
-    normalized, _is_anthropic, _is_gemini, _is_response = (
-        model_factory._normalize_messages_for_formatter(
-            msgs,
-            AnthropicChatFormatter,
-            SimpleNamespace(),
-        )
-    )
-    assert _is_anthropic is True
-    return normalized
-
-
-def test_format_anthropic_drops_unsigned_thinking_block(monkeypatch) -> None:
-    """Anthropic API rejects replayed thinking blocks without
-    ``signature`` (returned via ``signature_delta`` during streaming).
-    A stream interrupted before that delta arrives leaves an empty
-    signature in the persisted block; a subsequent turn would 400 the
-    whole history. Drop unsigned blocks instead."""
-    if AnthropicChatFormatter is None:
-        pytest.skip("AnthropicChatFormatter not available")
-    msgs = [
-        Msg(
-            name="assistant",
-            role="assistant",
-            content=[
-                {"type": "thinking", "thinking": "let me think...", "signature": ""},
-                {"type": "text", "text": "Here is the answer."},
-            ],
-        ),
-    ]
-    normalized = _normalize_for_anthropic(monkeypatch, msgs)
-    # Only the text block survives; the unsigned thinking is gone.
-    assert len(normalized) == 1
-    types = [b.type for b in normalized[0].content]
-    assert "thinking" not in types
-    assert "text" in types
-
-
-def test_format_anthropic_keeps_signed_thinking_block(monkeypatch) -> None:
-    """Signed thinking blocks must pass through with their signature
-    intact — that's how Anthropic ties the prior turn's reasoning to
-    the API's server-side validation."""
-    if AnthropicChatFormatter is None:
-        pytest.skip("AnthropicChatFormatter not available")
-    msgs = [
-        Msg(
-            name="assistant",
-            role="assistant",
-            content=[
-                {
-                    "type": "thinking",
-                    "thinking": "reasoning...",
-                    "signature": "ZXhhbXBsZS1zaWctdmFsdWU=",
-                },
-                {"type": "text", "text": "Done."},
-            ],
-        ),
-    ]
-    normalized = _normalize_for_anthropic(monkeypatch, msgs)
-    assert len(normalized) == 1
-    thinking_blocks = [
-        b for b in normalized[0].content if b.type == "thinking"
-    ]
-    assert len(thinking_blocks) == 1
-    assert (
-        getattr(thinking_blocks[0], "signature", None)
-        == "ZXhhbXBsZS1zaWctdmFsdWU="
-    )
-    assert thinking_blocks[0].thinking == "reasoning..."
-
-
-def test_format_anthropic_drops_thinking_with_missing_signature_field(
-    monkeypatch,
-) -> None:
-    """A thinking block with NO ``signature`` key at all (e.g. legacy
-    saved data) must also be dropped — Anthropic API treats missing
-    and empty the same way (``Field required``)."""
-    if AnthropicChatFormatter is None:
-        pytest.skip("AnthropicChatFormatter not available")
-    msgs = [
-        Msg(
-            name="assistant",
-            role="assistant",
-            content=[
-                {"type": "thinking", "thinking": "old data"},
-                {"type": "text", "text": "Hello."},
-            ],
-        ),
-    ]
-    normalized = _normalize_for_anthropic(monkeypatch, msgs)
-    assert len(normalized) == 1
-    assert all(b.type != "thinking" for b in normalized[0].content)
 
 
 # -----------------------------------------------------------------

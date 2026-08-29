@@ -13,8 +13,11 @@ Example:
 import asyncio
 import base64
 import json
+from collections import defaultdict, deque
+import hashlib
 import logging
 import os
+import re
 from typing import List, Sequence, Tuple, Type, Any, Union, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -42,12 +45,49 @@ from ..exceptions import ProviderError, ModelFormatterError
 from ..providers import ProviderManager
 from ..providers.refusal_fallback_model import RefusalFallbackChatModel
 from ..providers.capping_formatter import MAX_INLINE_MEDIA_BYTES
+from ..utils.tool_call_extra import tool_call_extras_for_provider
 from ..providers.retry_chat_model import (
     RetryChatModel,
     RetryConfig,
     RateLimitConfig,
 )
 from ..token_usage import TokenRecordingModelWrapper
+
+# TODO(AgentScope compatibility): This is a temporary workaround for
+# AgentScope releases that emit random promoted-media identifiers. Remove it
+# once QwenPaw's minimum AgentScope version provides stable, request-unique
+# identifiers; QwenPaw should then preserve the upstream identifiers.
+_PROMOTED_TOOL_MEDIA_LABEL = re.compile(r"^-\s+([^\s]+)\s+\(")
+
+
+def _stabilize_promoted_tool_result_media_identifiers(
+    text: str,
+    promoted: Sequence[Any],
+) -> tuple[str, Sequence[Any]]:
+    """Replace formatter-generated media labels with stable identifiers."""
+    rewritten = list(promoted)
+    for index, item in enumerate(rewritten[:-1]):
+        if not isinstance(item, TextBlock):
+            continue
+        match = _PROMOTED_TOOL_MEDIA_LABEL.match(item.text)
+        source = getattr(rewritten[index + 1], "source", None)
+        if match is None or source is None:
+            continue
+        old = match.group(1)
+        media_type = str(getattr(source, "media_type", "") or "")
+        value = str(
+            getattr(source, "url", None)
+            or getattr(source, "data", None)
+            or getattr(source, "path", None)
+            or "",
+        )
+        digest = hashlib.sha256(
+            f"{index}\0{media_type}\0{value}".encode("utf-8"),
+        ).hexdigest()[:12]
+        stable = f"qwenpaw-media-{digest}"
+        text = text.replace(f"[{old}]", f"[{stable}]")
+        rewritten[index] = TextBlock(text=item.text.replace(old, stable))
+    return text, rewritten
 
 
 def _file_url_to_path(url: str) -> str:
@@ -210,7 +250,9 @@ def _normalize_messages_for_formatter(
     )
 
 
-def _anthropic_media_dedup_key(source: Any) -> str | None:
+def _anthropic_media_dedup_key(
+    source: Any,
+) -> tuple[str, str, str] | None:
     """Return a hashable key identifying a media source for dedup.
 
     A user-uploaded image often re-appears inside ``view_image``'s
@@ -223,28 +265,74 @@ def _anthropic_media_dedup_key(source: Any) -> str | None:
     media_type = getattr(source, "media_type", "") or ""
     url = getattr(source, "url", None)
     if url is not None:
-        return f"url|{media_type}|{url}"
+        return ("url", media_type, str(url))
     data = getattr(source, "data", "") or ""
     if data:
-        return f"b64|{media_type}|{len(data)}|{data[:128]}"
+        # Base64 is already a canonical immutable representation here.
+        # Using the string itself avoids decoding and hashing every media
+        # block again on every accumulated-history request. Python caches
+        # string hashes and set equality still compares the full content.
+        return ("base64", media_type, data)
     return None
 
 
-def _video_oversize_placeholder(size: int) -> dict:
-    """Text placeholder substituted for a video that exceeds the inline cap.
+_WIRE_MEDIA_BLOCK_TYPES = frozenset(
+    {
+        "audio",
+        "image",
+        "image_url",
+        "input_audio",
+        "input_image",
+        "input_video",
+        "video",
+        "video_url",
+    },
+)
+_WIRE_MEDIA_CONTAINER_KEYS = frozenset({"file_data", "inline_data"})
+
+
+def _count_wire_media_blocks(value: Any) -> int:
+    """Count provider-formatted media blocks in a nested payload."""
+    if isinstance(value, list):
+        return sum(_count_wire_media_blocks(item) for item in value)
+    if not isinstance(value, dict):
+        return 0
+
+    if value.get("type") in _WIRE_MEDIA_BLOCK_TYPES:
+        return 1
+    if any(key in value for key in _WIRE_MEDIA_CONTAINER_KEYS):
+        return 1
+    return sum(_count_wire_media_blocks(item) for item in value.values())
+
+
+def _video_oversize_placeholder(
+    size: int,
+    *,
+    response_api: bool = False,
+) -> dict:
+    """Text placeholder substituted for a video that exceeds
+    the inline cap.
 
     Mirrors the wording used by ``capping_formatter``'s
-    ``CappingFormatterMixin._placeholder_text`` so oversized-video messages
-    are consistent across every provider path.  Tool-result videos inline
-    through these helpers bypass the capping formatters (which only see
-    ``_format_*_source``), so the cap is enforced here instead.
+    ``CappingFormatterMixin._placeholder_text`` so
+    oversized-video messages are consistent across every
+    provider path.  Tool-result videos inline through these
+    helpers bypass the capping formatters (which only see
+    ``_format_*_source``), so the cap is enforced here
+    instead.
+
+    When *response_api* is True the block uses
+    ``input_text`` instead of ``text``, matching the
+    Responses API content-type convention.
     """
+    txt_type = "input_text" if response_api else "text"
     return {
-        "type": "text",
+        "type": txt_type,
         "text": (
-            f"[video omitted from model context: local file is "
-            f"{size} bytes, exceeds inline limit of "
-            f"{MAX_INLINE_MEDIA_BYTES} bytes]"
+            "[video omitted from model context: "
+            f"local file is {size} bytes, exceeds "
+            f"inline limit of {MAX_INLINE_MEDIA_BYTES}"
+            " bytes]"
         ),
     }
 
@@ -324,43 +412,60 @@ def _format_anthropic_video_data_block(block: Any) -> dict | None:
     return None
 
 
-def _format_openai_video_block(video_block: dict) -> dict:
+def _format_openai_video_block(
+    video_block: dict,
+    response_api: bool = False,
+) -> dict:
     """Format a video block for OpenAI-compatible API.
 
     Local files are converted to base64 data URLs; web URLs are
     passed through directly.
 
+    When ``response_api`` is True the output uses the
+    ``input_video`` content type adopted by Volcengine Ark
+    and other providers that extend the OpenAI Responses API
+    with native video support.  Official OpenAI and DashScope
+    Responses APIs do **not** support video; callers should
+    fall back gracefully (the react-agent already retries
+    without media on 400 errors).
+
     Args:
-        video_block (`dict`):
-            The video block to format.
+        video_block: The video block to format.
+        response_api: When True, emit the Responses API
+            ``input_video`` shape instead of the Chat
+            Completions ``video_url`` shape.
 
     Returns:
-        `dict`:
-            ``{"type": "video_url", "video_url": {"url": ...}}``.
+        Wire-format dict for the provider.
 
     Raises:
-        `ValueError`:
+        ModelFormatterError:
             If the source type or video format is not supported.
     """
     source = video_block["source"]
     if source["type"] == "base64":
         media_type = source["media_type"]
-        # base64 length -> approximate raw byte count.
         size = len(source.get("data") or "") * 3 // 4
         if size > MAX_INLINE_MEDIA_BYTES:
-            return _video_oversize_placeholder(size)
+            return _video_oversize_placeholder(
+                size,
+                response_api=response_api,
+            )
         url = f"data:{media_type};base64,{source['data']}"
     elif source["type"] == "url":
         raw_url = _file_url_to_path(source["url"])
-        if os.path.exists(raw_url) and os.path.isfile(raw_url):
-            # Cap oversized local files before reading/encoding the whole
-            # thing into the request body (see ``capping_formatter``).
+        if os.path.exists(raw_url) and os.path.isfile(
+            raw_url,
+        ):
             try:
                 size = os.path.getsize(raw_url)
             except OSError:
                 size = 0
             if size > MAX_INLINE_MEDIA_BYTES:
-                return _video_oversize_placeholder(size)
+                return _video_oversize_placeholder(
+                    size,
+                    response_api=response_api,
+                )
             ext = os.path.splitext(raw_url)[1].lower()
             media_type = _SUPPORTED_VIDEO_EXTENSIONS.get(ext)
             if not media_type:
@@ -379,8 +484,9 @@ def _format_openai_video_block(video_block: dict) -> dict:
             else:
                 raise ModelFormatterError(
                     message=(
-                        f"Invalid video URL: {source['url']}. "
-                        "It should be a local file or a web URL."
+                        f"Invalid video URL: "
+                        f"{source['url']}. It should be"
+                        " a local file or a web URL."
                     ),
                 )
     else:
@@ -388,6 +494,8 @@ def _format_openai_video_block(video_block: dict) -> dict:
             message=f"Unsupported video source type: {source['type']}",
         )
 
+    if response_api:
+        return {"type": "input_video", "video_url": url}
     return {
         "type": "video_url",
         "video_url": {"url": url},
@@ -397,10 +505,22 @@ def _format_openai_video_block(video_block: dict) -> dict:
 def _replace_video_placeholders(
     messages: list[dict],
     video_subs: dict[str, dict],
+    *,
+    response_api: bool = False,
 ) -> None:
     """Replace video placeholder text blocks with formatted
-    video blocks in OpenAI-formatted messages."""
+    video blocks in OpenAI-formatted messages.
+
+    Only ``user``, ``tool``, and ``system`` messages are
+    processed; ``assistant`` messages keep placeholders
+    as-is because ``input_video`` / ``video_url`` blocks
+    are not valid in assistant content for most providers.
+    """
+    _TEXT_TYPES = ("text", "input_text")
+    _REPLACEABLE_ROLES = ("user", "tool", "system")
     for fmt_msg in messages:
+        if fmt_msg.get("role") not in _REPLACEABLE_ROLES:
+            continue
         content = fmt_msg.get("content")
         if not isinstance(content, list):
             continue
@@ -408,12 +528,13 @@ def _replace_video_placeholders(
         for item in content:
             if (
                 isinstance(item, dict)
-                and item.get("type") == "text"
+                and item.get("type") in _TEXT_TYPES
                 and item.get("text") in video_subs
             ):
                 new_content.append(
                     _format_openai_video_block(
                         video_subs[item["text"]],
+                        response_api=response_api,
                     ),
                 )
             else:
@@ -453,12 +574,17 @@ def _substitute_video_blocks(
 ) -> dict[str, dict]:
     """Replace video blocks in msgs with text placeholders.
 
-    Returns a mapping from placeholder text to the original video
-    block so they can be restored later.  Handles both dict blocks
-    (1.x) and Pydantic DataBlock objects (2.0).
+    Returns a mapping from placeholder text to the original
+    video block so they can be restored later.  Handles both
+    dict blocks (1.x) and Pydantic DataBlock objects (2.0).
+
+    Assistant messages are skipped because video blocks are
+    not valid in assistant content for most providers.
     """
     video_subs: dict[str, dict] = {}
     for msg in msgs:
+        if getattr(msg, "role", "") == "assistant":
+            continue
         if not isinstance(msg.content, list):
             continue
         for i, blk in enumerate(msg.content):
@@ -548,6 +674,8 @@ def _video_dedup_key(url: str) -> str:
 def _promote_tool_result_videos(
     msgs: list,
     messages: list[dict],
+    *,
+    response_api: bool = False,
 ) -> list[dict]:
     """Inject promoted video user messages after tool result messages.
 
@@ -620,9 +748,10 @@ def _promote_tool_result_videos(
         if not isinstance(tcid, str) or tcid not in promotions:
             continue
         tool_name, videos = promotions[tcid]
+        txt_type = "input_text" if response_api else "text"
         promoted: list[dict] = [
             {
-                "type": "text",
+                "type": txt_type,
                 "text": "<system-info>The following are "
                 "the video contents from the tool "
                 f"result of '{tool_name}':",
@@ -651,15 +780,21 @@ def _promote_tool_result_videos(
             seen_keys.add(key)
             promoted.append(
                 {
-                    "type": "text",
+                    "type": txt_type,
                     "text": f"\n- The video from '{url}': ",
                 },
             )
             promoted.append(
-                _format_openai_video_block(vid_block),
+                _format_openai_video_block(
+                    vid_block,
+                    response_api=response_api,
+                ),
             )
         promoted.append(
-            {"type": "text", "text": "</system-info>"},
+            {
+                "type": txt_type,
+                "text": "</system-info>",
+            },
         )
         new_messages.append(
             {"role": "user", "content": promoted},
@@ -1145,6 +1280,7 @@ async def _prefetch_anthropic_url_images(msgs: list) -> None:
 # pylint: disable-next=too-many-statements
 def _create_file_block_support_formatter(
     base_formatter_class: Type[FormatterBase],
+    provider_id: str | None = None,
 ) -> Type[FormatterBase]:
     """Create a formatter class with file block support.
 
@@ -1152,7 +1288,10 @@ def _create_file_block_support_formatter(
     in tool results, which are not natively supported by AgentScope.
 
     Args:
-        base_formatter_class: Base formatter class to extend
+        base_formatter_class: Base formatter class to extend.
+        provider_id: Provider owning the formatter. Provider-specific
+            tool-call metadata is relayed only when this matches the
+            provider that originally emitted it.
 
     Returns:
         Enhanced formatter class with file block support
@@ -1204,7 +1343,9 @@ def _create_file_block_support_formatter(
             source = getattr(block, "source", None)
             media_type = getattr(source, "media_type", "") or ""
 
-            seen: set[str] = getattr(self, "_seen_media_keys", None) or set()
+            seen: set[tuple[str, str, str]] = (
+                getattr(self, "_seen_media_keys", None) or set()
+            )
             self._seen_media_keys = seen
             key = _anthropic_media_dedup_key(source) if source else None
             if key is not None:
@@ -1229,6 +1370,10 @@ def _create_file_block_support_formatter(
             reasoning_content relay, and provider-specific fixups.
             """
 
+            # A formatter failure must not leave media evidence from a
+            # previous request behind for the capability fallback layer.
+            self._qwenpaw_last_wire_media_count = 0
+
             # Per-wire-request dedup scope — second occurrence of the
             # same media source becomes a text placeholder.  Reset on
             # every call so state never leaks across requests.
@@ -1252,10 +1397,17 @@ def _create_file_block_support_formatter(
             )
 
             has_reasoning = False
-            extra_contents: dict[str, Any] = {}
+            # Tool-call IDs are required to be unique within one assistant
+            # response. A deque still preserves FIFO order when historical
+            # messages from separate turns happen to reuse the same ID.
+            extra_contents: dict[str, deque[Any]] = defaultdict(deque)
             for msg in normalized_msgs:
                 if msg.role != "assistant":
                     continue
+                persisted_extras = tool_call_extras_for_provider(
+                    msg,
+                    provider_id,
+                )
                 for block in msg.content or []:
                     if _battr(block, "type") == "thinking":
                         thinking = _battr(block, "thinking", "")
@@ -1265,9 +1417,13 @@ def _create_file_block_support_formatter(
                     btype = _battr(block, "type")
                     if btype in ("tool_use", "tool_call"):
                         ec = _battr(block, "extra_content")
+                        if ec is None:
+                            ec = persisted_extras.get(
+                                _battr(block, "id", ""),
+                            )
                         if ec is not None:
                             bid = _battr(block, "id", "")
-                            extra_contents[bid] = ec
+                            extra_contents[bid].append(ec)
 
             # Convert file:// URLs to paths for all media blocks,
             # and replace deleted local files with text placeholders.
@@ -1298,7 +1454,11 @@ def _create_file_block_support_formatter(
             messages = await super().format(normalized_msgs)
 
             if video_subs:
-                _replace_video_placeholders(messages, video_subs)
+                _replace_video_placeholders(
+                    messages,
+                    video_subs,
+                    response_api=_is_response_formatter,
+                )
                 _restore_video_blocks(normalized_msgs, video_subs)
 
             if _needs_video and getattr(
@@ -1309,27 +1469,46 @@ def _create_file_block_support_formatter(
                 messages = _promote_tool_result_videos(
                     normalized_msgs,
                     messages,
+                    response_api=_is_response_formatter,
                 )
 
             messages = _reorder_tool_and_promoted_messages(messages)
             _fix_image_mime_types(messages)
 
-            if extra_contents and _is_gemini_formatter:
+            # ``extra_content`` is an OpenAI-chat wire extension. Persisted
+            # values entered ``extra_contents`` only when ``provider_id``
+            # matched their origin, so other compatible providers never see
+            # the field merely because they share this formatter family.
+            if extra_contents and issubclass(
+                base_formatter_class,
+                OpenAIChatFormatter,
+            ):
                 for message in messages:
                     for tc in message.get("tool_calls", []):
-                        ec = extra_contents.get(tc.get("id"))
-                        if ec:
+                        queued = extra_contents.get(tc.get("id"))
+                        if queued:
+                            ec = queued.popleft()
                             tc["extra_content"] = ec
 
+            relay_reasoning = getattr(
+                self,
+                "relay_reasoning_content",
+                True,
+            )
+            require_reasoning = getattr(
+                self,
+                "_qwenpaw_require_reasoning_content",
+                False,
+            )
+            should_inject_reasoning = has_reasoning or require_reasoning
+            formatter_supports_reasoning = (
+                not is_anthropic_formatter and not _is_response_formatter
+            )
+            should_relay_reasoning = relay_reasoning or require_reasoning
             if (
-                has_reasoning
-                and not is_anthropic_formatter
-                and not _is_response_formatter
-                and getattr(
-                    self,
-                    "relay_reasoning_content",
-                    True,
-                )
+                should_inject_reasoning
+                and formatter_supports_reasoning
+                and should_relay_reasoning
             ):
                 aligned_reasoning = []
                 for m in (
@@ -1350,13 +1529,18 @@ def _create_file_block_support_formatter(
                     logger.warning(
                         "Assistant message count mismatch after formatting "
                         "(%d expected survivors, %d actual). "
-                        "Skipping reasoning_content injection for this turn. "
+                        "%s reasoning_content injection for this turn. "
                         "A block type may be dropped by the base formatter "
                         "without being handled by "
                         "_is_block_dropped_by_formatter, "
                         "or a new split pattern needs to be predicted.",
                         len(aligned_reasoning),
                         len(out_assistant),
+                        (
+                            "Falling back to placeholder"
+                            if require_reasoning
+                            else "Skipping"
+                        ),
                     )
                     if logger.isEnabledFor(logging.DEBUG):
                         for _i, m in enumerate(
@@ -1374,12 +1558,25 @@ def _create_file_block_support_formatter(
                                 _i,
                                 types,
                             )
+                    if require_reasoning:
+                        # Positional reasoning is unsafe when source and wire
+                        # counts differ.  A provider that already rejected the
+                        # request still needs the field, so use placeholders
+                        # without mutating the original AgentScope messages.
+                        for out_msg in out_assistant:
+                            out_msg.setdefault("reasoning_content", " ")
                 else:
                     for i, out_msg in enumerate(out_assistant):
-                        if aligned_reasoning[i]:
+                        if relay_reasoning and aligned_reasoning[i]:
                             out_msg["reasoning_content"] = aligned_reasoning[i]
+                        elif require_reasoning:
+                            out_msg.setdefault("reasoning_content", " ")
 
-            return _strip_top_level_message_name(messages)
+            wire_messages = _strip_top_level_message_name(messages)
+            self._qwenpaw_last_wire_media_count = _count_wire_media_blocks(
+                wire_messages,
+            )
+            return wire_messages
 
         def convert_tool_result_to_string(
             self,
@@ -1389,16 +1586,18 @@ def _create_file_block_support_formatter(
             if isinstance(output, str):
                 return output, []
 
-            # Try parent class method first
             try:
-                return super().convert_tool_result_to_string(output)
-            except ValueError as e:
-                if "Unsupported block type: file" not in str(e):
+                text, promoted = super().convert_tool_result_to_string(output)
+                return _stabilize_promoted_tool_result_media_identifiers(
+                    text,
+                    promoted,
+                )
+            except ValueError as exc:
+                if "Unsupported block type: file" not in str(exc):
                     raise ModelFormatterError(
-                        message=str(e),
-                    ) from e
+                        message=str(exc),
+                    ) from exc
 
-                # Handle output containing file blocks
                 textual_output = []
                 multimodal_data = []
 
@@ -1409,7 +1608,7 @@ def _create_file_block_support_formatter(
                                 f"Invalid block: {block}, "
                                 "expected a dict with 'type' key"
                             ),
-                        ) from e
+                        ) from exc
 
                     if block["type"] == "file":
                         file_path = block.get("path", "") or block.get(
@@ -1424,11 +1623,9 @@ def _create_file_block_support_formatter(
                         )
                         multimodal_data.append((file_path, block))
                     else:
-                        # Delegate other block types to parent class
-                        (
-                            text,
-                            data,
-                        ) = super().convert_tool_result_to_string([block])
+                        text, data = super().convert_tool_result_to_string(
+                            [block],
+                        )
                         textual_output.append(text)
                         multimodal_data.extend(data)
 
@@ -1504,6 +1701,22 @@ def _resolve_model_slot_override(model_slot_override: Any):
     return slot
 
 
+def _bind_provider_id_to_model(
+    model: ChatModelBase,
+    provider_id: str,
+) -> str:
+    """Bind the provider identity resolved by ``ProviderManager``."""
+    bind_provider_id = getattr(model, "bind_qwenpaw_provider_id", None)
+    if callable(bind_provider_id):
+        bind_provider_id(provider_id)
+    return provider_id
+
+
+def _resolved_provider_id(provider: Any, configured_provider_id: str) -> str:
+    """Return the canonical ID exposed by a resolved provider instance."""
+    return str(getattr(provider, "id", "") or configured_provider_id)
+
+
 def create_model_and_formatter(
     agent_id: Optional[str] = None,
     model_slot_override: Any = None,
@@ -1522,7 +1735,6 @@ def create_model_and_formatter(
             its schema, or a string of the form ``"<provider_id>:<model>"``.
             The model name itself may contain ``:`` (e.g. version tags);
             only the first ``:`` is treated as the separator.
-
     Returns:
         Tuple of (model_instance, formatter_instance)
 
@@ -1587,7 +1799,7 @@ def create_model_and_formatter(
             )
 
         model = provider.get_chat_model_instance(model_slot.model)
-        provider_id = model_slot.provider_id
+        provider_id = _resolved_provider_id(provider, model_slot.provider_id)
     else:
         # Fallback to global active model
         model = ProviderManager.get_active_chat_model()
@@ -1600,13 +1812,27 @@ def create_model_and_formatter(
                     "or set an agent-specific model."
                 ),
             )
-        provider_id = global_model.provider_id
+        provider_id = _resolved_provider_id(
+            ProviderManager.get_instance().get_provider(
+                global_model.provider_id,
+            ),
+            global_model.provider_id,
+        )
+
+    provider_id = _bind_provider_id_to_model(model, provider_id)
 
     # Create the formatter based on the model's native one.  In 2.0 every
     # ``ChatModelBase`` carries its own ``self.formatter`` (set by its
     # ``__init__``), so we just wrap that one with file-block support
     # instead of class-resolving via a brittle map.
-    formatter = _create_formatter_instance(model)
+    formatter = _create_formatter_instance(model, provider_id=provider_id)
+    # Keep the provider model and the separately returned formatter on the
+    # same instance.  AgentScope formats ``Msg`` objects through
+    # ``model.formatter`` inside every API call, while QwenPaw's retry layer
+    # toggles request-time fallback flags on that same formatter.  Binding it
+    # here makes the contract hold for every factory caller, including those
+    # that intentionally ignore the second return value.
+    model.formatter = formatter
 
     # agentscope 2.0 ChatModelBase has its own retry loop
     # (model/_base.py:162: ``for attempt in range(self.max_retries + 1)``)
@@ -1723,6 +1949,7 @@ def _wrap_refusal_fallback(
 
 def _create_formatter_instance(
     model: ChatModelBase,
+    provider_id: str | None = None,
 ) -> FormatterBase:
     """Wrap the model's native formatter with file-block support.
 
@@ -1756,6 +1983,7 @@ def _create_formatter_instance(
     base_formatter_class = type(base_formatter)
     formatter_class = _create_file_block_support_formatter(
         base_formatter_class,
+        provider_id=provider_id,
     )
     # Carry over all Pydantic field values (max_bytes,
     # relay_reasoning_content, etc.) from the provider-constructed

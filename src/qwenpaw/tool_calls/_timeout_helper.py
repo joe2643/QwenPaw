@@ -10,36 +10,86 @@ from ._ctxvars import get_call_context
 
 logger = logging.getLogger(__name__)
 
+# Foreground offload window as a fraction of the resolved tool timeout so
+# tools that arm kill_deadline to the same timeout still get a background
+# phase (kill must remain strictly later than offload).
+OFFLOAD_TIMEOUT_RATIO = 0.5
+
+# After offload, ensure at least this much kill budget remains.
+MIN_BACKGROUND_WINDOW_SECS = 30.0
+
+# When ToolCallContext owns the hard kill, sandbox/HTTP layers use this
+# large ceiling so ``extend_kill_deadline`` is not defeated by a frozen
+# copy of the original timeout. Coordinator cancel remains the real stop.
+# Tools that use this ceiling (shell / chat_with_agent) must also register
+# the same value as ``max_internal_timeout_secs`` so the deadline API cannot
+# accept ``no_deadline`` or extends past what the executor will honor.
+COORDINATOR_OWNED_EXEC_TIMEOUT_SECS = 24 * 3600
+
+
+def arm_kill_deadline(
+    ctx: Any,
+    secs: float,
+    *,
+    only_if_unset: bool = True,
+) -> bool:
+    """Arm ``kill_deadline`` and keep offload strictly earlier when needed.
+
+    When the tool's hard timeout is shorter than the coordinator offload
+    window, pull ``offload_deadline`` back to ``secs * OFFLOAD_TIMEOUT_RATIO``
+    so kill cannot win before automatic offload — without exceeding the
+    user-provided hard limit.
+
+    Returns True when a kill deadline was written (or already present when
+    *only_if_unset* is True).
+    """
+    if only_if_unset and ctx.kill_deadline is not None:
+        return True
+    if secs is None or secs < 0:
+        return False
+
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    desired_kill = now + secs
+    ctx.kill_deadline = desired_kill
+    if (
+        ctx.offload_deadline is not None
+        and ctx.offload_deadline >= desired_kill
+    ):
+        pulled = now + max(0.0, secs * OFFLOAD_TIMEOUT_RATIO)
+        if pulled >= desired_kill and secs > 0:
+            pulled = desired_kill - min(0.001, secs / 2.0)
+        ctx.offload_deadline = pulled
+        logger.debug(
+            "Pulled offload_deadline before kill (%.1fs) for %s",
+            secs,
+            getattr(ctx, "tool_name", "?"),
+        )
+    ctx.deadline_changed_event.set()
+    logger.debug(
+        "kill_deadline set to %.1fs for %s",
+        secs,
+        getattr(ctx, "tool_name", "?"),
+    )
+    return True
+
 
 async def cancellable_wait(
     coro_or_task: Any,
     *,
     fallback_secs: float | None = None,
+    as_kill_deadline: bool = False,
 ) -> Any:
     """Run a coroutine until completion or ctx.cancel_event fires.
 
-    Replaces ``asyncio.wait_for(coro, timeout=X)`` in built-in tools.
+    When *as_kill_deadline* is True AND a ToolCallContext exists,
+    *fallback_secs* is registered as ``ctx.kill_deadline`` — the
+    Coordinator will enforce it across foreground and background phases,
+    and it can be extended at runtime via ``extend_kill_deadline()``.
 
-    With a manager-injected ctx: waits on (coro, ctx.cancel_event);
-    manager's monitor loop watches ctx.deadline and sets cancel_event
-    when it elapses. Runtime /extend-deadline pushes deadline forward.
-
-    Without a ctx (SDK direct call / unit test): degrades to plain
-    ``asyncio.wait_for(coro, timeout=fallback_secs)``.
-
-    ``fallback_secs`` applies in **both** cases.  It used to be honoured
-    only on the no-ctx path, which left the ctx path with no time limit
-    at all — and the manager-side enforcement it delegated to has been
-    disabled since #6058 (``_handle_deadline_reached`` is commented out
-    in ``_coordinator.py``, so ``deadline_reached`` merely clears the
-    deadline and never sets ``cancel_event``).  Between the two, every
-    caller's timeout was dead: a shell command whose detached grandchild
-    held the stdout pipe blocked forever with ``shell_command_timeout``
-    silently doing nothing (seen 2026-08-17 launching Chromium).
-
-    An operator pushing ``ctx.deadline`` further out via
-    ``/extend-deadline`` still wins — that is an explicit request for
-    more time, so the budget restarts rather than expiring.
+    When *as_kill_deadline* is False (default), *fallback_secs* is only
+    used as a plain asyncio timeout when no ToolCallContext exists
+    (SDK direct call / unit test).
     """
     ctx = get_call_context()
 
@@ -47,6 +97,9 @@ async def cancellable_wait(
         if fallback_secs is None:
             return await coro_or_task
         return await asyncio.wait_for(coro_or_task, timeout=fallback_secs)
+
+    if as_kill_deadline and fallback_secs is not None:
+        arm_kill_deadline(ctx, fallback_secs)
 
     task = (
         coro_or_task
@@ -56,51 +109,22 @@ async def cancellable_wait(
     cancel_waiter = asyncio.create_task(ctx.cancel_event.wait())
 
     try:
-        while True:
-            deadline_before = ctx.deadline
-            # timeout=None keeps the original wait-forever behaviour for
-            # callers that pass no budget.
-            done, _pending = await asyncio.wait(
-                {task, cancel_waiter},
-                timeout=fallback_secs,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
+        done, _pending = await asyncio.wait(
+            {task, cancel_waiter},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
 
-            if cancel_waiter in done:
-                task.cancel()
-                try:
-                    await task
-                except (asyncio.CancelledError, Exception):
-                    pass
-                raise asyncio.CancelledError(
-                    f"tool cancelled by manager (reason={ctx.cancel_reason})",
-                )
-
-            if task in done:
-                return task.result()
-
-            # Budget elapsed.  Only a deadline moved *further out* while
-            # we waited counts as "give it more time"; the coordinator
-            # nulling an elapsed deadline must not read as an extension.
-            if ctx.deadline is not None and (
-                deadline_before is None or ctx.deadline > deadline_before
-            ):
-                logger.debug(
-                    "cancellable_wait: deadline extended for tool=%s, "
-                    "restarting %.1fs budget",
-                    ctx.tool_name,
-                    fallback_secs,
-                )
-                continue
-
+        if cancel_waiter in done:
             task.cancel()
             try:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
-            raise asyncio.TimeoutError(
-                f"tool exceeded {fallback_secs}s (tool={ctx.tool_name})",
+            raise asyncio.CancelledError(
+                f"tool cancelled by manager (reason={ctx.cancel_reason})",
             )
+
+        return task.result()
     finally:
         if not cancel_waiter.done():
             cancel_waiter.cancel()
@@ -124,7 +148,7 @@ def effective_timeout(
     ctx = get_call_context()
     if ctx is None:
         return default_secs
-    remaining = ctx.remaining()
-    if remaining is None:
+    if ctx.kill_deadline is None:
         return default_secs
+    remaining = max(0.0, ctx.kill_deadline - asyncio.get_running_loop().time())
     return max(0.0, min(remaining, default_secs * max_amplify))

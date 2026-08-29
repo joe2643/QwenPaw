@@ -7,11 +7,11 @@ Base Channel: bound to AgentRequest/AgentResponse, unified by process.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
 from abc import ABC
+from pathlib import Path
 from typing import (
     Optional,
     Dict,
@@ -87,14 +87,6 @@ class BaseChannel(ABC):
 
     # If True, manager creates a queue and consumer loop for this channel.
     uses_manager_queue: bool = True
-
-    # If True, replace_channel() stops the old channel BEFORE starting the
-    # new one to avoid resource conflicts (e.g. exclusive SQLite locks).
-    requires_sequential_restart: bool = False
-
-    # GoClaw-style default: private chats stay serial, group sessions may run
-    # a small bounded number of normal agent turns concurrently.
-    group_session_max_concurrent_runs: int = 3
 
     @classmethod
     def doctor_connectivity_notes(
@@ -198,93 +190,6 @@ class BaseChannel(ABC):
                 meta,
             )
         return getattr(payload, "session_id", "") or ""
-
-    def _extract_payload_meta(self, payload: Any) -> dict:
-        """Best-effort channel meta extraction from native or request payloads."""
-        if isinstance(payload, dict):
-            meta = payload.get("meta") or {}
-            return meta if isinstance(meta, dict) else {}
-        meta = getattr(payload, "channel_meta", None) or {}
-        return meta if isinstance(meta, dict) else {}
-
-    def is_group_payload(self, payload: Any) -> bool:
-        """Return True when payload belongs to a group/channel conversation."""
-        meta = self._extract_payload_meta(payload)
-        if isinstance(meta.get("is_group"), bool):
-            return bool(meta.get("is_group"))
-        if meta.get("is_dm") is True:
-            return False
-
-        chat_type = str(
-            meta.get("chat_type")
-            or meta.get("feishu_chat_type")
-            or meta.get("conversation_type")
-            or meta.get("room_type")
-            or "",
-        ).lower()
-        if chat_type in {"group", "supergroup", "channel"}:
-            return True
-        if chat_type in {"p2p", "dm", "direct", "private"}:
-            return False
-
-        session_id = ""
-        if isinstance(payload, dict):
-            session_id = str(payload.get("session_id") or "")
-        else:
-            session_id = str(getattr(payload, "session_id", "") or "")
-        return ":group:" in session_id or "_thread:" in session_id
-
-    def get_max_concurrent_runs(
-        self,
-        payload: Any,
-        *,
-        priority_level: int = 20,
-        query: str = "",
-    ) -> int:
-        """Bound same-session agent concurrency for this payload.
-
-        Only normal non-command group traffic is promoted. Control commands
-        keep the historical serial behavior. Private chats are also serial,
-        EXCEPT when ``same_session_mode == "steer"`` — there the unified
-        queue must allow concurrent workers so a sibling DM that arrives
-        mid-run can reach :meth:`_consume_with_tracker` and be injected via
-        ``enqueue_pending_input``.  With a single worker the consumer is
-        blocked inside the active run's ``_process_batch`` and the steer
-        opportunity is lost.  ``_consume_with_tracker`` still forces
-        ``start_max_concurrent=1`` in steer mode, so this only widens the
-        delivery path — it does not spawn parallel agent runs.
-        """
-        if priority_level < 20:
-            return 1
-        if (query or "").lstrip().startswith("/"):
-            return 1
-        promoted = max(1, int(self.group_session_max_concurrent_runs or 1))
-        if not self.is_group_payload(payload):
-            if self._get_same_session_mode() == "steer":
-                return promoted
-            return 1
-        return promoted
-
-    def set_payload_max_concurrent_runs(
-        self,
-        payload: Any,
-        max_concurrent_runs: int,
-    ) -> None:
-        """Attach scheduler concurrency metadata without changing user text."""
-        max_concurrent_runs = max(1, int(max_concurrent_runs or 1))
-        if isinstance(payload, dict):
-            payload["_copaw_max_concurrent_runs"] = max_concurrent_runs
-            return
-        try:
-            setattr(payload, "max_concurrent_runs", max_concurrent_runs)
-        except Exception:
-            pass
-
-    def get_payload_max_concurrent_runs(self, payload: Any) -> int:
-        """Read scheduler concurrency metadata, defaulting to serial."""
-        if isinstance(payload, dict):
-            return max(1, int(payload.get("_copaw_max_concurrent_runs") or 1))
-        return max(1, int(getattr(payload, "max_concurrent_runs", 1) or 1))
 
     def merge_native_items(self, items: List[Any]) -> Any:
         """
@@ -554,8 +459,6 @@ class BaseChannel(ABC):
 
     def _get_acl_store(self):
         """Get the AccessControlStore for this channel's workspace."""
-        from pathlib import Path
-
         workspace_dir = None
         if self._workspace is not None:
             workspace_dir = Path(self._workspace.workspace_dir)
@@ -616,78 +519,6 @@ class BaseChannel(ABC):
             )
             return "New Chat"
 
-    def _get_same_session_mode(self) -> str:
-        """Read ``same_session_mode`` from this workspace's agent config.
-
-        Defaults to ``"parallel"`` when the config is missing or the field
-        is unset. Used by :meth:`_consume_with_tracker` to decide whether
-        a sibling message should be steered into the active run instead
-        of spawning another bounded-parallel sibling run.
-        """
-        cfg = getattr(self._workspace, "config", None)
-        running = getattr(cfg, "running", None) if cfg else None
-        mode = getattr(running, "same_session_mode", "parallel")
-        return mode or "parallel"
-
-    @staticmethod
-    def _stash_chat_id(payload: Any, chat_id: str) -> None:
-        """Record the run's chat id on *payload* so the rebuilt request
-        carries it into ``request_context`` (see
-        ``AgentBuilder._build_request_context``).
-
-        Uses the dedicated ``_run_chat_id`` key, NOT ``chat_id``: several
-        channels store their own native destination in ``meta['chat_id']``
-        (Telegram's Bot API chat id, for one) and read it back on the
-        send path — clobbering it routed every reply to a nonexistent
-        chat.
-        """
-        if not chat_id:
-            return
-        try:
-            if isinstance(payload, dict):
-                meta = payload.get("meta")
-                if not isinstance(meta, dict):
-                    meta = {}
-                    payload["meta"] = meta
-                meta["_run_chat_id"] = chat_id
-                return
-            meta = getattr(payload, "channel_meta", None)
-            if isinstance(meta, dict):
-                meta["_run_chat_id"] = chat_id
-        except Exception:  # pragma: no cover - defensive
-            pass
-
-    @staticmethod
-    def _is_control_payload(request: "AgentRequest") -> bool:
-        """True when the payload is a control command like ``/stop``.
-
-        Control commands must never be steered: steering appends the
-        text to the *running* turn's input, so ``/stop`` sent while a
-        task is running gets swallowed as chat text — the command never
-        dispatches, nothing is cancelled, and the user gets no reply at
-        all.  Excluding them from the steer path lets them run as their
-        own (priority-0) turn, which is what makes them able to cancel
-        the run they were aimed at.
-        """
-        try:
-            from ...runtime.commands.control import is_control_command
-            from ...runtime.message_convert import _get_last_user_text
-
-            msgs = BaseChannel._payload_to_agentscope_msgs(request)
-            return is_control_command(_get_last_user_text(msgs))
-        except Exception:  # pragma: no cover - defensive
-            return False
-
-    @staticmethod
-    def _payload_to_agentscope_msgs(request: "AgentRequest") -> list:
-        """Convert ``request.input`` to AgentScope ``Msg`` objects for steer."""
-        from ...runtime.message_convert import _request_input_to_msgs
-
-        msgs = _request_input_to_msgs(getattr(request, "input", None) or [])
-        if msgs is None:
-            return []
-        return msgs if isinstance(msgs, list) else [msgs]
-
     async def _consume_with_tracker(
         self,
         request: "AgentRequest",
@@ -699,14 +530,6 @@ class BaseChannel(ABC):
         Message serialization is ensured by UnifiedQueueManager which queues
         messages per (channel, session, priority).
 
-        When ``same_session_mode == "steer"`` on the agent config, a sibling
-        message arriving while a run is already active for this chat is
-        injected into that run via :meth:`TaskTracker.enqueue_pending_input`
-        instead of spawning a parallel child run. The active run's reasoning
-        loop drains the steer at its next ``_reasoning`` boundary. This makes
-        group conversations land all participants' messages into one shared
-        agent turn, matching openclaw's pi-embedded steer semantic.
-
         Args:
             request: AgentRequest
             payload: Original payload
@@ -714,11 +537,6 @@ class BaseChannel(ABC):
         session_id = getattr(request, "session_id", "") or ""
         user_id = getattr(request, "user_id", "") or ""
         channel_id = getattr(request, "channel", self.channel)
-        max_concurrent_runs = self.get_payload_max_concurrent_runs(payload)
-        try:
-            setattr(request, "max_concurrent_runs", max_concurrent_runs)
-        except Exception:
-            pass
 
         chat = await self._workspace.chat_manager.get_or_create_chat(
             session_id,
@@ -732,14 +550,6 @@ class BaseChannel(ABC):
             f"session={session_id[:30]}",
         )
 
-        # Carry the real chat id into the run so the agent's steer drain
-        # uses the exact key enqueue_pending_input was called with.
-        # Resolving it again agent-side (session + user_id lookup) can
-        # land on a different chat of the same session, and the queued
-        # steer input is then never drained — it dies with the run
-        # ("N pending input(s) never drained before run end").
-        self._stash_chat_id(payload, chat.id)
-
         # Refresh updated_at so the session list surfaces this chat as the
         # latest activity (issue #6131). get_or_create_chat returns an
         # existing chat unchanged, so without this the timestamp stays stale.
@@ -752,119 +562,32 @@ class BaseChannel(ABC):
                 exc_info=True,
             )
 
-        # NOTE: no ``attach_or_start`` here. Upstream calls it at this point,
-        # but the steer race-recovery loop below owns that call so it can pass
-        # ``max_concurrent_runs`` — starting a run here first would spawn it
-        # with the default concurrency and defeat steer's serial contract.
-        same_session_mode = self._get_same_session_mode()
-        pending_msgs: list = []
-        if same_session_mode == "steer" and not self._is_control_payload(
-            request,
-        ):
-            try:
-                pending_msgs = self._payload_to_agentscope_msgs(request)
-            except Exception as e:
-                logger.warning(
-                    "steer: failed to convert payload to msgs (%s); "
-                    "falling back to attach_or_start",
-                    e,
-                )
-                pending_msgs = []
-
-        # Steer/attach race-recovery loop: if we lose the race between
-        # ``enqueue_pending_input`` (returns None when no active run) and
-        # ``attach_or_start`` (returns is_new=False when a sibling started
-        # one), bounded-retry instead of silently dropping the message.
-        # Two iterations cover one race transition; a third would imply
-        # repeated race losses, which should not happen under normal load.
-        for attempt in range(3):
-            if same_session_mode == "steer" and pending_msgs:
-                steer_queue = (
-                    await self._workspace.task_tracker.enqueue_pending_input(
-                        chat.id,
-                        pending_msgs,
-                    )
-                )
-                if steer_queue is not None:
-                    # Push channels do not consume the SSE stream returned
-                    # here — the original ``is_new=True`` consumer drives
-                    # the response back to the channel. Detach immediately
-                    # so the unused queue does not accumulate buffered SSE
-                    # events for the lifetime of the run.
-                    await self._workspace.task_tracker.detach_subscriber(
-                        chat.id,
-                        steer_queue,
-                    )
-                    log_kind = (
-                        "race-recovered inject" if attempt > 0
-                        else "injected into active run"
-                    )
-                    logger.info(
-                        f"steer: {log_kind} "
-                        f"chat_id={chat.id} session={session_id[:30]} "
-                        f"msgs={len(pending_msgs)} attempt={attempt}",
-                    )
-                    return
-                # No active run — try to start one. Force
-                # ``max_concurrent_runs=1`` so subsequent siblings will
-                # steer rather than spawn a parallel child.
-                start_max_concurrent = 1
-            elif same_session_mode == "steer":
-                # Steer is the configured mode but ``pending_msgs`` is
-                # empty (payload conversion failed or yielded nothing).
-                # Even without a steer payload to inject, the SAME-CHAT
-                # contract still says "never spawn a parallel child for
-                # this chat" — force serial here too. Otherwise a steer
-                # workspace would start bounded-parallel runs for every
-                # malformed payload, defeating the mode.
-                start_max_concurrent = 1
-            else:
-                start_max_concurrent = max_concurrent_runs
-
-            queue, is_new = await self._workspace.task_tracker.attach_or_start(
-                chat.id,
-                payload,
-                self._stream_with_tracker,
-                max_concurrent_runs=start_max_concurrent,
-            )
-
-            if is_new:
-                try:
-                    async for _ in (
-                        self._workspace.task_tracker.stream_from_queue(
-                            queue,
-                            chat.id,
-                        )
-                    ):
-                        pass
-                except asyncio.CancelledError:
-                    logger.info(
-                        f"Task cancelled: chat_id={chat.id} "
-                        f"session={session_id[:30]}",
-                    )
-                    raise
-                return
-
-            # is_new=False: a sibling won the race. In steer mode, loop
-            # to retry the inject. In non-steer mode, fall through to
-            # the warning below — UnifiedQueueManager should serialize
-            # so this is a real anomaly.
-            if same_session_mode != "steer" or not pending_msgs:
-                break
-            # Detach the unused queue from the sibling run before retrying.
-            try:
-                await self._workspace.task_tracker.detach_subscriber(
-                    chat.id,
-                    queue,
-                )
-            except Exception:  # pragma: no cover - best-effort cleanup
-                pass
-
-        logger.warning(
-            f"Message ignored (task already running): "
-            f"chat_id={chat.id} session={session_id[:30]}. "
-            f"This should not happen with UnifiedQueueManager.",
+        queue, is_new = await self._workspace.task_tracker.attach_or_start(
+            chat.id,
+            payload,
+            self._stream_with_tracker,
+            owner=self._workspace,
         )
+
+        if is_new:
+            try:
+                async for _ in self._workspace.task_tracker.stream_from_queue(
+                    queue,
+                    chat.id,
+                ):
+                    pass
+            except asyncio.CancelledError:
+                logger.info(
+                    f"Task cancelled: chat_id={chat.id} "
+                    f"session={session_id[:30]}",
+                )
+                raise
+        else:
+            logger.warning(
+                f"Message ignored (task already running): "
+                f"chat_id={chat.id} session={session_id[:30]}. "
+                f"This should not happen with UnifiedQueueManager.",
+            )
 
     _STREAMABLE_TYPES = {"reasoning", "message"}
     _STREAM_DELTA_MIN_INTERVAL_S: float = 0.0
@@ -1069,6 +792,9 @@ class BaseChannel(ABC):
 
         # Fire-and-forget flush
         flush_meta["last_ts"] = now
+        from qwenpaw.agents.context.scroll.serialize import strip_headline
+
+        display_text = strip_headline(streaming_buffers[stream_type]) or ""
         flush_meta["task"] = asyncio.create_task(
             self._safe_streaming_delta(
                 request,
@@ -1076,7 +802,7 @@ class BaseChannel(ABC):
                 event,
                 send_meta,
                 stream_type,
-                streaming_buffers[stream_type],
+                display_text,
             ),
         )
         return True
@@ -1130,6 +856,9 @@ class BaseChannel(ABC):
 
             buf = streaming_buffers.pop(stream_type, "")
             accumulated = self._extract_text_from_event(event) or buf
+            from qwenpaw.agents.context.scroll.serialize import strip_headline
+
+            accumulated = strip_headline(accumulated) or ""
             await self.on_streaming_end(
                 request,
                 to_handle,
@@ -1164,11 +893,6 @@ class BaseChannel(ABC):
         """
         request = self._payload_to_request(payload)
         request.channel_instance = self
-        max_concurrent_runs = self.get_payload_max_concurrent_runs(payload)
-        try:
-            setattr(request, "max_concurrent_runs", max_concurrent_runs)
-        except Exception:
-            pass
 
         if isinstance(payload, dict):
             send_meta = dict(payload.get("meta") or {})
@@ -1195,60 +919,35 @@ class BaseChannel(ABC):
         process_iterator = None
         msg_id_to_stream_type: Dict[str, str] = {}
         streaming_buffers: Dict[str, str] = {}
+        headline_stream_states: dict[str, Any] = {}
         try:
             process_iterator = self._process(request)
-            # Codex OAuth (gpt-5.x) intersperses scratch-style
-            # preamble text between tool calls.  The agentscope
-            # runtime adapter emits each as a ``MESSAGE`` event
-            # immediately followed by a ``PLUGIN_CALL`` event in
-            # the same agent turn.  We can't tell preamble from
-            # final reply by content alone — but we can tell by
-            # what comes next: if a ``PLUGIN_CALL`` lands before
-            # the next ``MESSAGE`` / ``response``, the buffered
-            # text is preamble and gets dropped.  Otherwise it
-            # gets flushed as a normal channel send.
-            #
-            # Only enabled for codex-oauth agents: Claude / Qwen
-            # preambles ("I'll fetch that") are intentional and
-            # users want them.
-            from ..agent_context import get_current_agent_id
-            from ...config.config import load_agent_config
-
-            try:
-                agent_id = get_current_agent_id()
-                agent_cfg = load_agent_config(agent_id) if agent_id else None
-                active = (
-                    getattr(agent_cfg, "active_model", None)
-                    if agent_cfg
-                    else None
-                )
-                provider = (getattr(active, "provider_id", "") or "").lower()
-                buffer_preamble = provider == "codex-oauth"
-            except Exception:
-                buffer_preamble = False
-
-            pending_message_send: Optional[tuple] = None  # (event, meta)
-
-            async def _flush_pending():
-                nonlocal pending_message_send
-                if pending_message_send is not None:
-                    pend_event, pend_meta = pending_message_send
-                    pending_message_send = None
-                    await self.on_event_message_completed(
-                        request,
-                        to_handle,
-                        pend_event,
-                        pend_meta,
-                    )
-
             async for event in process_iterator:
-                data = self._serialize_event_for_sse(event)
-
-                yield f"data: {data}\n\n"
-
                 obj = getattr(event, "object", None)
                 status = getattr(event, "status", None)
-                msg_type = getattr(event, "type", "")
+                if obj == "message" and status == RunStatus.Completed:
+                    msg_id = str(
+                        getattr(event, "msg_id", "")
+                        or getattr(event, "id", "")
+                        or "",
+                    )
+                    for pending_data in self._flush_headline_stream_states(
+                        headline_stream_states,
+                        msg_id=msg_id,
+                    ):
+                        yield f"data: {pending_data}\n\n"
+                elif obj == "response" and status == RunStatus.Completed:
+                    for pending_data in self._flush_headline_stream_states(
+                        headline_stream_states,
+                    ):
+                        yield f"data: {pending_data}\n\n"
+
+                data = self._serialize_event_for_sse(
+                    event,
+                    headline_stream_states,
+                )
+
+                yield f"data: {data}\n\n"
 
                 # --- streaming path ---
                 handled_by_streaming = False
@@ -1274,59 +973,21 @@ class BaseChannel(ABC):
                     ):
                         continue
                 if obj == "message" and status == RunStatus.Completed:
-                    # MESSAGE.REASONING is always suppressed (see
-                    # comment above) — Console UI sees it via SSE.
-                    if msg_type == MessageType.REASONING:
-                        # If we had a pending MESSAGE, the model
-                        # interleaved a reasoning block — flush
-                        # the pending text before continuing.
-                        await _flush_pending()
-                        continue
-                    if buffer_preamble:
-                        # Hold this MESSAGE until we see what
-                        # comes next.  If a tool call follows in
-                        # the same turn, this was preamble and
-                        # gets dropped.  Otherwise it flushes
-                        # below on the next MESSAGE / response.
-                        await _flush_pending()  # flush any prior
-                        pending_message_send = (event, send_meta)
-                    elif not handled_by_streaming:
-                        # Upstream's streaming dispatcher may have
-                        # already emitted this MESSAGE chunk-by-chunk;
-                        # don't re-send the completed event in that case.
+                    if not handled_by_streaming:
                         await self.on_event_message_completed(
                             request,
                             to_handle,
                             event,
                             send_meta,
                         )
-                elif obj == "message" and status != RunStatus.Completed:
-                    # Non-completed message events don't reach the
-                    # channel — but they DO mean we're still in
-                    # the same turn.  Leave any pending alone.
-                    pass
                 elif obj == "response":
-                    # End of stream — flush whatever's pending as
-                    # the model's final reply text.
-                    await _flush_pending()
                     last_response = event
                     await self.on_event_response(request, event)
-                else:
-                    # Anything else (function_call,
-                    # function_call_output, mcp, plan, etc.) means
-                    # the previous MESSAGE was preamble — drop it.
-                    if pending_message_send is not None:
-                        logger.info(
-                            "channel: dropped codex-oauth preamble text "
-                            "before %s/%s",
-                            obj,
-                            msg_type,
-                        )
-                        pending_message_send = None
 
-            # Defensive flush in case the iterator ended without a
-            # response event (shouldn't happen but cheap insurance).
-            await _flush_pending()
+            for pending_data in self._flush_headline_stream_states(
+                headline_stream_states,
+            ):
+                yield f"data: {pending_data}\n\n"
 
             err_msg = self._get_response_error_message(last_response)
             if err_msg:
@@ -1376,6 +1037,8 @@ class BaseChannel(ABC):
                 "Internal error",
             )
             raise
+        finally:
+            await self._finish_response_cycle(session_id)
 
     @staticmethod
     def _sanitize_surrogate_text(text: str) -> str:
@@ -1407,7 +1070,11 @@ class BaseChannel(ABC):
         return value
 
     @staticmethod
-    def _strip_event_headlines(event: Any, fallback: str) -> str:
+    def _strip_event_headlines(
+        event: Any,
+        fallback: str,
+        headline_stream_states: dict[str, Any] | None = None,
+    ) -> str:
         """Drop scroll headlines (``<!-- ⟦ … ⟧ -->``) from an SSE payload.
 
         Channels strip headlines via ``MessageRenderer``, but this raw-event
@@ -1417,12 +1084,43 @@ class BaseChannel(ABC):
         the headline verbatim (those go through separate paths). A no-op on any
         text block that holds no headline, so user/tool text is untouched.
         """
-        from qwenpaw.agents.context.scroll.serialize import strip_headline
+        from qwenpaw.agents.context.scroll.serialize import (
+            HeadlineDeltaState,
+            strip_headline,
+            strip_headline_delta,
+        )
 
         try:
             payload = event.model_dump(mode="json")
         except Exception:  # noqa: BLE001 - fall back to the unstripped data
             return fallback
+
+        # A content delta may split the protocol line over several events.
+        # Track that state inside the current SSE request rather than on the
+        # shared channel instance, where concurrent sessions could interfere.
+        if (
+            headline_stream_states is not None
+            and getattr(event, "object", None) == "content"
+            and getattr(event, "delta", False)
+        ):
+            msg_id = str(getattr(event, "msg_id", "") or "")
+            index = int(getattr(event, "index", 0) or 0)
+            stream_key = f"{msg_id}:{index}"
+            raw_text = getattr(event, "text", "") or ""
+            state = headline_stream_states.get(
+                stream_key,
+                HeadlineDeltaState(),
+            )
+            clean_text, state = strip_headline_delta(
+                raw_text,
+                state=state,
+            )
+            if isinstance(payload, dict) and "text" in payload:
+                payload["text"] = clean_text
+            if state.suppressing or state.pending:
+                headline_stream_states[stream_key] = state
+            else:
+                headline_stream_states.pop(stream_key, None)
 
         def walk(node: Any) -> Any:
             if isinstance(node, str):
@@ -1438,7 +1136,11 @@ class BaseChannel(ABC):
         payload = walk(payload)
         return json.dumps(payload, ensure_ascii=False, default=str)
 
-    def _serialize_event_for_sse(self, event: Any) -> str:
+    def _serialize_event_for_sse(
+        self,
+        event: Any,
+        headline_stream_states: dict[str, Any] | None = None,
+    ) -> str:
         try:
             if hasattr(event, "model_dump_json"):
                 data = event.model_dump_json()
@@ -1450,8 +1152,23 @@ class BaseChannel(ABC):
             # Headlines reach the UI only through this raw-event path; rewrite
             # to strip them, but only when a fence marker is actually present
             # so the common (headline-free) event pays nothing.
-            if hasattr(event, "model_dump") and ("⟦" in data or "〚" in data):
-                data = self._strip_event_headlines(event, data)
+            is_tracked_delta = (
+                headline_stream_states is not None
+                and getattr(event, "object", None) == "content"
+                and getattr(event, "delta", False)
+            )
+            should_strip = (
+                "⟦" in data
+                or "〚" in data
+                or bool(headline_stream_states)
+                or is_tracked_delta
+            )
+            if hasattr(event, "model_dump") and should_strip:
+                data = self._strip_event_headlines(
+                    event,
+                    data,
+                    headline_stream_states,
+                )
 
             return self._sanitize_surrogate_text(data)
 
@@ -1481,6 +1198,46 @@ class BaseChannel(ABC):
                     },
                     ensure_ascii=True,
                 )
+
+    @staticmethod
+    def _flush_headline_stream_states(
+        headline_stream_states: dict[str, Any],
+        *,
+        msg_id: str | None = None,
+    ) -> list[str]:
+        """Finalize buffered marker prefixes as ordinary content deltas."""
+        from qwenpaw.agents.context.scroll.serialize import (
+            flush_headline_delta,
+        )
+
+        flushed: list[str] = []
+        for stream_key, state in list(headline_stream_states.items()):
+            stream_msg_id, separator, raw_index = stream_key.rpartition(":")
+            if not separator:
+                stream_msg_id, raw_index = stream_key, "0"
+            if msg_id is not None and stream_msg_id != msg_id:
+                continue
+            headline_stream_states.pop(stream_key, None)
+            text = flush_headline_delta(state)
+            if not text:
+                continue
+            try:
+                index = int(raw_index)
+            except ValueError:
+                index = 0
+            flushed.append(
+                json.dumps(
+                    {
+                        "object": "content",
+                        "delta": True,
+                        "msg_id": stream_msg_id,
+                        "index": index,
+                        "text": text,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        return flushed
 
     @classmethod
     def from_env(
@@ -1574,32 +1331,8 @@ class BaseChannel(ABC):
         if payload is None:
             raise ValueError("payload is None")
         if hasattr(payload, "session_id") and hasattr(payload, "input"):
-            request = payload
-        else:
-            request = self.build_agent_request_from_native(payload)
-        # Attach the live channel so tool-guard approval prompts can be
-        # pushed back to the user: ``runtime/builder.py`` copies this into
-        # the guard ctx as ``_channel_instance``, and
-        # ``ApprovalService._notify_channel`` needs it to send.
-        #
-        # This used to be set only in ``_stream_with_tracker``, so every
-        # request arriving through the queue path (``_consume_with_tracker``
-        # — WhatsApp, Signal, …) carried None.  ``_notify_channel`` then hit
-        # its ``if channel_instance is None: return`` and dropped the prompt
-        # without sending or logging anything, so the tool call just blocked
-        # for the full 300s timeout with no visible cause.  Measured before
-        # this fix: 132 approval timeouts vs 14 approvals.  Setting it on
-        # the shared builder covers every entry path, present and future.
-        try:
-            request.channel_instance = self
-        except Exception:  # pragma: no cover - exotic/frozen payload types
-            logger.warning(
-                "%s: could not attach channel_instance to request — "
-                "tool-guard approval prompts will not reach this channel",
-                self.channel,
-                exc_info=True,
-            )
-        return request
+            return payload
+        return self.build_agent_request_from_native(payload)
 
     def get_to_handle_from_request(self, request: "AgentRequest") -> str:
         """
@@ -1669,43 +1402,30 @@ class BaseChannel(ABC):
     def _extract_query_from_payload(self, payload: Any) -> str:
         """Extract query text from payload for command detection.
 
-        Channels may prepend context parts (group history, reply-to
-        blocks) to content_parts before the user's actual message. We
-        skip those so that slash commands like ``/new`` are detected
-        even when history context sits at index 0.
-
         Args:
             payload: Native dict or AgentRequest
 
         Returns:
             Query text string (empty if not found)
         """
-        # Context-marker prefixes that channels use to inject bounded
-        # untrusted metadata (group history, reply-to, etc.). These are
-        # never the user's actual message.
-        SKIP_PREFIXES = ("=== ", "[Replying")
-
-        def _pick(parts) -> str:
-            first_text = ""
+        if isinstance(payload, dict):
+            parts = payload.get("content_parts") or []
             for part in parts:
                 if isinstance(part, dict) and part.get("type") == "text":
-                    text = part.get("text") or ""
-                elif hasattr(part, "type") and part.type == "text":
-                    text = getattr(part, "text", "") or ""
-                else:
-                    continue
-                if not first_text:
-                    first_text = text
-                if not any(text.startswith(p) for p in SKIP_PREFIXES):
-                    return text
-            return first_text
-
-        if isinstance(payload, dict):
-            return _pick(payload.get("content_parts") or [])
+                    return part.get("text") or ""
+                if hasattr(part, "type") and part.type == "text":
+                    return getattr(part, "text", "") or ""
+            return ""
         if hasattr(payload, "input"):
             inp = payload.input or []
             if inp and hasattr(inp[0], "content"):
-                return _pick(inp[0].content or [])
+                content = inp[0].content or []
+                for part in content:
+                    if isinstance(part, dict):
+                        if part.get("type") == "text":
+                            return part.get("text") or ""
+                    elif hasattr(part, "type") and part.type == "text":
+                        return getattr(part, "text", "") or ""
         return ""
 
     def _debounce_payload(self, payload: Any) -> bool:
@@ -1839,21 +1559,12 @@ class BaseChannel(ABC):
                     ):
                         continue
                 if obj == "message" and status == RunStatus.Completed:
-                    # Suppress preamble text from tool-using turns —
-                    # ``runner.utils`` promotes that text from
-                    # ``MESSAGE`` to ``REASONING`` so we can drop it
-                    # here without losing visibility on the Console
-                    # UI (the SSE ``yield`` above already shipped the
-                    # event upstream).  Final reply messages keep
-                    # ``MESSAGE`` and reach the channel as before.
-                    msg_type = getattr(event, "type", MessageType.MESSAGE)
-                    if msg_type != MessageType.REASONING:
-                        await self.on_event_message_completed(
-                            request,
-                            to_handle,
-                            event,
-                            send_meta,
-                        )
+                    await self.on_event_message_completed(
+                        request,
+                        to_handle,
+                        event,
+                        send_meta,
+                    )
                 elif obj == "response":
                     last_response = event
                     await self.on_event_response(request, event)
@@ -1894,6 +1605,8 @@ class BaseChannel(ABC):
                 to_handle,
                 "An error occurred while processing your request.",
             )
+        finally:
+            await self._finish_response_cycle(session_id)
 
     def _get_response_error_message(self, last_response: Any) -> Optional[str]:
         """
@@ -2076,6 +1789,29 @@ class BaseChannel(ABC):
         Override for post-processing (e.g. Feishu DONE reaction).
         """
 
+    async def _finish_response_cycle(self, session_id: str) -> None:
+        """Run best-effort browser cleanup after one channel response cycle."""
+        if not session_id or self._workspace is None:
+            return
+        workspace_dir = getattr(self._workspace, "workspace_dir", None)
+        if workspace_dir is None:
+            return
+        try:
+            from ...browser.execution.kernel import get_default_kernel_manager
+            from ...browser.tool_entrypoint import derive_workspace_id
+
+            await get_default_kernel_manager().on_response_cycle_end(
+                derive_workspace_id(Path(workspace_dir)),
+                session_id,
+            )
+        # Intentional boundary: provider cleanup cannot fail a channel reply.
+        except Exception:
+            logger.warning(
+                "browser response-cycle cleanup failed for session=%s",
+                session_id[:30],
+                exc_info=True,
+            )
+
     @staticmethod
     def _clear_session_turn_usage(session_id: str) -> None:
         """Drop any staged per-session usage (turn start / cancel / error)."""
@@ -2231,92 +1967,12 @@ class BaseChannel(ABC):
                 f"{to_handle}, skip send",
             )
             return
-        # Belt-and-suspenders: drop pure auto_memory fixed-sentence parts
-        # if any path still rendered them as outbound text.
-        try:
-            from ...constant import AUTO_MEMORY_SEARCH_TEXT as _AMS_TEXT
-        except Exception:  # pragma: no cover
-            _AMS_TEXT = (
-                "I'll check memory for relevant context before answering."
-            )
-        filtered: List[OutgoingContentPart] = []
-        for part in parts:
-            text = getattr(part, "text", None)
-            if (
-                isinstance(text, str)
-                and text.strip() == _AMS_TEXT
-                and len(parts) == 1
-            ):
-                logger.debug(
-                    "channel send_message_content: drop pure "
-                    "AUTO_MEMORY_SEARCH_TEXT part",
-                )
-                continue
-            filtered.append(part)
-        parts = filtered
-        if not parts:
-            return
-        parts = self._drop_duplicate_text_parts(parts, meta)
-        if not parts:
-            return
         logger.debug(
             f"channel send_message_content: to_handle={to_handle} "
             f"parts_count={len(parts)} "
             f"part_types={[getattr(p, 'type', None) for p in parts]}",
         )
         await self.send_content_parts(to_handle, parts, meta)
-
-    #: A text part shorter than this is never deduped — short lines like
-    #: "OK", "done", "✅" legitimately repeat and must pass through.
-    _DEDUP_MIN_TEXT_LEN = 24
-
-    def _drop_duplicate_text_parts(
-        self,
-        parts: List["OutgoingContentPart"],
-        meta: Optional[Dict[str, Any]],
-    ) -> List["OutgoingContentPart"]:
-        """Drop text parts already sent earlier in THIS turn.
-
-        Guards against the model's mid-turn self-repeat loop (it emits
-        the same preamble sentence before every tool call, and each is
-        delivered as a separate message). Deliberately conservative to
-        avoid ever suppressing a legitimate repeat:
-
-        * turn-scoped — the seen-set lives on ``meta`` (``send_meta`` is
-          built once per run), so the same sentence in a LATER turn is
-          always sent;
-        * length-gated — only substantial text (``_DEDUP_MIN_TEXT_LEN``+)
-          is considered; short common lines pass through;
-        * exact-match only — byte-identical stripped text.
-        """
-        if not isinstance(meta, dict):
-            return parts
-        seen = meta.get("_sent_text_hashes")
-        if seen is None:
-            seen = set()
-            meta["_sent_text_hashes"] = seen
-        out: List[OutgoingContentPart] = []
-        for part in parts:
-            text = getattr(part, "text", None)
-            if not isinstance(text, str):
-                out.append(part)
-                continue
-            stripped = text.strip()
-            if len(stripped) < self._DEDUP_MIN_TEXT_LEN:
-                out.append(part)
-                continue
-            key = hashlib.md5(stripped.encode("utf-8")).hexdigest()
-            if key in seen:
-                logger.info(
-                    "channel: dropped duplicate text already sent this "
-                    "turn (len=%d, prefix=%r)",
-                    len(stripped),
-                    stripped[:50],
-                )
-                continue
-            seen.add(key)
-            out.append(part)
-        return out
 
     def _truncate_stream_tool_chunk(
         self,
@@ -2476,79 +2132,16 @@ class BaseChannel(ABC):
 
         Global tool detail visibility is preserved while per-channel display
         settings are reloaded from the new configuration.
-
-        workspace_dir is the agent's per-agent credential/state root. It
-        is NOT in `config` (it's agent-level, not channel-level), so we
-        must carry it across from self — otherwise channels that rely on
-        the workspace_dir fallback in their `data_dir`/`auth_dir`
-        resolver (WhatsApp, Signal, …) silently fall back to the
-        install-wide WORKING_DIR on hot reload, breaking per-agent
-        credential isolation. Subclasses that accept `workspace_dir` in
-        `from_config` store it as `self._workspace_dir`; we introspect
-        that here and pass it back. Channels without that attribute are
-        unaffected.
         """
-        kwargs = {
-            "process": self._process,
-            "config": config,
-            "on_reply_sent": self._on_reply_sent,
-            "display_config": ChannelDisplayConfig.from_config(
+        return self.__class__.from_config(
+            process=self._process,
+            config=config,
+            on_reply_sent=self._on_reply_sent,
+            display_config=ChannelDisplayConfig.from_config(
                 config,
                 show_tool_details=self._display_config.show_tool_details,
             ),
-        }
-        ws = getattr(self, "_workspace_dir", None)
-        if ws is not None:
-            kwargs["workspace_dir"] = ws
-        return self.__class__.from_config(**kwargs)
-
-    async def update_config(self, config) -> bool:
-        """Try to update config in-place without restart.
-
-        Returns True if applied successfully (no restart needed).
-        Returns False if a full clone+replace is required.
-        Default: returns False (subclasses override to support hot patching).
-        """
-        return False
-
-    def _apply_render_flags(self, config) -> None:
-        """Refresh per-channel display settings from a hot-reloaded config
-        and rebuild the cached renderer.
-
-        ``show_thinking`` / ``show_tool_calls`` / ``show_tool_results`` and
-        the two truncation caps are per-channel config consumed at render
-        time through ``self._render_style`` / ``self._renderer``, both built
-        once in ``__init__``. A channel's in-place ``update_config()``
-        patches live transport state and returns ``True``, which makes the
-        reload orchestrator skip ``clone()`` — the only other path that
-        re-applies these settings. Without this refresh, toggling them in
-        ``agent.json`` while the service runs silently no-ops until a full
-        channel restart, so tool-call messages keep leaking to the channel.
-
-        ``show_tool_details`` is global config (not per-channel) and is
-        preserved from ``self``.
-        """
-        import dataclasses
-
-        new_display = ChannelDisplayConfig.from_config(
-            config,
-            show_tool_details=self._display_config.show_tool_details,
         )
-
-        # Compare against the renderer's live values (the actual source of
-        # truth at render time), NOT self._display_config — a subclass
-        # update_config() may already have mutated the latter, which would
-        # make a naive guard think nothing changed and skip the renderer
-        # rebuild (the WhatsApp case).
-        if new_display == self._render_style.display_config:
-            return
-
-        self._display_config = new_display
-        self._render_style = dataclasses.replace(
-            self._render_style,
-            display_config=new_display,
-        )
-        self._renderer = MessageRenderer(self._render_style)
 
     async def health_check(self) -> Dict[str, Any]:
         """Return health status for this channel.
@@ -2583,43 +2176,6 @@ class BaseChannel(ABC):
         (and optional attachments) to to_handle.
         """
         raise NotImplementedError
-
-    async def start_typing(
-        self,
-        to_handle: str,
-        meta: Optional[Dict[str, Any]] = None,
-    ) -> Optional[asyncio.Task]:
-        """Begin a typing/composing indicator for ``to_handle``.
-
-        Returns an opaque task handle (or None when the channel doesn't
-        support indicators / is disconnected) that the caller must pass
-        to ``stop_typing`` when the work is finished.
-
-        Default implementation is a no-op so channels that don't
-        implement presence (cron text dispatch, Discord webhook, etc.)
-        stay safe.  Channels with continuous-typing loops (WhatsApp,
-        Signal) override.
-        """
-        return None
-
-    async def stop_typing(self, handle: Optional[asyncio.Task]) -> None:
-        """Cancel a previously-returned typing indicator handle.
-
-        Idempotent and tolerant of ``None`` — call it from a ``finally:``
-        without guarding.
-        """
-        if handle is None:
-            return
-        try:
-            handle.cancel()
-        except Exception:  # pylint: disable=broad-exception-caught
-            return
-        try:
-            await handle
-        except (asyncio.CancelledError, Exception):
-            # Cancelled-as-expected OR the subclass's stop hook raised;
-            # either way we've done our part.
-            return
 
     def to_handle_from_target(self, *, user_id: str, session_id: str) -> str:
         """Map cron dispatch target to channel-specific to_handle.

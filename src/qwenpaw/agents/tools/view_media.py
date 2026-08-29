@@ -10,12 +10,18 @@ from urllib.parse import unquote
 from pathlib import Path
 from typing import Optional
 
-from agentscope.message import DataBlock, TextBlock, URLSource
+from agentscope.message import (
+    DataBlock,
+    TextBlock,
+    URLSource,
+    ToolResultState,
+)
 from agentscope.tool import ToolChunk
-from agentscope.message import ToolResultState
 
 from ...runtime.tool_registry import tool_descriptor
+from ...utils.io_utils import run_sync_io
 from .file_io import _path_to_file_url, _resolve_file_path
+from ..utils.image_freezing import freeze_local_image
 
 logger = logging.getLogger(__name__)
 
@@ -317,6 +323,21 @@ def _validate_media_path(
     return resolved, None
 
 
+def _load_local_image(
+    image_path: str,
+) -> tuple[Path, DataBlock | None, ToolChunk | None, str | None]:
+    """Resolve, validate, and freeze one local image transaction."""
+    resolved, validation_error = _validate_media_path(
+        image_path,
+        _IMAGE_EXTENSIONS,
+        "image",
+    )
+    if validation_error is not None:
+        return resolved, None, validation_error, None
+    frozen, freeze_error = freeze_local_image(resolved)
+    return resolved, frozen, None, freeze_error
+
+
 async def _probe_multimodal_if_needed(
     media_type: str = "image",
 ) -> bool | None:
@@ -520,7 +541,7 @@ _VIDEO_FALLBACK_PROMPT = (
 async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
     """Load an image file into the LLM context so the model can see it.
 
-    Use this after desktop_screenshot, browser_use, or any tool that
+    Use this after desktop_screenshot or any tool that
     produces an image file path.  Also accepts an HTTP(S) URL for
     online images — the URL is passed directly to the model without
     downloading.
@@ -584,19 +605,33 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
             ],
         )
 
-    resolved, err = _validate_media_path(
+    resolved, frozen_image, validation_error, freeze_error = await run_sync_io(
+        _load_local_image,
         image_path,
-        _IMAGE_EXTENSIONS,
-        "image",
     )
-    if err is not None:
-        return err
+    if validation_error is not None:
+        return validation_error
+    if freeze_error is not None or frozen_image is None:
+        return ToolChunk(
+            is_last=True,
+            state=ToolResultState.SUCCESS,
+            content=[
+                TextBlock(
+                    type="text",
+                    text=freeze_error or f"Error: failed to load {resolved}",
+                ),
+            ],
+        )
 
     # Prefer a media-server signed URL (providers fetch it themselves);
-    # fall back to file:// + base64 inlining when signing is unavailable.
+    # fall back to the frozen base64 block when signing is unavailable.
     signed_url = await _resolve_signed_media_url(str(resolved))
-    block_url = signed_url or _path_to_file_url(str(resolved))
     local_mime, _ = mimetypes.guess_type(str(resolved))
+    image_block = (
+        _media_data_block(signed_url, "image", media_type=local_mime)
+        if signed_url
+        else frozen_image
+    )
 
     if fallback_hint:
         described = await _maybe_describe_via_fallback(
@@ -604,9 +639,7 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
             media_kind="image",
             signed_url=signed_url,
             prompt=prompt or _IMAGE_FALLBACK_PROMPT,
-            media_block=_media_data_block(
-                block_url, "image", media_type=local_mime,
-            ),
+            media_block=image_block,
             media_type=local_mime,
         )
         if described is not None:
@@ -619,7 +652,7 @@ async def view_image(image_path: str, prompt: str = "") -> ToolChunk:
         is_last=True,
         state=ToolResultState.SUCCESS,
         content=[
-            _media_data_block(block_url, "image", media_type=local_mime),
+            image_block,
             TextBlock(type="text", text=text_msg),
         ],
     )
