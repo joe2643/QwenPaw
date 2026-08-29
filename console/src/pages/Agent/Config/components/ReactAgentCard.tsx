@@ -10,14 +10,16 @@ import {
   Switch,
 } from "@agentscope-ai/design";
 import { FolderOpen, LoaderCircle } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { codingModeApi } from "../../../../api/modules/codingMode";
 import { projectDirectoryApi } from "../../../../api/modules/projectDirectory";
 import ProjectSelectModal from "../../../../components/ProjectSelectModal";
 import { useTimezoneOptions } from "../../../../hooks/useTimezoneOptions";
 import { planApi } from "../../../../api/modules/plan";
-import { MEMORY_MANAGER_BACKEND_OPTIONS } from "../../../../constants/backendMappings";
+import {
+  CONTEXT_MANAGER_BACKEND_OPTIONS,
+  MEMORY_MANAGER_BACKEND_OPTIONS,
+} from "../../../../constants/backendMappings";
 import { useAgentStore } from "../../../../stores/agentStore";
 import {
   useCodingMode,
