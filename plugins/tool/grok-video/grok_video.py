@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Grok Video Tool Plugin Entry Point.
 
-Registers ``generate_video_grok`` into the Agent's toolkit.  One tool,
-two modes: pure text-to-video by default; image-to-video when the
-caller passes ``image_url``.  Auto-routes models:
+Registers ``generate_video_grok`` into the Agent's toolkit.
 
-* t2v → ``grok-imagine-video``
-* i2v → ``grok-imagine-video-1.5``
+Default model: ``grok-imagine-video-1.5`` (July 2026+ full modalities):
+
+* text-to-video
+* image-to-video (``image_url``)
+* reference-to-video (``reference_image_urls`` + optional ``voice_id``)
 """
 
 import importlib.util
@@ -41,10 +42,13 @@ class GrokVideoToolPlugin:
             tool_name="generate_video_grok",
             tool_func=tool.generate_video_grok,
             description=(
-                "Generate a short video with xAI Grok Imagine. "
-                "Text-to-video (grok-imagine-video) by default; "
-                "image-to-video (grok-imagine-video-1.5) when image_url "
-                "is provided. Generation typically takes 30-90+ seconds."
+                "Generate a short video with xAI Grok Imagine "
+                "(default model grok-imagine-video-1.5). "
+                "Modes: text-to-video (prompt only); image-to-video "
+                "(pass image_url as first frame); reference-to-video "
+                "(pass reference_image_urls and optional voice_id). "
+                "1080p supported for T2V/I2V on 1.5; ref2v max 720p. "
+                "Duration 1-15s. Typically takes several minutes."
             ),
             icon="🎬",
         )

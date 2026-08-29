@@ -71,10 +71,19 @@ async def test_adbpg_auto_memory_search_injects_tool_messages(tmp_path):
     assert memory_msg.metadata[AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY] == [
         block.id for block in memory_msg.content
     ]
+    # content[0]=thinking, [1]=tool_call, [2]=tool_result
+    # (no user-facing AUTO_MEMORY_SEARCH_TEXT block)
+    assert memory_msg.content[1].name == "memory_search"
+    assert '"max_results": 2' in memory_msg.content[1].input
     assert memory_msg.content[2].name == "memory_search"
-    assert '"max_results": 2' in memory_msg.content[2].input
-    assert memory_msg.content[3].name == "memory_search"
-    assert memory_msg.content[3].output[0].text.endswith("喜欢猫")
+    assert memory_msg.content[2].output[0].text.endswith("喜欢猫")
+    assert memory_msg.metadata.get("auto_memory_search_internal") is True
+    assert not any(
+        getattr(b, "type", None) == "text"
+        and getattr(b, "text", None)
+        == "I'll check memory for relevant context before answering."
+        for b in memory_msg.content
+    )
     manager.memory_search.assert_awaited_once_with(
         query="我喜欢什么动物",
         max_results=2,

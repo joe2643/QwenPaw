@@ -196,6 +196,30 @@ class TestMessageToParts:
         assert len(parts) == 1
         assert parts[0].text.startswith("[Message type:")
 
+    def test_silent_skip_headline_stays_silent(self):
+        """Model "唔插嘴" replies use ``<!-- ⟦ … ⟧ -->``; after
+        strip_headline the text is empty and must NOT leak as
+        ``[Message type: MessageType.MESSAGE]`` to channels."""
+        r = MessageRenderer()
+        msg = _mk_message(
+            [
+                TextContent(
+                    text=(
+                        "<!-- ⟦ 00000003 tag Peer1 講 presentation；"
+                        "非 tag BotA，唔插嘴 ⟧ -->"
+                    ),
+                ),
+            ],
+        )
+        assert r.message_to_parts(msg) == []
+
+    def test_auto_memory_search_echo_stays_silent(self):
+        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
+
+        r = MessageRenderer()
+        msg = _mk_message([TextContent(text=AUTO_MEMORY_SEARCH_TEXT)])
+        assert r.message_to_parts(msg) == []
+
     def test_image_content_passthrough(self):
         r = MessageRenderer()
         msg = _mk_message([ImageContent(image_url="http://x/a.png")])

@@ -160,3 +160,36 @@ async def test_download_url_handles_png_extension(tmp_path) -> None:
         )
 
     assert Path(path_str).suffix == ".png"
+
+
+def test_default_model_is_image_2_0() -> None:
+    mod = _load_grok_image_tool()
+    assert mod.DEFAULT_MODEL == "grok-imagine-image-2.0"
+    assert mod.DOCUMENTED_MAX_REFERENCE_IMAGES == 5
+
+
+def test_resolve_aspect_ratio_friendly_and_wire() -> None:
+    mod = _load_grok_image_tool()
+    assert mod._resolve_aspect_ratio("landscape") == "16:9"
+    assert mod._resolve_aspect_ratio("portrait") == "9:16"
+    assert mod._resolve_aspect_ratio("3:2") == "3:2"
+    assert mod._resolve_aspect_ratio("auto") == "auto"
+    assert mod._resolve_aspect_ratio("16x9") is None
+
+
+def test_apply_quality_only_on_image_2_0() -> None:
+    mod = _load_grok_image_tool()
+    payload: dict = {}
+    assert mod._apply_quality(payload, "grok-imagine-image-2.0", None) is None
+    assert "quality" not in payload
+
+    assert mod._apply_quality(payload, "grok-imagine-image-2.0", "LOW") is None
+    assert payload["quality"] == "low"
+
+    err = mod._apply_quality({}, "grok-imagine-image-quality", "medium")
+    assert err is not None
+    assert "only supported on grok-imagine-image-2.0" in err
+
+    err = mod._apply_quality({}, "grok-imagine-image-2.0", "high")
+    assert err is not None
+    assert "Invalid quality" in err

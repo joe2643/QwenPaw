@@ -387,6 +387,39 @@ class TestAutoMemorySearchSanitization:
             "output_tokens": 0,
             "estimate_divisor": 2,
         }
+        assert msg.metadata.get("auto_memory_search_internal") is True
+        # Must not include the user-facing fixed sentence TextBlock.
+        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
+
+        assert not any(
+            getattr(b, "type", None) == "text"
+            and getattr(b, "text", None) == AUTO_MEMORY_SEARCH_TEXT
+            for b in msg.content
+        )
+        assert len(msg.content) == 3  # thinking + tool_call + tool_result
+
+    def test_build_query_skips_auto_memory_fixed_sentence(self, manager):
+        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
+
+        messages = [
+            Msg(
+                name="user",
+                role="user",
+                content=[TextBlock(text=AUTO_MEMORY_SEARCH_TEXT)],
+            ),
+        ]
+        assert manager._build_query(messages) == ""
+
+        messages = [
+            Msg(
+                name="user",
+                role="user",
+                content=[
+                    TextBlock(text=f"Pivot: {AUTO_MEMORY_SEARCH_TEXT}"),
+                ],
+            ),
+        ]
+        assert manager._build_query(messages) == ""
 
     def test_keeps_regular_reply_blocks(self, manager):
         auto_block = TextBlock(text="memory result")

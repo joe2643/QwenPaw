@@ -46,8 +46,11 @@ class GrokImageToolPlugin:
             tool_func=tool.generate_image_grok,
             description=(
                 "Generate a new image from a text prompt using xAI "
-                "Grok Imagine (Aurora). Text-to-image only — to edit "
-                "an existing image, use the `edit_image_grok` tool instead."
+                "Grok Imagine Image 2.0 (default model "
+                "grok-imagine-image-2.0). Text-to-image only — to edit "
+                "an existing image, use the `edit_image_grok` tool instead. "
+                "Optional: model (2.0 / quality / cheap), quality "
+                "(low|medium, 2.0 only), aspect_ratio, resolution."
             ),
             icon="🎨",
         )
@@ -57,8 +60,11 @@ class GrokImageToolPlugin:
             tool_func=tool.edit_image_grok,
             description=(
                 "Edit an existing image or compose from multiple "
-                "references using xAI Grok Imagine. Accepts http(s) URL, "
-                "data: URI, or local file path for source images."
+                "references using xAI Grok Imagine Image 2.0 (default "
+                "grok-imagine-image-2.0; up to 5 refs). Accepts http(s) "
+                "URL, data: URI, or local file path for source images. "
+                "Optional: model, quality (2.0 only), aspect_ratio, "
+                "resolution."
             ),
             icon="🖼️",
         )

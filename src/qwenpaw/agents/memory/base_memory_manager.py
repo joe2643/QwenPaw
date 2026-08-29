@@ -149,7 +149,13 @@ class BaseMemoryManager(ABC):
         max_results: int,
         text: str,
     ) -> Msg:
-        """Build the simulated assistant tool interaction for memory search."""
+        """Build the simulated assistant tool interaction for memory search.
+
+        Internal-only: no user-facing text block. A fixed sentence like
+        ``AUTO_MEMORY_SEARCH_TEXT`` must never be channel-broadcast — in
+        multi-agent Matrix rooms it re-enters as another bot's inbound
+        turn and can doom-loop auto_memory_search.
+        """
         tool_call_id = uuid.uuid4().hex
         tool_input = {
             "query": query,
@@ -161,7 +167,8 @@ class BaseMemoryManager(ABC):
             f"request up to {max_results} result"
             f"{'' if max_results == 1 else 's'}."
         )
-        text_block = TextBlock(text=AUTO_MEMORY_SEARCH_TEXT)
+        # No TextBlock with AUTO_MEMORY_SEARCH_TEXT — that string is not a
+        # real assistant reply and must stay out of channel render paths.
         thinking_block = ThinkingBlock(thinking=thinking_text)
         tool_call_block = ToolCallBlock(
             id=tool_call_id,
@@ -179,7 +186,6 @@ class BaseMemoryManager(ABC):
         estimated_input_tokens = sum(
             self._estimate_message_text_tokens(part, estimate_divisor)
             for part in (
-                AUTO_MEMORY_SEARCH_TEXT,
                 thinking_text,
                 tool_call_block.name + tool_call_block.input,
                 tool_result_block.name + text,
@@ -190,7 +196,6 @@ class BaseMemoryManager(ABC):
             name="memory_search",
             metadata={
                 AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY: [
-                    text_block.id,
                     thinking_block.id,
                     tool_call_block.id,
                     tool_result_block.id,
@@ -201,9 +206,10 @@ class BaseMemoryManager(ABC):
                     "output_tokens": 0,
                     "estimate_divisor": estimate_divisor,
                 },
+                # Explicit channel/UI hide flag (defense in depth).
+                "auto_memory_search_internal": True,
             },
             content=[
-                text_block,
                 thinking_block,
                 tool_call_block,
                 tool_result_block,
@@ -308,8 +314,15 @@ class BaseMemoryManager(ABC):
             if msg.role != "user":
                 continue
             text = (msg.get_text_content() or "").strip()
-            if text:
-                return text[:MAX_QUERY_CHARS]
+            if not text:
+                continue
+            # Self-echo / cross-bot feed of the synthetic fixed sentence
+            # must never re-arm auto_memory_search.
+            if text == AUTO_MEMORY_SEARCH_TEXT or text.endswith(
+                AUTO_MEMORY_SEARCH_TEXT,
+            ):
+                return ""
+            return text[:MAX_QUERY_CHARS]
         return ""
 
     async def auto_memory(

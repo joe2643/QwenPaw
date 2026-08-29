@@ -239,6 +239,106 @@ class QwenPawAgent(CodingModeMixin, Agent):
         except Exception:  # pylint: disable=broad-exception-caught
             logger.debug("chat_log: mark-logged failed", exc_info=True)
 
+    @staticmethod
+    def _resolve_watermark_path(
+        workspace: Path | str,
+        session_id: str,
+        user_id: str,
+        channel: str,
+    ) -> Path:
+        """Pick the ``session.json`` whose mtime is the right watermark.
+
+        Mirrors ``SafeJSONSession._get_save_path``: with ``channel``
+        set, sessions live at ``sessions/{channel}/{fname}``.  A legacy
+        flat copy may still exist at ``sessions/{fname}`` from the
+        pre-namespacing era but is no longer updated — reading its
+        mtime makes the watermark stale and re-injects every entry
+        written since (the old "context recovers full history after
+        /compact" bug).  Prefer the namespaced file, fall back to flat.
+        """
+        from ..app.chats.session import sanitize_filename
+
+        safe_sid = sanitize_filename(session_id)
+        safe_uid = sanitize_filename(user_id) if user_id else ""
+        fname = f"{safe_uid}_{safe_sid}.json" if safe_uid else f"{safe_sid}.json"
+        sessions_dir = Path(workspace) / "sessions"
+        if channel:
+            scoped = sessions_dir / channel / fname
+            if scoped.exists():
+                return scoped
+        return sessions_dir / fname
+
+    def _reconcile_chat_log_into_context(self) -> None:
+        """Re-inject turns captured after the last successful session save.
+
+        A process hard-killed mid-reply never runs session persistence,
+        so ``session.json`` lags the chat log.  On the next turn the
+        log entries newer than ``session.json``'s mtime are exactly the
+        ones the agent would otherwise have amnesia about — append them
+        back into ``state.context`` (and mark them logged so the flush
+        doesn't duplicate them).
+
+        Runs at most once per process per session.  Best-effort: a
+        failed reconcile must never block the reply.
+        """
+        try:
+            if getattr(self, "_chat_log_reconciled", False):
+                return
+            self._chat_log_reconciled = True
+
+            req_ctx = self._request_context or {}
+            session_id = req_ctx.get("session_id") or ""
+            if not session_id:
+                return
+            user_id = req_ctx.get("user_id") or ""
+            state = getattr(self, "state", None)
+            if state is None:
+                return
+
+            workspace = self._workspace_dir or WORKING_DIR
+            session_path = self._resolve_watermark_path(
+                workspace,
+                session_id,
+                user_id,
+                req_ctx.get("channel") or "",
+            )
+            existing_ids = {
+                m.id for m in state.context if getattr(m, "id", None)
+            }
+
+            from .chat_log import collect_unpersisted
+
+            lost = collect_unpersisted(
+                workspace,
+                session_id,
+                session_path,
+                existing_ids,
+                user_id=user_id,
+            )
+            if not lost:
+                return
+
+            state.context.extend(lost)
+            logged = getattr(self, "_chat_logged", None)
+            if logged is None:
+                logged = self._chat_logged = {}
+            for m in lost:
+                mid = getattr(m, "id", None)
+                if mid:
+                    content = getattr(m, "content", None)
+                    logged[mid] = (
+                        len(content)
+                        if isinstance(content, (list, str))
+                        else 0
+                    )
+            logger.info(
+                "chat_log: reconciled %d unpersisted turn(s) for session=%s",
+                len(lost),
+                str(session_id)[:24],
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.debug("chat_log: reconcile failed", exc_info=True)
+
     async def _handle_incoming_messages(self, msgs: Any = None) -> Any:
         """Persist newly-arrived turns before the reasoning loop starts.
 
@@ -246,6 +346,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         never reaches session save, so without this the user's message
         is lost from both the UI and the agent itself.
         """
+        # Recover anything the previous process lost before this turn's
+        # input joins the context, so ordering stays chronological.
+        self._reconcile_chat_log_into_context()
         result = await super()._handle_incoming_messages(msgs)
         self._flush_context_to_log()
         return result

@@ -8,24 +8,21 @@ on the xAI side, but this tool blocks until the video is ready (or the
 poll timeout fires) so the agent gets back a final URL/path in a single
 call.
 
-Single tool with optional ``image_url``: when present, switches to
-image-to-video mode (Grok animates the supplied image); otherwise pure
-text-to-video.
+Modes (live docs 2026-07+ / release notes July 2026):
 
-Model routing (live-verified 2026-07-10 against ``GET /v1/models`` +
-submit probes):
+* **text-to-video** — prompt only
+* **image-to-video** — ``image_url`` as first frame (``image.url``)
+* **reference-to-video** — one or more ``reference_image_urls`` (and
+  optional ``voice_id``) guiding style/subjects without locking frame 0
 
-* ``grok-imagine-video`` — text-to-video **and** image-to-video
-* ``grok-imagine-video-1.5`` — **image-to-video only** (text-to-video
-  returns 400 ``Text-to-video is not supported for this model.``).
-  Also the only model that accepts ``1080p`` for i2v.
+Model routing (updated for ``grok-imagine-video-1.5`` full modalities):
 
-Default: i2v → ``grok-imagine-video-1.5``; t2v → ``grok-imagine-video``.
-Plugin config ``model`` can override; if the override is an i2v-only
-model and no ``image_url`` is given, the tool fails fast with a clear
-error instead of burning a 400.
+* Default for **all** modes → ``grok-imagine-video-1.5``
+  (T2V + I2V + reference-to-video; native 1080p for T2V/I2V)
+* Optional override → ``grok-imagine-video`` (cheaper legacy tier;
+  no 1080p / no reference-to-video)
 
-``image_url`` accepts the same three forms as the grok-image edit tool:
+``image_url`` / each reference path accepts:
 
 * ``https://...`` URL (passed through)
 * ``data:image/...;base64,...`` URI (passed through)
@@ -33,9 +30,11 @@ error instead of burning a 400.
 
 Plain ``http://`` is rejected: xAI cannot fetch non-TLS image URLs.
 
-Credential resolution mirrors the grok-image plugin: plugin config →
-xAI OAuth (~/.xai/auth.json) → ``XAI_API_KEY`` env var.
+Credential resolution: plugin config → xAI OAuth (~/.xai/auth.json) →
+``XAI_API_KEY`` env var.
 """
+
+from __future__ import annotations
 
 import asyncio
 import base64
@@ -44,7 +43,7 @@ import mimetypes
 import os
 import time
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional, Sequence, Union
 
 import httpx
 from agentscope.message import DataBlock, TextBlock, URLSource
@@ -54,57 +53,39 @@ from qwenpaw.constant import DEFAULT_MEDIA_DIR
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_T2V_MODEL = "grok-imagine-video"
-DEFAULT_I2V_MODEL = "grok-imagine-video-1.5"
-# Kept for backwards compatibility with older plugin configs / docs.
-DEFAULT_MODEL = DEFAULT_T2V_MODEL
+# Primary default after July 2026 API update: 1.5 owns T2V + I2V + ref2v.
+DEFAULT_MODEL = "grok-imagine-video-1.5"
+# Cheaper / legacy tier (still useful as explicit override).
+LEGACY_T2V_MODEL = "grok-imagine-video"
+DEFAULT_T2V_MODEL = DEFAULT_MODEL
+DEFAULT_I2V_MODEL = DEFAULT_MODEL
 DEFAULT_BASE = "https://api.x.ai/v1"
 DEFAULT_DURATION_S = 5
 DEFAULT_POLL_INTERVAL_S = 5.0
-# Empirical: xAI's grok-imagine-video tier routinely takes 4–8 minutes
-# end-to-end (queue + gen).  Sized to clear that with margin while still
-# bounded so a stuck job doesn't hang the agent forever.
+# Empirical: xAI video jobs routinely take 4–8 minutes end-to-end.
 DEFAULT_POLL_TIMEOUT_S = 600.0
 DEFAULT_HTTP_TIMEOUT_S = 60.0
-# Match grok-image inline upload cap so local i2v sources behave the same.
 _MAX_LOCAL_IMAGE_BYTES = 20 * 1024 * 1024
+# Docs: multi-reference edit / ref2v typically up to 3 images.
+DOCUMENTED_MAX_REFERENCE_IMAGES = 3
 
-# Valid xAI-side enums — keep these in sync with the docs (last
-# checked: 2026-07).  The agent gets a Pythonic enum so it doesn't
-# emit invalid combinations like "16x9".
 _VALID_ASPECT = {"16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"}
 _VALID_RESOLUTION = {"480p", "540p", "720p", "1080p"}
 
-# Models that reject pure text-to-video (must supply image first frame).
-# Includes the historical preview id still referenced in some notes.
-_I2V_ONLY_MODELS = {
-    "grok-imagine-video-1.5",
-    "grok-imagine-video-1.5-preview",
-}
-
-# 1080p is only supported on 1.5 for image-to-video (xAI docs note).
+# 1080p: T2V + I2V on 1.5 only. Reference-to-video is capped at 720p.
 _MODELS_ALLOWING_1080P = {
     "grok-imagine-video-1.5",
     "grok-imagine-video-1.5-preview",
+    "grok-imagine-video-1.5-2026-05-30",
 }
 
 
 class _SourceImageError(ValueError):
-    """Raised when an i2v source image cannot be normalized."""
+    """Raised when an image source cannot be normalized."""
 
 
 def _normalize_image_url(src: str) -> str:
-    """Normalize an i2v source into a URL xAI can consume.
-
-    Accepts:
-
-    * ``https://...`` — passed through
-    * ``data:image/...;base64,...`` — passed through
-    * local filesystem path — read + base64-inlined as a data URI
-
-    Rejects plain ``http://`` (xAI returns
-    ``Fetching images over plain http:// is not supported.``).
-    """
+    """Normalize an image source into a URL xAI can consume."""
     if not src or not isinstance(src, str):
         raise _SourceImageError(f"empty / non-string image source: {src!r}")
 
@@ -113,7 +94,7 @@ def _normalize_image_url(src: str) -> str:
         return src
     if src.startswith("http://"):
         raise _SourceImageError(
-            "plain http:// image URLs are not supported by xAI video i2v "
+            "plain http:// image URLs are not supported by xAI video "
             "(use https://, a data: URI, or a local file path)",
         )
 
@@ -138,8 +119,6 @@ def _normalize_image_url(src: str) -> str:
 
     mime, _ = mimetypes.guess_type(str(path))
     if not mime or not mime.startswith("image/"):
-        # Fall back to jpeg — most Grok media outputs are jpeg/png; xAI
-        # still accepts the bytes as long as the payload is a real image.
         suffix = path.suffix.lower()
         mime = {
             ".png": "image/png",
@@ -159,34 +138,50 @@ def _normalize_image_url(src: str) -> str:
     return f"data:{mime};base64,{encoded}"
 
 
-def _resolve_model(
-    cfg_model: Optional[str],
-    *,
-    has_image: bool,
-) -> tuple[str, Optional[str]]:
-    """Pick the model id and optionally return a validation error.
+def _coerce_str_list(
+    value: Optional[Union[str, Sequence[str]]],
+) -> List[str]:
+    """Accept list[str], a single str, or a comma-separated str."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        s = value.strip()
+        if not s:
+            return []
+        # JSON-ish array the model sometimes emits as a string
+        if s.startswith("[") and s.endswith("]"):
+            import json
 
-    Returns ``(model_id, error_or_none)``.
-    """
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        if "," in s and not s.startswith("http") and not s.startswith("data:"):
+            return [p.strip() for p in s.split(",") if p.strip()]
+        return [s]
+    out: List[str] = []
+    for item in value:
+        if item is None:
+            continue
+        text = str(item).strip()
+        if text:
+            out.append(text)
+    return out
+
+
+def _resolve_model(cfg_model: Optional[str]) -> str:
     explicit = (cfg_model or "").strip()
-
-    if explicit:
-        model = explicit
-        # Historical preview id still works in some notes; normalise
-        # to the GA id when present so rate-limit buckets match console.
-        if model == "grok-imagine-video-1.5-preview":
-            model = "grok-imagine-video-1.5"
-    else:
-        model = DEFAULT_I2V_MODEL if has_image else DEFAULT_T2V_MODEL
-
-    if model in _I2V_ONLY_MODELS and not has_image:
-        return model, (
-            f"Model '{model}' is image-to-video only — pass image_url "
-            f"(first frame). For pure text-to-video use "
-            f"'{DEFAULT_T2V_MODEL}', or omit model override so the tool "
-            f"auto-routes."
-        )
-    return model, None
+    if not explicit:
+        return DEFAULT_MODEL
+    # Historical preview / dated aliases → GA id
+    if explicit in (
+        "grok-imagine-video-1.5-preview",
+        "grok-imagine-video-1.5-2026-05-30",
+    ):
+        return "grok-imagine-video-1.5"
+    return explicit
 
 
 async def generate_video_grok(
@@ -195,14 +190,24 @@ async def generate_video_grok(
     aspect_ratio: str = "16:9",
     resolution: str = "720p",
     image_url: Optional[str] = None,
+    reference_image_urls: Optional[Union[str, List[str]]] = None,
+    voice_id: Optional[str] = None,
 ) -> ToolResponse:
-    """Generate a short video with xAI Grok Imagine.
+    """Generate a short video with xAI Grok Imagine (video-1.5 by default).
+
+    Modes:
+
+    * **text-to-video** — prompt only (default model: grok-imagine-video-1.5,
+      supports native 1080p).
+    * **image-to-video** — pass ``image_url`` as the first frame.
+    * **reference-to-video** — pass one or more ``reference_image_urls``
+      (and optional ``voice_id``). Caps resolution at 720p per xAI docs.
 
     Args:
         prompt (str):
             What the video should show.  Describe action, subject,
-            camera movement, and style — Aurora handles cinematic
-            cues well.
+            camera movement, and style.  For reference-to-video you may
+            tag images as ``<IMAGE_1>`` / ``<IMAGE_2>`` … in the prompt.
         duration (int, optional):
             Clip length in seconds (1-15).  Falls back to the plugin's
             configured default (5s) if omitted.
@@ -211,20 +216,24 @@ async def generate_video_grok(
             Defaults to "16:9".
         resolution (str, optional):
             One of "480p", "540p", "720p", "1080p".  Defaults to "720p".
-            ``1080p`` is only supported on ``grok-imagine-video-1.5``
-            image-to-video.
+            ``1080p`` requires grok-imagine-video-1.5 and is only valid
+            for text-to-video / image-to-video (not reference-to-video).
         image_url (str, optional):
-            Reference image for image-to-video.  Accepts HTTPS URL,
-            ``data:image/...;base64,...`` URI, or a local filesystem
-            path (auto-inlined as data URI).  Plain ``http://`` is
-            rejected.  When provided, switches to image-to-video and
-            defaults the model to ``grok-imagine-video-1.5``.
+            First-frame image for image-to-video.  HTTPS URL, data URI,
+            or local path.  Mutually exclusive with
+            ``reference_image_urls``.
+        reference_image_urls (str | list[str], optional):
+            One or more reference images for reference-to-video (up to
+            3 recommended).  Same URL / data URI / path forms as
+            ``image_url``.  Can be a list or a comma-separated string.
+        voice_id (str, optional):
+            Optional preset TTS voice for reference-to-video audio
+            (e.g. ``eve``).  Only used with reference-to-video; ignored
+            otherwise.  Availability may be region-limited by xAI.
 
     Returns:
-        ToolResponse: Contains the generated video as a local file path
-        (downloaded from xAI's CDN) plus a brief text description.
-        Errors are returned as text-only ToolResponses with the failure
-        reason — the tool never raises.
+        ToolResponse with a local video path and a short text summary.
+        Errors are text-only ToolResponses — the tool never raises.
     """
     try:
         cfg = _get_tool_config() or {}
@@ -254,33 +263,67 @@ async def generate_video_grok(
             )
 
         raw_image = str(image_url).strip() if image_url else ""
-        has_image = bool(raw_image)
+        ref_list = _coerce_str_list(reference_image_urls)
+        voice = (voice_id or "").strip() or None
+
+        if raw_image and ref_list:
+            return _text_error(
+                "Pass either image_url (image-to-video first frame) OR "
+                "reference_image_urls (reference-to-video), not both.",
+            )
+        if voice and not ref_list and not raw_image:
+            # voice alone is valid on ref2v with reference_audios only —
+            # treat as reference-to-video without images.
+            pass
+
+        mode: str
         resolved_image_url: Optional[str] = None
-        if has_image:
+        resolved_refs: List[str] = []
+
+        if ref_list or (voice and not raw_image):
+            mode = "reference-to-video"
+            if len(ref_list) > DOCUMENTED_MAX_REFERENCE_IMAGES:
+                logger.warning(
+                    "[grok-video] %d reference images > documented max %d; "
+                    "sending anyway (server is source of truth)",
+                    len(ref_list),
+                    DOCUMENTED_MAX_REFERENCE_IMAGES,
+                )
+            try:
+                resolved_refs = [_normalize_image_url(u) for u in ref_list]
+            except _SourceImageError as e:
+                return _text_error(str(e))
+        elif raw_image:
+            mode = "image-to-video"
             try:
                 resolved_image_url = _normalize_image_url(raw_image)
             except _SourceImageError as e:
                 return _text_error(str(e))
+        else:
+            mode = "text-to-video"
 
-        model, model_err = _resolve_model(
-            cfg.get("model"),
-            has_image=has_image,
-        )
-        if model_err:
-            return _text_error(model_err)
+        model = _resolve_model(cfg.get("model"))
 
-        if resolution == "1080p" and model not in _MODELS_ALLOWING_1080P:
+        if mode == "reference-to-video" and model not in _MODELS_ALLOWING_1080P:
+            # ref2v is a 1.5 feature; fail fast if user forced legacy model.
             return _text_error(
-                "1080p is only supported on grok-imagine-video-1.5 "
-                "image-to-video. Pass image_url (and leave model "
-                "auto-route / set model to grok-imagine-video-1.5), "
-                "or use 720p/480p/540p.",
+                "reference-to-video requires grok-imagine-video-1.5 "
+                f"(got model={model}). Clear the plugin model override "
+                "or set it to grok-imagine-video-1.5.",
             )
-        if resolution == "1080p" and not has_image:
-            return _text_error(
-                "1080p requires image-to-video on "
-                "grok-imagine-video-1.5 — pass image_url.",
-            )
+
+        if resolution == "1080p":
+            if model not in _MODELS_ALLOWING_1080P:
+                return _text_error(
+                    "1080p is only supported on grok-imagine-video-1.5 "
+                    "(text-to-video and image-to-video). Use 720p or switch "
+                    "model to grok-imagine-video-1.5.",
+                )
+            if mode == "reference-to-video":
+                return _text_error(
+                    "1080p is not supported for reference-to-video "
+                    "(xAI caps ref2v at 720p). Use 720p or lower.",
+                )
 
         base_url = (cfg.get("base_url") or DEFAULT_BASE).strip().rstrip("/")
         poll_timeout = float(
@@ -295,28 +338,42 @@ async def generate_video_grok(
                 "into the plugin config.",
             )
 
-        modality = "image" if has_image else "text"
         logger.info(
-            "[grok-video] model=%s ratio=%s res=%s dur=%ds modality=%s creds=%s",
+            "[grok-video] model=%s mode=%s ratio=%s res=%s dur=%ds "
+            "refs=%d voice=%s creds=%s",
             model,
+            mode,
             aspect_ratio,
             resolution,
             effective_duration,
-            modality,
+            len(resolved_refs),
+            voice or "-",
             source,
         )
 
-        payload = {
+        payload: dict = {
             "model": model,
             "prompt": prompt,
             "duration": effective_duration,
             "aspect_ratio": aspect_ratio,
             "resolution": resolution,
         }
-        # Docs + live probe: image-to-video must use image.url object,
-        # not top-level image_url (top-level is treated as t2v → 400 on 1.5).
-        if has_image:
+        if mode == "image-to-video":
+            # Docs + live probe: i2v uses image.url object, not top-level
+            # image_url (top-level is treated as t2v).
             payload["image"] = {"url": resolved_image_url}
+        elif mode == "reference-to-video":
+            if resolved_refs:
+                payload["reference_images"] = [
+                    {"url": u} for u in resolved_refs
+                ]
+            if voice:
+                payload["reference_audios"] = [{"voice_id": voice}]
+            if not resolved_refs and not voice:
+                return _text_error(
+                    "reference-to-video needs reference_image_urls "
+                    "and/or voice_id.",
+                )
 
         async with httpx.AsyncClient(timeout=DEFAULT_HTTP_TIMEOUT_S) as client:
             submit_resp = await client.post(
@@ -370,8 +427,8 @@ async def generate_video_grok(
                     type="text",
                     text=(
                         f"Generated video with {model} "
-                        f"(ratio={aspect_ratio}, res={resolution}, "
-                        f"dur={effective_duration}s, modality={modality}, "
+                        f"(mode={mode}, ratio={aspect_ratio}, "
+                        f"res={resolution}, dur={effective_duration}s, "
                         f"creds={source})\n"
                         f"Prompt: {prompt}\n"
                         f"Saved to: {local_path}"
@@ -396,11 +453,7 @@ async def _poll_for_video(
     timeout_s: float,
     interval_s: float = DEFAULT_POLL_INTERVAL_S,
 ) -> Optional[str]:
-    """Poll the xAI job-status endpoint until the video URL appears.
-
-    Returns the URL on success, ``None`` if the timeout expires without
-    a terminal state.  Raises ``RuntimeError`` on explicit job failure.
-    """
+    """Poll the xAI job-status endpoint until the video URL appears."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         await asyncio.sleep(interval_s)
@@ -408,7 +461,8 @@ async def _poll_for_video(
             f"{base_url}/videos/{request_id}",
             headers={"Authorization": f"Bearer {bearer}"},
         )
-        if resp.status_code != 200:
+        # 200 = ready-ish body; 202 = still pending (normal for async jobs).
+        if resp.status_code not in (200, 202):
             logger.warning(
                 "[grok-video] poll HTTP %s for %s: %s",
                 resp.status_code,
@@ -416,11 +470,11 @@ async def _poll_for_video(
                 resp.text[:200],
             )
             continue
-        body = resp.json()
+        try:
+            body = resp.json()
+        except Exception:
+            continue
         status = (body.get("status") or body.get("state") or "").lower()
-        # xAI surfaces the asset under data[0].url; tolerate either
-        # the wrapped or flat shape since the API has flipped between
-        # them across versions.
         data = body.get("data")
         if isinstance(data, list) and data:
             row = data[0]
@@ -430,11 +484,13 @@ async def _poll_for_video(
             return body["video"]["url"]
         if body.get("url"):
             return body["url"]
+        if status in ("pending", "processing", "queued", "running", "in_progress"):
+            continue
         if status in ("completed", "succeeded", "done", "success"):
             raise RuntimeError(
                 f"Job {request_id} completed but no video URL in: {body!r}",
             )
-        if status in ("failed", "error", "cancelled"):
+        if status in ("failed", "error", "cancelled", "expired"):
             raise RuntimeError(
                 f"xAI job {request_id} terminated with status={status}: "
                 f"{body.get('error') or body}",
@@ -446,8 +502,6 @@ async def _download_video(url: str) -> str:
     media_dir = DEFAULT_MEDIA_DIR / "grok_video"
     media_dir.mkdir(parents=True, exist_ok=True)
     timestamp = int(time.time() * 1000)
-    # xAI URLs end in .mp4 most of the time; if not, default to mp4 —
-    # the container is always H.264/AAC right now.
     ext = ".mp4"
     for candidate in (".mp4", ".mov", ".webm"):
         if candidate in url.lower():

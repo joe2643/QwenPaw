@@ -2952,3 +2952,105 @@ async def test_resolve_lid_prefers_fullname_when_set():
 
     out = await ch._resolve_lid(client, "x@lid", MagicMock())
     assert out["name"] == "Bob Saved"
+
+
+# ===================================================================
+# TestAutoReconnectKeepaliveZombie
+# ===================================================================
+
+
+class TestAutoReconnectKeepaliveZombie:
+    """Regression for 2026-07-28: KeepAliveTimeout left ``_connected=True``,
+    so ``_auto_reconnect`` claimed success without a fresh ConnectedEv and
+    the channel went silent for ~1h until a full channel restart.
+    """
+
+    def test_socket_is_live_uses_client(self):
+        ch = _make_channel()
+        ch._client.is_connected = True
+        assert ch._socket_is_live() is True
+        ch._client.is_connected = False
+        assert ch._socket_is_live() is False
+        ch._client = None
+        assert ch._socket_is_live() is False
+
+    def test_socket_is_live_swallows_client_errors(self):
+        ch = _make_channel()
+
+        class _Boom:
+            @property
+            def is_connected(self):
+                raise RuntimeError("client broken")
+
+        ch._client = _Boom()
+        assert ch._socket_is_live() is False
+
+    @pytest.mark.asyncio
+    async def test_reconnect_does_not_succeed_on_stale_connected_flag(self):
+        """Stale ``_connected=True`` alone must not short-circuit reconnect."""
+        ch = _make_channel()
+        ch._stopping = False
+        ch._connected = True  # the pre-keepalive stale flag
+        ch._client.is_connected = False
+        ch._client.disconnect = AsyncMock()
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+
+        async def _fake_connect():
+            # Never fires ConnectedEv / never brings socket up — old bug
+            # would still report success because _connected stayed True.
+            return done
+
+        ch._client.connect = AsyncMock(side_effect=_fake_connect)
+        ch._connect_task = None
+
+        original_sleep = asyncio.sleep
+
+        async def _sleep(delay=1):
+            # Abort after the first incomplete attempt is observed.
+            ch._stopping = True
+
+        asyncio.sleep = _sleep  # type: ignore
+        try:
+            await ch._auto_reconnect()
+        finally:
+            asyncio.sleep = original_sleep  # type: ignore
+
+        # Must NOT claim connected; stale flag must have been cleared.
+        assert ch._connected is False
+        ch._client.connect.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reconnect_succeeds_only_with_fresh_connected_and_socket(self):
+        ch = _make_channel()
+        ch._stopping = False
+        ch._connected = True  # stale
+        ch._client.is_connected = False
+        ch._client.disconnect = AsyncMock()
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+
+        async def _fake_connect():
+            # Fresh ConnectedEv + live socket after connect
+            ch._connected = True
+            ch._client.is_connected = True
+            return done
+
+        ch._client.connect = AsyncMock(side_effect=_fake_connect)
+        ch._connect_task = None
+
+        original_sleep = asyncio.sleep
+
+        async def _sleep(delay=1):
+            return
+
+        asyncio.sleep = _sleep  # type: ignore
+        try:
+            await ch._auto_reconnect()
+        finally:
+            asyncio.sleep = original_sleep  # type: ignore
+
+        assert ch._connected is True
+        assert ch._socket_is_live() is True
+        ch._client.connect.assert_awaited()
+        ch._client.disconnect.assert_awaited()

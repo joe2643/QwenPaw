@@ -824,6 +824,12 @@ class WhatsAppChannel(BaseChannel):
 
         @self._client.event(KeepAliveTimeoutEv)
         async def on_keepalive_timeout(client, evt):
+            # Must clear the flag: KeepAliveTimeout means the socket is
+            # already dead, but DisconnectedEv may never fire.  Leaving
+            # ``_connected=True`` makes ``_auto_reconnect`` declare success
+            # without a fresh ConnectedEv (seen 2026-07-28: 1h zombie after
+            # "reconnected on attempt 1" with no "connected as phone=" log).
+            self._connected = False
             _schedule_reconnect(15, "keepalive timeout")
 
     async def start(self) -> None:
@@ -945,6 +951,12 @@ class WhatsAppChannel(BaseChannel):
 
         @self._client.event(KeepAliveTimeoutEv)
         async def on_keepalive_timeout(client, evt):
+            # Must clear the flag: KeepAliveTimeout means the socket is
+            # already dead, but DisconnectedEv may never fire.  Leaving
+            # ``_connected=True`` makes ``_auto_reconnect`` declare success
+            # without a fresh ConnectedEv (seen 2026-07-28: 1h zombie after
+            # "reconnected on attempt 1" with no "connected as phone=" log).
+            self._connected = False
             _schedule_reconnect(15, "keepalive timeout")
 
         # Start connection - connect_task must be kept running
@@ -2694,12 +2706,27 @@ class WhatsAppChannel(BaseChannel):
 
     # ── Outbound send ─────────────────────────────────────────────────
 
+    def _socket_is_live(self) -> bool:
+        """Authoritative neonize socket state (not the stale flag)."""
+        if self._client is None:
+            return False
+        try:
+            return bool(self._client.is_connected)
+        except Exception:
+            return False
+
     async def _auto_reconnect(self):
         """Attempt to reconnect the WhatsApp neonize client after disconnect.
 
         Uses a lock (instantiated lazily in __init__ / here so asyncio.Lock
         has a running loop) to prevent concurrent reconnect attempts. Retries
         with exponential backoff indefinitely (capped at 5 minutes).
+
+        Success requires a *fresh* ConnectedEv (``_connected`` cleared before
+        each attempt) **and** ``client.is_connected``.  Trusting a stale
+        ``_connected=True`` alone caused silent zombies after KeepAliveTimeout
+        (2026-07-28: reclaim reported success with no ConnectedEv log, then
+        zero inbound for ~1h until channel restart).
         """
         # Bail if a deliberate stop() is in progress — no reconnect race.
         if self._stopping:
@@ -2728,12 +2755,23 @@ class WhatsAppChannel(BaseChannel):
                 attempt += 1
                 logger.info("whatsapp: reconnect attempt %d...", attempt)
                 try:
+                    # Stale success guard: never inherit pre-disconnect flag.
+                    self._connected = False
+
                     # Stop old connection if still lingering
                     if self._connect_task and not self._connect_task.done():
                         self._connect_task.cancel()
                         try:
                             await self._connect_task
                         except (asyncio.CancelledError, Exception):
+                            pass
+
+                    # Best-effort disconnect so connect() does not stack on a
+                    # half-dead socket (common after KeepAliveTimeout).
+                    if self._client is not None:
+                        try:
+                            await self._client.disconnect()
+                        except Exception:
                             pass
 
                     # After 2 failed reuses, recreate the neonize client
@@ -2747,7 +2785,14 @@ class WhatsAppChannel(BaseChannel):
                     # neonize to re-read the db — if a fresh QR scan
                     # landed in between, the new device row picks up
                     # and pairing completes cleanly.
-                    if attempt > 2:
+                    #
+                    # Also recreate earlier when the socket never comes
+                    # back after a clean reconnect try (attempt 2): pure
+                    # connect() reuse after keepalive often leaves a
+                    # socket that reports connected but never delivers
+                    # MessageEv until a full client rebuild / channel
+                    # restart.
+                    if attempt > 1:
                         try:
                             db_path = str(self._auth_dir / "neonize.db")
                             self._client = NewAClient(name=db_path)
@@ -2763,8 +2808,8 @@ class WhatsAppChannel(BaseChannel):
                                 "(attempt %d) — re-reading device from db",
                                 attempt,
                             )
-                            # Fall through to start() so handlers are
-                            # registered against the new client.
+                            # Fall through so handlers are registered
+                            # against the new client.
                             await self._rewire_handlers()
                         except Exception as e:
                             logger.error(
@@ -2777,19 +2822,28 @@ class WhatsAppChannel(BaseChannel):
                     # Wait for ConnectedEv to set self._connected. Break the
                     # wait into short sleeps so stop() still has a chance to
                     # interrupt us before we claim success.
-                    for _ in range(5):
+                    for _ in range(8):
                         if self._stopping:
                             logger.info(
                                 "whatsapp: stop() during reconnect wait — aborting",
                             )
                             return
                         await asyncio.sleep(1)
-                    if self._connected:
+                        if self._connected and self._socket_is_live():
+                            break
+                    if self._connected and self._socket_is_live():
                         logger.info(
                             "whatsapp: reconnected on attempt %d",
                             attempt,
                         )
                         return
+                    logger.warning(
+                        "whatsapp: reconnect attempt %d incomplete "
+                        "(_connected=%s, socket=%s)",
+                        attempt,
+                        self._connected,
+                        self._socket_is_live(),
+                    )
                 except Exception as e:
                     logger.error(
                         "whatsapp: reconnect attempt %d failed: %s",
@@ -3543,10 +3597,7 @@ class WhatsAppChannel(BaseChannel):
         # ``_connected`` can stay True after a forced logout, so trust the
         # socket over the flag — that mismatch is exactly the zombie state
         # the QR/pair teardown guard exists for.
-        try:
-            socket_live = bool(self._client.is_connected)
-        except Exception:
-            socket_live = False
+        socket_live = self._socket_is_live()
         if not (self._connected and socket_live):
             return {
                 "channel": self.channel,

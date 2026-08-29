@@ -1,9 +1,9 @@
 {
   "id": "grok-video-tool",
   "name": "Grok Video Tool",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "type": "tool",
-  "description": "Generate short videos with xAI Grok Imagine (text-to-video via grok-imagine-video; image-to-video via grok-imagine-video-1.5). image_url accepts https URL, data URI, or local path.",
+  "description": "Generate short videos with xAI Grok Imagine video-1.5 (text-to-video, image-to-video, reference-to-video). Default model grok-imagine-video-1.5; supports native 1080p for T2V/I2V. Images accept https URL, data URI, or local path.",
   "author": "QwenPaw",
   "entry": {
     "backend": "grok_video.py"
@@ -14,7 +14,7 @@
     "tools": [
       {
         "name": "generate_video_grok",
-        "description": "Generate a short video from a text prompt (or text + reference image) using xAI Grok Imagine. Auto-routes: no image → grok-imagine-video (t2v); with image_url → grok-imagine-video-1.5 (i2v). image_url accepts https URL, data URI, or local filesystem path (auto-inlined). Generation typically takes 30-90s+; the tool blocks until ready and returns a local file path.",
+        "description": "Generate a short video with xAI Grok Imagine (default grok-imagine-video-1.5). Modes: text-to-video (prompt only); image-to-video (image_url as first frame); reference-to-video (reference_image_urls + optional voice_id). 1080p supported for T2V/I2V on 1.5; ref2v max 720p. Duration 1-15s. Blocks until ready; returns a local file path.",
         "icon": "🎬",
         "requires_config": false,
         "config_fields": [
@@ -31,8 +31,8 @@
             "label": "Model override (optional)",
             "type": "text",
             "required": false,
-            "placeholder": "auto: t2v=grok-imagine-video / i2v=grok-imagine-video-1.5",
-            "help": "Leave empty for auto-route. grok-imagine-video supports t2v+i2v. grok-imagine-video-1.5 is i2v-only (requires image_url) and is the only model that accepts 1080p i2v."
+            "placeholder": "grok-imagine-video-1.5",
+            "help": "Default: grok-imagine-video-1.5 (T2V+I2V+ref2v, 1080p for T2V/I2V). Override with grok-imagine-video for the cheaper legacy tier (no 1080p / no ref2v)."
           },
           {
             "name": "default_duration",

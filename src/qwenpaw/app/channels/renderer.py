@@ -163,6 +163,10 @@ class MessageRenderer:
     def message_to_parts(self, message: Any) -> List[_OutgoingPart]:
         """Convert Message to list of sendable parts (runtime Content)."""
         from qwenpaw.agents.context.scroll.serialize import strip_headline
+        from qwenpaw.constant import (
+            AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY,
+            AUTO_MEMORY_SEARCH_TEXT,
+        )
         from qwenpaw.schemas import MessageType
 
         msg_type = getattr(message, "type", None)
@@ -173,6 +177,31 @@ class MessageRenderer:
             not s.display_config.show_thinking
             and msg_type == MessageType.REASONING
         ):
+            return []
+
+        # Never broadcast synthetic auto_memory_search injections.
+        # Multi-agent rooms re-ingest other bots' visible text as new turns.
+        meta = getattr(message, "metadata", None) or {}
+        if not isinstance(meta, dict):
+            meta = {}
+        nested_meta = meta.get("metadata") if isinstance(meta, dict) else None
+        if not isinstance(nested_meta, dict):
+            nested_meta = {}
+        original_name = meta.get("original_name") or getattr(
+            message,
+            "name",
+            None,
+        )
+        if (
+            original_name == "memory_search"
+            or meta.get("auto_memory_search_internal")
+            or nested_meta.get("auto_memory_search_internal")
+            or meta.get(AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY)
+            or nested_meta.get(AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY)
+        ):
+            logger.debug(
+                "renderer: suppress auto_memory_search synthetic message",
+            )
             return []
 
         logger.debug(
@@ -400,6 +429,13 @@ class MessageRenderer:
                 # Hide the scroll headline (⟦ … ⟧) from display; it stays in
                 # context and the durable index. No-op when absent.
                 text = strip_headline(c.text)
+                # Defense: never send the synthetic auto-memory fixed sentence
+                # even if a model echoes it as the whole reply.
+                if text and text.strip() == AUTO_MEMORY_SEARCH_TEXT:
+                    logger.debug(
+                        "renderer: drop AUTO_MEMORY_SEARCH_TEXT echo",
+                    )
+                    continue
                 if text:
                     result.append(TextContent(text=text))
             elif ctype == ContentType.REFUSAL and getattr(c, "refusal", None):
@@ -460,6 +496,39 @@ class MessageRenderer:
                             ),
                         )
         if not result and msg_type and not suppressed_tool_data:
+            # Intentional silence: every text block was emptied by
+            # strip_headline (e.g. scroll silent-skip
+            # ``<!-- [[ ... ]] -->`` markers) and/or is the synthetic
+            # auto-memory fixed sentence. Stay silent — do NOT emit a
+            # "[Message type: ...]" placeholder (seen live 2026-07-28 on
+            # WhatsApp dual-tag skip turns).
+            if content:
+                text_blocks = [
+                    c
+                    for c in content
+                    if getattr(c, "type", None) == ContentType.TEXT
+                ]
+                non_text = [
+                    c
+                    for c in content
+                    if getattr(c, "type", None) != ContentType.TEXT
+                ]
+                # Only treat as intentional silence when we had text and
+                # nothing non-text remained unrendered (media still wants
+                # the placeholder path if somehow empty).
+                if text_blocks and not non_text:
+
+                    def _is_silent_text(c: Any) -> bool:
+                        stripped = strip_headline(
+                            getattr(c, "text", "") or "",
+                        ).strip()
+                        return (
+                            not stripped
+                            or stripped == AUTO_MEMORY_SEARCH_TEXT
+                        )
+
+                    if all(_is_silent_text(c) for c in text_blocks):
+                        return []
             result = [TextContent(text=f"[Message type: {msg_type}]")]
         return result
 

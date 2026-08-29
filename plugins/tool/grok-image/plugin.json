@@ -1,9 +1,9 @@
 {
   "id": "grok-image-tool",
   "name": "Grok Image Tool",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "tool",
-  "description": "Generate and edit images using xAI Grok Imagine (Aurora). Two tools: generate_image_grok (text-to-image) and edit_image_grok (image-to-image / multi-image edit).",
+  "description": "Generate and edit images using xAI Grok Imagine. Default model grok-imagine-image-2.0 (Image 2.0). Two tools: generate_image_grok (text-to-image) and edit_image_grok (image-to-image / multi-image edit, up to 5 refs). quality=low|medium is 2.0-only; older slugs grok-imagine-image-quality and grok-imagine-image still overridable.",
   "author": "QwenPaw",
   "entry": {
     "backend": "grok_image.py"
@@ -14,7 +14,7 @@
     "tools": [
       {
         "name": "generate_image_grok",
-        "description": "Generate a new image from a text prompt using xAI Grok Imagine (Aurora). Text-to-image only — to edit an existing image, use edit_image_grok instead.",
+        "description": "Generate a new image from a text prompt using xAI Grok Imagine Image 2.0. Text-to-image only — to edit an existing image, use edit_image_grok instead.",
         "icon": "🎨",
         "requires_config": false,
         "config_fields": [
@@ -31,8 +31,8 @@
             "label": "Model",
             "type": "text",
             "required": false,
-            "placeholder": "grok-imagine-image-quality",
-            "help": "xAI image model id. Default: grok-imagine-image-quality. Use grok-imagine-image for the cheaper/faster tier."
+            "placeholder": "grok-imagine-image-2.0",
+            "help": "xAI image model id. Default: grok-imagine-image-2.0. Older slugs: grok-imagine-image-quality ($0.05) or grok-imagine-image ($0.02)."
           },
           {
             "name": "resolution",
@@ -56,7 +56,7 @@
       },
       {
         "name": "edit_image_grok",
-        "description": "Edit an existing image (image-to-image) or compose from multiple references (multi-image edit) using xAI Grok Imagine. Source images accept http(s) URL, data: URI, or local file path (read off disk + inline base64, capped at 20 MB).",
+        "description": "Edit an existing image (image-to-image) or compose from multiple references using xAI Grok Imagine Image 2.0 (up to 5 refs). Source images accept http(s) URL, data: URI, or local file path (read off disk + inline base64, capped at 20 MB).",
         "icon": "🖼️",
         "requires_config": false,
         "config_fields": [
@@ -73,8 +73,8 @@
             "label": "Model",
             "type": "text",
             "required": false,
-            "placeholder": "grok-imagine-image-quality",
-            "help": "xAI image model id. Default: grok-imagine-image-quality."
+            "placeholder": "grok-imagine-image-2.0",
+            "help": "xAI image model id. Default: grok-imagine-image-2.0. Older slugs still work."
           },
           {
             "name": "timeout",
@@ -91,6 +91,6 @@
     ],
     "api_key_url": "https://console.x.ai/team/default/api-keys",
     "api_key_hint": "Optional — if not set, the tools use your xAI OAuth login (run `qwenpaw xai login`). Get an API key from console.x.ai if you prefer.",
-    "model_url": "https://docs.x.ai/docs/models"
+    "model_url": "https://docs.x.ai/developers/model-capabilities/images/generation"
   }
 }

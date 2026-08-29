@@ -44,10 +44,14 @@ logger = logging.getLogger(__name__)
 # the wild).  A user with a genuinely huge PSD should resize first.
 _MAX_LOCAL_IMAGE_BYTES = 20 * 1024 * 1024
 
-# Quality is xAI's recommended default since 2026-05-15 (grok-imagine-image-pro
-# was deprecated on that date).  Plain ``grok-imagine-image`` still works but
-# is the fast/cheap tier.
-DEFAULT_MODEL = "grok-imagine-image-quality"
+# Image 2.0 shipped 2026-08-07 (consumer + API). Live GET /v1/models on
+# 2026-08-13 still lists all three image slugs:
+#   grok-imagine-image-2.0      — new default, $0.04; optional quality=low|medium
+#   grok-imagine-image-quality  — older flagship, $0.05
+#   grok-imagine-image          — cheap/fast, $0.02
+# Plugin config ``model`` or a per-call ``model`` arg can still pin the
+# older slugs.  ``quality`` is only accepted by Image 2.0 (docs 2026-08).
+DEFAULT_MODEL = "grok-imagine-image-2.0"
 # xAI splits the surface across two paths: ``/generations`` for pure
 # text-to-image, ``/edits`` for image-to-image and multi-image edit.
 # Sending ``image`` to ``/generations`` does NOT 4xx — the server
@@ -58,24 +62,42 @@ DEFAULT_ENDPOINT_GENERATE = f"{DEFAULT_BASE_URL}/images/generations"
 DEFAULT_ENDPOINT_EDIT = f"{DEFAULT_BASE_URL}/images/edits"
 DEFAULT_TIMEOUT_S = 120.0
 
-# xAI's public docs (as of 2026-05) cap multi-image edit at 3 source
-# images, but the real limit may differ per account tier and xAI has
-# shipped limit increases without doc updates before.  We log a warning
-# above this threshold rather than hard-clipping, so future limit bumps
-# work without a client release — if the request 400s, the server's
-# message is the source of truth.
-DOCUMENTED_MAX_REFERENCE_IMAGES = 3
+# Image 2.0 consumer/news copy (2026-08-07) says multi-ref accepts up
+# to 5 inputs.  The older /images/edits docs still say 3.  We warn
+# above 5 rather than hard-clipping — if the request 400s, the
+# server's message is the source of truth.
+DOCUMENTED_MAX_REFERENCE_IMAGES = 5
 
 # xAI accepts the X.com canonical ratios; we expose the friendlier
 # {landscape, square, portrait} triad to the LLM and map here.  The
 # agent has trouble emitting exact ratios reliably (e.g. "16:9" vs
-# "16x9") so giving it an enum keeps the call valid.
+# "16x9") so giving it an enum keeps the call valid.  Image 2.0 also
+# documents extra photography / banner / phone ratios — those pass
+# through unchanged if the caller already sent a wire value.
 _ASPECT_MAP = {
     "landscape": "16:9",
     "square": "1:1",
     "portrait": "9:16",
 }
+_VALID_ASPECT_RATIOS = {
+    "1:1",
+    "16:9",
+    "9:16",
+    "4:3",
+    "3:4",
+    "3:2",
+    "2:3",
+    "2:1",
+    "1:2",
+    "19.5:9",
+    "9:19.5",
+    "20:9",
+    "9:20",
+    "auto",
+}
 _VALID_RESOLUTIONS = {"1k", "2k"}
+_VALID_QUALITIES = {"low", "medium"}
+_QUALITY_MODELS = {"grok-imagine-image-2.0"}
 
 
 # ============================================================================
@@ -87,24 +109,35 @@ async def generate_image_grok(
     prompt: str,
     aspect_ratio: str = "landscape",
     resolution: Optional[str] = None,
+    model: Optional[str] = None,
+    quality: Optional[str] = None,
 ) -> ToolResponse:
-    """Generate a new image with xAI Grok Imagine (Aurora).
+    """Generate a new image with xAI Grok Imagine.
 
+    Default model is Image 2.0 (``grok-imagine-image-2.0``).
     Text-to-image only. To edit an existing image, use the
     ``edit_image_grok`` tool instead — it hits a different xAI
     endpoint (``/v1/images/edits``) that actually references the source.
 
     Args:
         prompt (str):
-            Text description of the image.  Be specific — Aurora rewards
-            detailed prompts with composition, lighting, and style cues.
+            Text description of the image.  Be specific — Image 2.0
+            rewards detailed prompts with composition, lighting, layout,
+            and typography cues.
         aspect_ratio (str, optional):
-            One of "landscape" (16:9), "square" (1:1), "portrait" (9:16).
+            Friendly names "landscape" (16:9), "square" (1:1),
+            "portrait" (9:16), or a wire ratio such as "3:2" / "auto".
             Defaults to "landscape".
         resolution (str, optional):
             "1k" or "2k".  Defaults to the plugin's configured resolution
-            (which itself defaults to "1k").  "2k" requires a Premium+
-            xAI subscription and costs more.
+            (which itself defaults to "1k").  "2k" costs more.
+        model (str, optional):
+            xAI image model id.  Default ``grok-imagine-image-2.0``.
+            Older slugs still work: ``grok-imagine-image-quality``
+            ($0.05) and ``grok-imagine-image`` ($0.02).
+        quality (str, optional):
+            Image 2.0 only: ``low`` or ``medium`` (API default medium).
+            Ignored / rejected for older slugs.
 
     Returns:
         ToolResponse: Contains the generated image (URL or local path)
@@ -113,10 +146,12 @@ async def generate_image_grok(
     try:
         cfg = _get_tool_config("generate_image_grok") or {}
 
-        if aspect_ratio not in _ASPECT_MAP:
+        mapped_ratio = _resolve_aspect_ratio(aspect_ratio)
+        if mapped_ratio is None:
             return _text_error(
                 f"Invalid aspect_ratio '{aspect_ratio}'. "
-                f"Must be one of: {', '.join(_ASPECT_MAP)}",
+                f"Use landscape/square/portrait or a wire ratio such as "
+                f"{', '.join(sorted(_VALID_ASPECT_RATIOS))}.",
             )
         effective_resolution = (
             (resolution or cfg.get("resolution") or "1k").strip().lower()
@@ -127,7 +162,7 @@ async def generate_image_grok(
                 f"Must be one of: {', '.join(sorted(_VALID_RESOLUTIONS))}",
             )
 
-        model = (cfg.get("model") or DEFAULT_MODEL).strip()
+        model = (model or cfg.get("model") or DEFAULT_MODEL).strip()
         endpoint = (
             (cfg.get("endpoint") or "").strip() or DEFAULT_ENDPOINT_GENERATE
         )
@@ -141,17 +176,28 @@ async def generate_image_grok(
             "model": model,
             "prompt": prompt,
             "n": 1,
-            "aspect_ratio": _ASPECT_MAP[aspect_ratio],
+            "aspect_ratio": mapped_ratio,
             "resolution": effective_resolution,
         }
+        qerr = _apply_quality(payload, model, quality)
+        if qerr:
+            return _text_error(qerr)
 
         logger.info(
-            "[grok-image] generate model=%s ratio=%s res=%s creds=%s",
+            "[grok-image] generate model=%s ratio=%s res=%s quality=%s creds=%s",
             model,
-            _ASPECT_MAP[aspect_ratio],
+            mapped_ratio,
             effective_resolution,
+            payload.get("quality") or "-",
             source,
         )
+
+        extras = (
+            f"ratio={mapped_ratio}, res={effective_resolution}, "
+            f"creds={source}"
+        )
+        if payload.get("quality"):
+            extras += f", quality={payload['quality']}"
 
         return await _post_and_render(
             endpoint=endpoint,
@@ -160,10 +206,7 @@ async def generate_image_grok(
             timeout=timeout,
             mode_label="text-to-image",
             prompt_echo=prompt,
-            extras=(
-                f"ratio={aspect_ratio}, res={effective_resolution}, "
-                f"creds={source}"
-            ),
+            extras=extras,
         )
 
     except httpx.TimeoutException:
@@ -177,9 +220,14 @@ async def edit_image_grok(
     prompt: str,
     image_url: Optional[str] = None,
     reference_image_urls: Optional[List[str]] = None,
+    model: Optional[str] = None,
+    quality: Optional[str] = None,
+    aspect_ratio: Optional[str] = None,
+    resolution: Optional[str] = None,
 ) -> ToolResponse:
-    """Edit or compose images with xAI Grok Imagine (Aurora).
+    """Edit or compose images with xAI Grok Imagine.
 
+    Default model is Image 2.0 (``grok-imagine-image-2.0``).
     Hits ``POST /v1/images/edits`` with one or more source images.
 
     Two sub-modes, picked automatically:
@@ -189,7 +237,7 @@ async def edit_image_grok(
       (subject identity, layout, etc.).
     - **Multi-image edit**: ``prompt`` + ``reference_image_urls``.  Use
       for combining subjects, transferring styles, or composing scenes
-      from references.
+      from references.  Image 2.0 news copy allows up to 5 refs.
 
     Source-image inputs (both ``image_url`` and ``reference_image_urls``
     entries) accept three forms:
@@ -208,10 +256,17 @@ async def edit_image_grok(
             ``reference_image_urls`` is also supplied (use one or the
             other, not both).
         reference_image_urls (list[str], optional):
-            Multiple source images for multi-image editing.  xAI's
-            documented limit is 3 per request; we pass more through with
-            a warning rather than clipping, so any future server-side
-            bump works without a client release.
+            Multiple source images for multi-image editing.  Image 2.0
+            consumer docs say 5; older edit docs still say 3.  We pass
+            more through with a warning rather than clipping.
+        model (str, optional):
+            xAI image model id.  Default ``grok-imagine-image-2.0``.
+        quality (str, optional):
+            Image 2.0 only: ``low`` or ``medium``.
+        aspect_ratio (str, optional):
+            Override output ratio.  Defaults to first input image.
+        resolution (str, optional):
+            "1k" or "2k".
 
     Returns:
         ToolResponse: Contains the generated image (URL or local path)
@@ -227,7 +282,7 @@ async def edit_image_grok(
             )
 
         cfg = _get_tool_config("edit_image_grok") or {}
-        model = (cfg.get("model") or DEFAULT_MODEL).strip()
+        model = (model or cfg.get("model") or DEFAULT_MODEL).strip()
         endpoint = (
             (cfg.get("endpoint") or "").strip() or DEFAULT_ENDPOINT_EDIT
         )
@@ -242,6 +297,26 @@ async def edit_image_grok(
             "prompt": prompt,
             "n": 1,
         }
+        if aspect_ratio:
+            mapped_ratio = _resolve_aspect_ratio(aspect_ratio)
+            if mapped_ratio is None:
+                return _text_error(
+                    f"Invalid aspect_ratio '{aspect_ratio}'. "
+                    f"Use landscape/square/portrait or a wire ratio such as "
+                    f"{', '.join(sorted(_VALID_ASPECT_RATIOS))}.",
+                )
+            payload["aspect_ratio"] = mapped_ratio
+        if resolution:
+            effective_resolution = resolution.strip().lower()
+            if effective_resolution not in _VALID_RESOLUTIONS:
+                return _text_error(
+                    f"Invalid resolution '{effective_resolution}'. "
+                    f"Must be one of: {', '.join(sorted(_VALID_RESOLUTIONS))}",
+                )
+            payload["resolution"] = effective_resolution
+        qerr = _apply_quality(payload, model, quality)
+        if qerr:
+            return _text_error(qerr)
         try:
             refs = [u for u in (reference_image_urls or []) if u]
             if refs:
@@ -288,6 +363,42 @@ async def edit_image_grok(
 # ============================================================================
 # Shared helpers
 # ============================================================================
+
+
+def _resolve_aspect_ratio(raw: str) -> Optional[str]:
+    """Map friendly names or accept a documented wire ratio."""
+    if not raw:
+        return None
+    key = raw.strip()
+    if key in _ASPECT_MAP:
+        return _ASPECT_MAP[key]
+    if key in _VALID_ASPECT_RATIOS:
+        return key
+    return None
+
+
+def _apply_quality(payload: dict, model: str, quality: Optional[str]) -> Optional[str]:
+    """Attach Image 2.0 ``quality`` or return an error string.
+
+    Official docs (2026-08): ``quality`` is only supported on
+    ``grok-imagine-image-2.0``.  Allowed values: low | medium.
+    Omitted → API default medium.
+    """
+    if not quality:
+        return None
+    q = quality.strip().lower()
+    if q not in _VALID_QUALITIES:
+        return (
+            f"Invalid quality '{quality}'. "
+            f"Must be one of: {', '.join(sorted(_VALID_QUALITIES))}."
+        )
+    if model not in _QUALITY_MODELS:
+        return (
+            f"quality={q} is only supported on grok-imagine-image-2.0 "
+            f"(got model={model}). Omit quality or switch model."
+        )
+    payload["quality"] = q
+    return None
 
 
 class _SourceImageError(ValueError):
@@ -395,7 +506,7 @@ async def _post_and_render(
             "xAI response contained neither b64_json nor url",
         )
 
-    model = payload.get("model", "grok-imagine-image-quality")
+    model = payload.get("model", DEFAULT_MODEL)
     return ToolResponse(
         content=[
             DataBlock(
