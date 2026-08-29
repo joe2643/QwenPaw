@@ -90,6 +90,22 @@ def _extract_source_and_filename(block: dict, block_type: str):
         if url:
             parsed = urllib.parse.urlparse(url)
             filename = os.path.basename(parsed.path) or None
+            # Signed media-server URLs all share the same path (e.g.
+            # ``/media?t=...&sig=...``), so a bare basename collides when
+            # one message carries multiple private URLs.  Mix the query
+            # string into the name so each download lands in its own file.
+            if parsed.query:
+                import hashlib
+
+                query_hash = hashlib.md5(
+                    parsed.query.encode("utf-8"),
+                ).hexdigest()[:8]
+                name, dot, ext = (filename or "download").rpartition(".")
+                filename = (
+                    f"{name}_{query_hash}{dot}{ext}"
+                    if dot
+                    else f"{name}_{query_hash}"
+                )
 
     return source, filename
 
@@ -322,6 +338,43 @@ async def _process_local_data_block(
     """Process a local AgentScope DataBlock and return its file path."""
     source = getattr(block, "source", None)
     url = str(getattr(source, "url", "")) if source else ""
+
+    # Handle private HTTP URLs on DataBlocks by downloading them locally.
+    # Remote LLM endpoints cannot reach loopback/private hosts, so the
+    # URL must be fetched and inlined just like the legacy dict path.
+    if url.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+        is_private = hostname.startswith(
+            (
+                "127.",
+                "localhost",
+                "::1",
+                "0.0.0.0",
+                "10.",
+                "192.168.",
+            ),
+        ) or hostname.startswith("172.") and hostname.split(".")[1] in {
+            str(i) for i in range(16, 32)
+        }
+        if not is_private:
+            return None
+        block_type = getattr(block, "type", "")
+        if block_type not in ("image", "video"):
+            return None
+        local_path = await _process_single_file_block(
+            {"type": "url", "url": url},
+            None,
+        )
+        if local_path:
+            message_content[index] = _update_block_with_local_path(
+                block,
+                block_type,
+                local_path,
+            )
+            return local_path
+        return None
+
     if not url.startswith("file://"):
         return None
 
