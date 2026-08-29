@@ -359,8 +359,14 @@ async def _process_local_data_block(
         }
         if not is_private:
             return None
-        block_type = getattr(block, "type", "")
-        if block_type not in ("image", "video"):
+        # DataBlock.type is always "data"; the media kind lives in
+        # source.media_type (e.g. "image/png", "video/mp4").
+        media_type = getattr(source, "media_type", "") or ""
+        if media_type.startswith("image/"):
+            block_type = "image"
+        elif media_type.startswith("video/"):
+            block_type = "video"
+        else:
             return None
         local_path = await _process_single_file_block(
             {"type": "url", "url": url},
