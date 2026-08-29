@@ -669,7 +669,6 @@ class ChannelConfig(BaseModel):
     sip: SIPChannelConfig = SIPChannelConfig()
     wecom: WecomConfig = WecomConfig()
     xiaoyi: XiaoYiConfig = XiaoYiConfig()
-    weixin: WeixinConfig = WeixinConfig()
     whatsapp: WhatsAppConfig = WhatsAppConfig()
     signal: SignalConfig = SignalConfig()
     yuanbao: YuanbaoConfig = YuanbaoConfig()

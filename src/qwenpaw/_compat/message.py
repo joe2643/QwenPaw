@@ -139,10 +139,24 @@ def _coerce_block(block: Any) -> Any:
         source = block.get("source")
         if source is None:
             return block
-        return DataBlock(
-            source=_coerce_source(source, btype),
-            name=block.get("name"),
-        )
+        try:
+            return DataBlock(
+                source=_coerce_source(source, btype),
+                name=block.get("name"),
+            )
+        except Exception:
+            # A source we cannot coerce (e.g. a relative path that is
+            # neither a valid URL nor a bare filesystem path) must not
+            # kill the whole message — degrade it to a text placeholder.
+            raw_url = ""
+            if isinstance(source, Mapping):
+                raw_url = str(source.get("url") or source.get("data") or "")
+            return {
+                "type": "text",
+                "text": (
+                    f"[{btype} could not be restored: {raw_url or 'unknown'}]"
+                ),
+            }
     if btype == "tool_use":
         raw = block.get("input") or block.get("raw_input") or "{}"
         if isinstance(raw, str):

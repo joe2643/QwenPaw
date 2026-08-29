@@ -279,8 +279,10 @@ class TestViewImage:
 
     @pytest.mark.asyncio
     @patch("qwenpaw.agents.tools.view_media._check_multimodal_support")
-    async def test_local_image_file(self, mock_support, tmp_path):
+    @patch("qwenpaw.agents.tools.view_media._resolve_signed_media_url")
+    async def test_local_image_file(self, mock_signed, mock_support, tmp_path):
         mock_support.return_value = True
+        mock_signed.return_value = None
         img = tmp_path / "photo.png"
         Image.new("RGB", (2, 2), color="red").save(img)
         result = await view_image(str(img))
@@ -299,14 +301,17 @@ class TestViewImage:
         [(".bmp", "BMP"), (".tiff", "TIFF")],
     )
     @patch("qwenpaw.agents.tools.view_media._check_multimodal_support")
+    @patch("qwenpaw.agents.tools.view_media._resolve_signed_media_url")
     async def test_local_image_converts_to_png(
         self,
+        mock_signed,
         mock_support,
         tmp_path,
         suffix,
         image_format,
     ):
         mock_support.return_value = True
+        mock_signed.return_value = None
         img = tmp_path / f"photo{suffix}"
         Image.new("RGB", (2, 2), color="green").save(
             img,
@@ -326,12 +331,15 @@ class TestViewImage:
 
     @pytest.mark.asyncio
     @patch("qwenpaw.agents.tools.view_media._check_multimodal_support")
+    @patch("qwenpaw.agents.tools.view_media._resolve_signed_media_url")
     async def test_tiff_with_jpeg_suffix_converts_to_png(
         self,
+        mock_signed,
         mock_support,
         tmp_path,
     ):
         mock_support.return_value = True
+        mock_signed.return_value = None
         img = tmp_path / "misleading.jpg"
         Image.new("RGB", (2, 2), color="yellow").save(
             img,
@@ -350,12 +358,15 @@ class TestViewImage:
 
     @pytest.mark.asyncio
     @patch("qwenpaw.agents.tools.view_media._check_multimodal_support")
+    @patch("qwenpaw.agents.tools.view_media._resolve_signed_media_url")
     async def test_local_image_uses_detected_mime(
         self,
+        mock_signed,
         mock_support,
         tmp_path,
     ):
         mock_support.return_value = True
+        mock_signed.return_value = None
         img = tmp_path / "misleading.jpg"
         Image.new("RGB", (2, 2), color="blue").save(img, format="PNG")
 
@@ -438,12 +449,15 @@ class TestViewImage:
 
     @pytest.mark.asyncio
     @patch("qwenpaw.agents.tools.view_media._check_multimodal_support")
+    @patch("qwenpaw.agents.tools.view_media._resolve_signed_media_url")
     async def test_overwritten_path_preserves_each_version(
         self,
+        mock_signed,
         mock_support,
         tmp_path,
     ):
         mock_support.return_value = True
+        mock_signed.return_value = None
         img = tmp_path / "preview.png"
         Image.new("RGB", (2, 2), color="red").save(img)
         first = await view_image(str(img))

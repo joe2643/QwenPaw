@@ -522,7 +522,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         # Session save is the normal end-of-reply flush point: by now the
         # assistant Msg has stopped growing, so the log gets its final
         # form.
-        self._flush_context_to_log()
+        flush = getattr(self, "_flush_context_to_log", None)
+        if callable(flush):
+            flush()
         state = getattr(self, "state", None)
         if state is None:
             return {}
@@ -563,7 +565,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
             self._sanitize_loaded_context()
             # The restored window is already on disk from the run that
             # produced it — don't re-append it on resume.
-            self._mark_context_logged()
+            mark_logged = getattr(self, "_mark_context_logged", None)
+            if callable(mark_logged):
+                mark_logged()
             # Rehydrate the scroll manager's bookkeeping so the restored window
             # is recognized as already durable (no re-append on resume).
             cm = getattr(self, "_context_manager", None)

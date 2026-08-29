@@ -356,10 +356,17 @@ async def test_update_agent_preserves_nested_pydantic_types(
 
     captured: list[AgentProfileConfig] = []
 
-    def _capture_save(agent_id, cfg):
+    async def _capture_update(agent_id, updater):
+        cfg = agents_router.load_agent_config(agent_id).model_copy(deep=True)
+        updater(cfg)
         captured.append(cfg)
+        return cfg
 
-    monkeypatch.setattr(agents_router, "save_agent_config", _capture_save)
+    monkeypatch.setattr(
+        agents_router,
+        "update_agent_config_async",
+        _capture_update,
+    )
 
     # Caller sends a new active_model — the payload value must round-
     # trip through update_agent without losing its pydantic type.
@@ -379,7 +386,7 @@ async def test_update_agent_preserves_nested_pydantic_types(
         request=SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace())),
     )
 
-    assert captured, "save_agent_config was not called"
+    assert captured, "update_agent_config_async was not called"
     saved = captured[0]
     assert isinstance(
         saved.active_model,

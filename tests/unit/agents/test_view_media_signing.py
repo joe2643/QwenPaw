@@ -78,8 +78,10 @@ def test_media_data_block_wildcard_when_unknown():
 
 @pytest.mark.asyncio
 async def test_view_image_prefers_signed_url(tmp_path, monkeypatch):
+    from PIL import Image
+
     img = tmp_path / "shot.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n0000")
+    Image.new("RGB", (1, 1), color="red").save(img)
 
     monkeypatch.setattr(vm, "_check_multimodal_support", lambda *a, **k: True)
 
@@ -100,8 +102,10 @@ async def test_view_image_prefers_signed_url(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_view_image_falls_back_to_file_url(tmp_path, monkeypatch):
+    from PIL import Image
+
     img = tmp_path / "shot.png"
-    img.write_bytes(b"\x89PNG\r\n\x1a\n0000")
+    Image.new("RGB", (1, 1), color="red").save(img)
 
     monkeypatch.setattr(vm, "_check_multimodal_support", lambda *a, **k: True)
 
@@ -113,7 +117,8 @@ async def test_view_image_falls_back_to_file_url(tmp_path, monkeypatch):
     chunk = await vm.view_image(str(img))
 
     data_block = chunk.content[0]
-    assert str(data_block.source.url).startswith("file://")
+    # v2.1.0 freezes local images to base64 when no signed URL is available.
+    assert data_block.source.type == "base64"
 
 
 @pytest.mark.asyncio

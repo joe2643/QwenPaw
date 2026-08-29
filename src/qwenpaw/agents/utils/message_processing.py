@@ -377,31 +377,6 @@ async def _process_single_block(
             }
             source = block["source"]
 
-    # Skip download for already-public HTTPS image/video URLs.  The
-    # primary reason to download was to base64-inline for the model
-    # request, but modern vision endpoints (z.ai, mimo, qwen-vl,
-    # gemini SDK) all fetch the URL server-side — keeping the URL
-    # is faster (no 60s wait + 4MB→5MB inline), survives transient
-    # Cloudflare hiccups, and matches the URL-form normalization
-    # already done in view_image / view_video.  Audio + file blocks
-    # still download because audio mode needs local file for
-    # transcription / format conversion and file blocks need local
-    # paths for tool consumption.
-    if (
-        block_type in ("image", "video")
-        and isinstance(source, dict)
-        and source.get("type") == "url"
-    ):
-        url = source.get("url", "")
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme in ("http", "https"):
-            logger.debug(
-                "Skipping download for public %s URL: %s",
-                block_type,
-                url[:120],
-            )
-            return None
-
     try:
         local_path = await _process_single_file_block(source, filename)
 
@@ -560,31 +535,16 @@ async def process_file_and_media_blocks_in_message(msg) -> None:
 
         if downloaded_files:
             lang = load_config().agents.language
-            # Prepend all upload notes to the top of the message so
-            # the agent reads "files X, Y were downloaded to these
-            # paths" *before* it reads the media blocks and the
-            # user's command.  Inserting next to each media block
-            # used to work but agents still misread them — the
-            # command at the bottom drew attention, and the
-            # interleaved notes read like repeated user captions.
-            # Grouped at the top, inside <system-note>, they look
-            # unambiguously like a system preamble.  Iteration order
-            # matches ``downloaded_files`` so the note sequence
-            # mirrors the media sequence.
-            notes: list[dict] = []
-            for _i, local_path in downloaded_files:
-                inner = (
+            for i, local_path in reversed(downloaded_files):
+                text = (
                     f"用户上传文件，已经下载到 {local_path}"
                     if lang == "zh"
                     else f"User uploaded a file, downloaded to {local_path}"
                 )
-                notes.append(
-                    TextBlock(
-                        type="text",
-                        text=f"<system-note>{inner}</system-note>",
-                    ),
+                message.content.insert(
+                    i + 1,
+                    TextBlock(type="text", text=text),
                 )
-            message.content = [*notes, *message.content]
 
     await freeze_local_images_async(messages)
 

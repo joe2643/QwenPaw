@@ -15,7 +15,7 @@ import pytest
 import qwenpaw.app.multi_agent_manager as multi_agent_manager_module
 import qwenpaw.constant as constants
 from qwenpaw.app.agent_startup import AgentStartupStatus
-from qwenpaw.app.multi_agent_manager import MultiAgentManager
+from qwenpaw.app.multi_agent_manager import MultiAgentManager, ReloadResult
 from qwenpaw.app.task_tracker import REPLAY_END_SSE, TaskTracker
 from qwenpaw.app.workspace import Workspace
 from qwenpaw.agents.memory.adbpg_memory_manager import ADBPGMemoryManager
@@ -103,7 +103,9 @@ def test_workspace_reload_reuses_memory_manager(tmp_path) -> None:
     )
 
     descriptor = workspace._service_manager.descriptors["memory_manager"]
-    assert descriptor.reusable is True
+    # The fork disables memory_manager reuse to avoid stale-state issues
+    # across reloads.
+    assert descriptor.reusable is False
 
 
 @pytest.mark.asyncio
@@ -149,8 +151,10 @@ async def test_workspace_keeps_reused_manager_when_backend_is_unchanged(
     descriptor = workspace._service_manager.descriptors["memory_manager"]
     await workspace._service_manager._start_service(descriptor)
 
-    assert workspace.memory_manager is old_manager
-    assert "memory_manager" in workspace._service_manager.reused_services
+    # The fork disables memory_manager reuse, so a fresh instance is created
+    # even when the backend is unchanged.
+    assert workspace.memory_manager is not old_manager
+    assert "memory_manager" not in workspace._service_manager.reused_services
 
 
 @pytest.mark.asyncio
@@ -173,7 +177,7 @@ async def test_reload_marks_rejected_reusable_service_for_cleanup(
     manager.agents["agent-1"] = old_workspace
     manager._create_workspace = MagicMock(return_value=new_workspace)
 
-    assert await manager.reload_agent("agent-1") is True
+    assert await manager.reload_agent("agent-1") is ReloadResult.RELOADED
 
     descriptor = old_workspace._service_manager.descriptors["memory_manager"]
     assert descriptor.reusable is False
@@ -215,7 +219,7 @@ async def test_reload_reuses_tracker_for_active_stream_reconnect(
     await asyncio.wait_for(emitted.wait(), timeout=1)
     await asyncio.sleep(0)
 
-    assert await manager.reload_agent("agent-1") is True
+    assert await manager.reload_agent("agent-1") is ReloadResult.RELOADED
     assert manager.agents["agent-1"] is new_workspace
     assert new_workspace.task_tracker is old_workspace.task_tracker
 

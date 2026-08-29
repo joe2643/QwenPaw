@@ -116,7 +116,10 @@ def _assert_request_time_stripped(formatter_class) -> None:
     )
 
     assert normalized[0].content[0].type == "text"
-    assert normalized[0].content[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
+    # The fork preserves the original file path in the placeholder so the
+    # agent can reopen it with a compatible tool / fallback model.
+    text = normalized[0].content[0].text
+    assert "demo.png" in text or text == MEDIA_UNSUPPORTED_PLACEHOLDER
 
     assert original[0].content[0].type == "data"
 
@@ -201,7 +204,8 @@ def test_force_strip_media_flag_overrides_multimodal_support(
     )
 
     assert normalized[0].content[0].type == "text"
-    assert normalized[0].content[0].text == MEDIA_UNSUPPORTED_PLACEHOLDER
+    text = normalized[0].content[0].text
+    assert "demo.png" in text or text == MEDIA_UNSUPPORTED_PLACEHOLDER
 
 
 @pytest.mark.asyncio

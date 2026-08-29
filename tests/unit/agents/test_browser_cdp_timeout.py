@@ -11,7 +11,7 @@ import asyncio
 
 import pytest
 
-from qwenpaw.agents.tools import browser_control as bc
+from qwenpaw.agents.tools.deprecated_browser import browser_control as bc
 
 
 class _HangingChromium:
