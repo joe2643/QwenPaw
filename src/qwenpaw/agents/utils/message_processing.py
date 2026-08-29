@@ -373,11 +373,24 @@ async def _process_local_data_block(
             None,
         )
         if local_path:
-            message_content[index] = _update_block_with_local_path(
-                block,
-                block_type,
-                local_path,
-            )
+            # DataBlock is a Pydantic model; rebuild it with the local
+            # file URL rather than using the dict-only updater.
+            if hasattr(block, "model_copy"):
+                new_source = {
+                    "type": "url",
+                    "url": _local_file_url(local_path),
+                    "media_type": media_type
+                    or _media_type_from_path(local_path),
+                }
+                message_content[index] = block.model_copy(
+                    update={"source": new_source},
+                )
+            else:
+                message_content[index] = _update_block_with_local_path(
+                    block,
+                    block_type,
+                    local_path,
+                )
             return local_path
         return None
 
