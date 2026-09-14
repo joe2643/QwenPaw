@@ -261,6 +261,19 @@ class ClaudeOAuthStatus(BaseModel):
         None,
         description="Reason credentials " "could not be loaded, if any",
     )
+    state: Literal["ok", "borrowed", "expired", "missing", "error"] = Field(
+        "ok",
+        description=(
+            "ok: own chain healthy. borrowed: own chain dead, serving on "
+            "the Claude Code CLI's access token (degraded, will lapse). "
+            "expired: own chain dead and nothing to borrow — model calls "
+            "are failing. missing: never logged in. error: unreadable."
+        ),
+    )
+    borrowed_from: Optional[str] = Field(
+        None,
+        description="Credentials file copaw is borrowing from, if any",
+    )
 
 
 class CodexOAuthStatus(BaseModel):
@@ -450,7 +463,9 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
     from ...providers.claude_auth import (
         _DEAD_REFRESH_TOKENS,
         ClaudeAuth,
+        _cli_credentials_path,
         _resolve_credentials_path,
+        cli_borrow_seconds_left,
     )
 
     path = _resolve_credentials_path()
@@ -459,24 +474,45 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
         creds = auth._creds  # populated synchronously by ClaudeAuth.__init__
         assert creds is not None
         # A parseable file is not the same as a working login: once the
-        # refresh-token chain has idled out, the tokens on disk are junk
-        # and copaw is only serving because it borrowed the CLI's access
-        # token.  Reporting "logged in · expires in 0s" there would be
-        # actively misleading, and re-login is exactly what the user must
-        # do — so report it as logged-out, which also makes the panel
-        # surface the copy-able login command.
+        # refresh-token chain has expired, the tokens on disk are junk.
+        # Reporting "logged in · expires in 0s" there would be actively
+        # misleading, and re-login is exactly what the user must do — so
+        # report it as logged-out, which also makes the panel surface the
+        # login action.  Whether copaw can still limp along on the CLI's
+        # token decides between a warning and an outage.
         if creds.refresh_token in _DEAD_REFRESH_TOKENS:
+            dead = (
+                "Refresh token expired — it carries a hard expiry set at "
+                "login (about four weeks) that refreshing and keepalive "
+                "cannot extend."
+            )
+            left = cli_borrow_seconds_left(creds.credentials_path)
+            if left is not None:
+                return ClaudeOAuthStatus(
+                    logged_in=False,
+                    state="borrowed",
+                    borrowed_from=str(_cli_credentials_path()),
+                    credentials_path=str(creds.credentials_path),
+                    expires_in_s=left,
+                    scopes=list(creds.scopes),
+                    subscription=creds.subscription_type,
+                    error=(
+                        f"{dead} copaw is running on a borrowed "
+                        "access_token from the Claude Code CLI, which is "
+                        "a stopgap; re-login to restore its own."
+                    ),
+                )
             return ClaudeOAuthStatus(
                 logged_in=False,
+                state="expired",
                 credentials_path=str(creds.credentials_path),
-                expires_in_s=creds.seconds_until_expiry,
+                expires_in_s=0,
                 scopes=list(creds.scopes),
                 subscription=creds.subscription_type,
                 error=(
-                    "Refresh token expired — the chain idled out (it dies "
-                    "after some days with no traffic). copaw is running on "
-                    "a borrowed access_token from the Claude Code CLI, "
-                    "which is a stopgap; re-login to restore its own."
+                    f"{dead} The Claude Code CLI's token is stale too, so "
+                    "there is nothing to fall back on and claude-oauth "
+                    "model calls are failing. Re-login now."
                 ),
             )
         return ClaudeOAuthStatus(
@@ -489,12 +525,14 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
     except FileNotFoundError as e:
         return ClaudeOAuthStatus(
             logged_in=False,
+            state="missing",
             credentials_path=str(path),
             error=str(e),
         )
     except Exception as e:
         return ClaudeOAuthStatus(
             logged_in=False,
+            state="error",
             credentials_path=str(path),
             error=f"{type(e).__name__}: {e}",
         )

@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ...providers.oauth import (
+    ClaudeOAuthFlow,
     OAuthSessionStore,
     OpenRouterOAuthFlow,
 )
@@ -30,6 +31,7 @@ _session_store = OAuthSessionStore()
 # Registry of OAuth flows by provider_id
 _OAUTH_FLOWS: dict[str, OAuthFlow] = {
     "openrouter": OpenRouterOAuthFlow(),
+    "claude-oauth": ClaudeOAuthFlow(),
 }
 
 
@@ -80,6 +82,22 @@ class OAuthStartResponse(BaseModel):
     )
 
 
+class OAuthCompleteRequest(BaseModel):
+    """Body for the manual-code completion step."""
+
+    state: str = Field(
+        ...,
+        description="State token returned by /oauth/start",
+    )
+    code: str = Field(
+        ...,
+        description=(
+            "Authorization code pasted by the user; the "
+            "'<code>#<state>' form the provider displays is accepted"
+        ),
+    )
+
+
 class OAuthStatusResponse(BaseModel):
     """Response for OAuth status endpoint."""
 
@@ -113,7 +131,7 @@ async def start_oauth(
     _session_store.create(
         provider_id=provider_id,
         state=result.state,
-        code_verifier="",
+        code_verifier=result.code_verifier,
         callback_url=callback_url,
     )
 
@@ -198,6 +216,69 @@ async def oauth_callback(
         )
 
     return HTMLResponse(content=_success_html(provider_id))
+
+
+@router.post(
+    "/{provider_id}/oauth/complete",
+    response_model=OAuthStatusResponse,
+    summary="Complete a manual-code OAuth flow",
+)
+async def complete_oauth(
+    provider_id: str,
+    body: OAuthCompleteRequest,
+    manager: ProviderManager = Depends(_get_provider_manager),
+) -> OAuthStatusResponse:
+    """Finish a flow whose provider cannot redirect back to us.
+
+    Claude Code's OAuth client only accepts Anthropic's own code-display
+    callback, so there is no callback hop to hang the exchange off —
+    the user pastes the code and this endpoint does what
+    :func:`oauth_callback` does for redirect flows.
+    """
+    flow = _get_flow(provider_id)
+    session = _session_store.get(body.state)
+    if not session or session.provider_id != provider_id:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Login session expired or invalid — start the login "
+                "again."
+            ),
+        )
+
+    try:
+        token_result = await flow.exchange(
+            code=body.code,
+            state=session.state,
+            code_verifier=session.code_verifier,
+            callback_url=session.callback_url,
+        )
+    except Exception as exc:
+        logger.exception(f"OAuth exchange failed for {provider_id}")
+        _session_store.fail(session.state, str(exc))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Authorization failed: {exc}",
+        ) from exc
+
+    # Flows whose credentials do not live in provider config (Claude
+    # writes a credentials file) persist themselves and say so.
+    if await flow.persist(token_result):
+        _session_store.complete(session.state, {})
+        return OAuthStatusResponse(status="completed")
+
+    credential = flow.get_credential_dict(token_result)
+    if not credential:
+        _session_store.fail(session.state, "No credentials returned")
+        raise HTTPException(
+            status_code=400,
+            detail="No credentials received.",
+        )
+    if not manager.update_provider(provider_id, credential):
+        _session_store.fail(session.state, "Provider not found")
+        raise HTTPException(status_code=404, detail="Provider not found.")
+    _session_store.complete(session.state, credential)
+    return OAuthStatusResponse(status="completed")
 
 
 @router.get(

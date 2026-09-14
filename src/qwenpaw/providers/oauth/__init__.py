@@ -3,6 +3,7 @@
 
 from .base import OAuthFlow, OAuthStartResult, OAuthTokenResult
 from .session_store import OAuthSessionStore
+from .claude_flow import ClaudeOAuthFlow
 from .openrouter_flow import OpenRouterOAuthFlow
 
 __all__ = [
@@ -11,4 +12,5 @@ __all__ = [
     "OAuthTokenResult",
     "OAuthSessionStore",
     "OpenRouterOAuthFlow",
+    "ClaudeOAuthFlow",
 ]

@@ -219,4 +219,12 @@ export const providerApi = {
         providerId,
       )}/oauth/status?state=${encodeURIComponent(state)}`,
     ),
+
+  /** Finish a ``manual_code`` flow — the user pastes the code the
+   *  provider displayed, since it cannot redirect back to the console. */
+  completeOAuth: (providerId: string, state: string, code: string) =>
+    request<{ status: string; error?: string }>(
+      `/providers/${encodeURIComponent(providerId)}/oauth/complete`,
+      { method: "POST", body: JSON.stringify({ state, code }) },
+    ),
 };

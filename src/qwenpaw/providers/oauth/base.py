@@ -25,7 +25,16 @@ class OAuthStartResult(BaseModel):
     )
     flow_type: str = Field(
         default="browser_redirect",
-        description="OAuth flow type: browser_redirect or device_code",
+        description=(
+            "OAuth flow type: browser_redirect, device_code or manual_code"
+        ),
+    )
+    code_verifier: str = Field(
+        default="",
+        description=(
+            "PKCE verifier the caller must stash in the session so the "
+            "later exchange can prove it started this flow"
+        ),
     )
 
 
@@ -81,6 +90,17 @@ class OAuthFlow(ABC):
         raise NotImplementedError(
             f"{self.provider_id} does not support token refresh",
         )
+
+    async def persist(self, result: OAuthTokenResult) -> bool:
+        """Store the credentials somewhere other than provider config.
+
+        Returns True when the flow has taken care of persistence itself,
+        which tells the router to skip the provider-config write.  Most
+        providers keep an API key in config and want the default (False);
+        Claude Code's chain lives in a credentials *file* shared with the
+        CLI, so its flow overrides this.
+        """
+        return False
 
     def get_credential_dict(
         self,

@@ -37,6 +37,17 @@
     "yes": "Yes",
     "no": "No"
   },
+  "claudeAuth": {
+    "borrowedTitle": "Claude login expired — running on a borrowed token",
+    "expiredTitle": "Claude login expired — Claude model calls are failing",
+    "loginAgain": "Log in again",
+    "loginTitle": "Log in to Claude",
+    "loginStep1": "1. Open the Claude login page and approve access.",
+    "openLoginPage": "Open Claude login page",
+    "loginStep2": "2. Copy the code Anthropic shows you and paste it below.",
+    "codePlaceholder": "Paste the code here",
+    "finishLogin": "Finish login"
+  },
   "desktop": {
     "closeWindow": {
       "title": "Close Window",

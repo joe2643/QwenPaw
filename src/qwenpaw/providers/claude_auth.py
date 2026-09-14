@@ -166,6 +166,83 @@ def _is_invalid_grant(resp: httpx.Response) -> bool:
 
 
 @dataclass
+class _LenderPeek:
+    """What borrowing from the CLI's credentials file *would* yield.
+
+    ``problem`` is set when the lender exists but cannot be used; it is
+    phrased for a log line.  Kept side-effect free so the console's
+    status poll can ask "could we borrow?" without logging or mutating.
+    """
+
+    path: Path
+    access_token: str = ""
+    expires_at_ms: int = 0
+    seconds_left: int = 0
+    problem: str | None = None
+
+
+def _peek_cli_lender(own_path: Path) -> _LenderPeek | None:
+    """Inspect ``~/.claude``'s token for borrowing, without borrowing.
+
+    Returns ``None`` when there is silently nothing to borrow from
+    (fallback disabled, copaw *is* the CLI dir, no file, no token).
+    """
+    if not _cli_fallback_enabled():
+        return None
+
+    cli_path = _cli_credentials_path()
+    try:
+        # If copaw *is* the CLI dir there is nothing to borrow from —
+        # the dead chain is the only chain.
+        if cli_path.resolve() == own_path.resolve():
+            return None
+    except OSError:
+        return None
+    if not cli_path.exists():
+        return None
+
+    try:
+        oauth = json.loads(cli_path.read_text()).get("claudeAiOauth") or {}
+    except (OSError, json.JSONDecodeError) as exc:
+        return _LenderPeek(
+            path=cli_path,
+            problem=f"cannot read fallback credentials {cli_path}: {exc}",
+        )
+
+    access = oauth.get("accessToken")
+    expires_at = oauth.get("expiresAt")
+    if not access or not isinstance(expires_at, (int, float)):
+        return None
+
+    left = int((int(expires_at) - time.time() * 1000) / 1000)
+    if left <= REFRESH_SAFETY_MARGIN_S:
+        return _LenderPeek(
+            path=cli_path,
+            seconds_left=left,
+            problem=(
+                f"fallback credentials {cli_path} are stale too "
+                f"({left}s left) — cannot borrow.  Re-login: "
+                f"{_relogin_hint(own_path)}"
+            ),
+        )
+    return _LenderPeek(
+        path=cli_path,
+        access_token=str(access),
+        expires_at_ms=int(expires_at),
+        seconds_left=left,
+    )
+
+
+def cli_borrow_seconds_left(own_path: Path) -> int | None:
+    """Seconds of life in the token copaw could borrow right now, or
+    ``None`` if a dead chain would have nothing to fall back on."""
+    lender = _peek_cli_lender(own_path)
+    if lender is None or lender.problem:
+        return None
+    return lender.seconds_left
+
+
+@dataclass
 class ClaudeCredential:
     access_token: str
     refresh_token: str
@@ -303,55 +380,22 @@ class ClaudeAuth:
         global _last_borrow_warn_at
 
         assert self._creds is not None
-        if not _cli_fallback_enabled():
+        lender = _peek_cli_lender(self._path)
+        if lender is None:
             return False
-
-        cli_path = _cli_credentials_path()
-        try:
-            # If copaw *is* the CLI dir there is nothing to borrow from —
-            # the dead chain is the only chain.
-            if cli_path.resolve() == self._path.resolve():
-                return False
-        except OSError:
+        if lender.problem:
+            logger.warning("[ClaudeAuth] %s", lender.problem)
             return False
-        if not cli_path.exists():
-            return False
-
-        try:
-            oauth = (
-                json.loads(cli_path.read_text()).get("claudeAiOauth") or {}
-            )
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning(
-                "[ClaudeAuth] cannot read fallback credentials %s: %s",
-                cli_path,
-                exc,
-            )
-            return False
-
-        access = oauth.get("accessToken")
-        expires_at = oauth.get("expiresAt")
-        if not access or not isinstance(expires_at, (int, float)):
-            return False
-
-        left = int((int(expires_at) - time.time() * 1000) / 1000)
-        if left <= REFRESH_SAFETY_MARGIN_S:
-            logger.warning(
-                "[ClaudeAuth] fallback credentials %s are stale too "
-                "(%ds left) — cannot borrow.  Re-login: %s",
-                cli_path,
-                left,
-                _relogin_hint(self._path),
-            )
-            return False
+        cli_path = lender.path
+        left = lender.seconds_left
 
         self._creds = ClaudeCredential(
-            access_token=str(access),
+            access_token=lender.access_token,
             # Deliberately keep OUR (dead) refresh_token, never the
             # lender's: it keeps us in the borrow path on the next
             # expiry instead of silently hijacking their chain.
             refresh_token=self._creds.refresh_token,
-            expires_at_ms=int(expires_at),
+            expires_at_ms=lender.expires_at_ms,
             credentials_path=self._path,
             scopes=self._creds.scopes,
             subscription_type=self._creds.subscription_type,
@@ -378,7 +422,7 @@ class ClaudeAuth:
             return
         raise ClaudeOAuthChainExpired(
             f"Claude OAuth refresh token in {self._path} has expired "
-            "(no traffic for long enough that the chain aged out) and no "
+            "(its hard expiry passed, or it sat idle too long) and no "
             f"usable token could be borrowed from {_cli_credentials_path()}. "
             f"Re-login with:  {_relogin_hint(self._path)}",
         )
@@ -570,6 +614,64 @@ class ClaudeAuth:
     @property
     def access_token(self) -> str | None:
         return self._creds.access_token if self._creds else None
+
+
+# -------------------------------------------------------------------------
+# Login (console-driven)
+# -------------------------------------------------------------------------
+
+
+def save_login(
+    path: Path,
+    *,
+    access_token: str,
+    refresh_token: str,
+    expires_in: float,
+    scopes: list[str] | None = None,
+    subscription_type: str | None = None,
+) -> None:
+    """Persist a freshly-authorized OAuth chain to ``path``.
+
+    Written the same shape the ``claude`` CLI writes so both consumers
+    can read it, and atomically so a reader never sees a half-file.
+    ``ensure_fresh`` picks the result up via its mtime check, which is
+    why a console login takes effect with **no service restart**.
+    """
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    oauth = raw.get("claudeAiOauth")
+    if not isinstance(oauth, dict):
+        oauth = {}
+
+    # The token this login supersedes may be sitting in the module-level
+    # condemned set; leaving it there leaks an entry per re-login.
+    superseded = oauth.get("refreshToken")
+    if superseded:
+        _DEAD_REFRESH_TOKENS.discard(str(superseded))
+
+    oauth.update(
+        {
+            "accessToken": access_token,
+            "refreshToken": refresh_token,
+            "expiresAt": int(time.time() * 1000) + int(expires_in * 1000),
+        },
+    )
+    if scopes is not None:
+        oauth["scopes"] = list(scopes)
+    if subscription_type is not None:
+        oauth["subscriptionType"] = subscription_type
+    raw["claudeAiOauth"] = oauth
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(raw, indent=2))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    logger.info("[ClaudeAuth] login saved to %s", path)
 
 
 # -------------------------------------------------------------------------

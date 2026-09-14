@@ -739,6 +739,8 @@ export function ProviderConfigModal({
           scopes: [],
           subscription: null,
           error: errMsg,
+          state: "error",
+          borrowed_from: null,
         });
       } else if (isCodexOAuth) {
         setCodexOAuthStatus({

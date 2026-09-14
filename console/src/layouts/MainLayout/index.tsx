@@ -6,6 +6,7 @@ import Sidebar from "../Sidebar";
 import Header from "../Header";
 import ConsolePollService from "../../components/ConsolePollService";
 import { AgentStatusPollingController } from "../../components/AgentStatusPollingController";
+import ClaudeAuthBanner from "../../components/ClaudeAuthBanner";
 import { ChunkErrorBoundary } from "../../components/ChunkErrorBoundary";
 import { useSyncCodingMode } from "../../stores/useSyncCodingMode";
 import styles from "../index.module.less";
@@ -65,6 +66,7 @@ export default function MainLayout() {
           <ConsolePollService />
           <AgentStatusPollingController />
           <Slot name="content.statusBar" kind="fill" />
+          <ClaudeAuthBanner />
           <div className="page-content">
             <ChunkErrorBoundary resetKey={currentPath}>
               <Suspense

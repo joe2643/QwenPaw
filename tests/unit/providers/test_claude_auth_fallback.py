@@ -568,6 +568,113 @@ class TestLoginStatusEndpoint:
         assert status.error is None
 
 
+class TestLoginStatusBannerState:
+    """The console banner keys off ``state``.  ``logged_in`` alone cannot
+    drive it: a dead chain that is still limping on a borrowed token and
+    one with nothing left to borrow are both ``logged_in=False``, but only
+    the second is an outage right now."""
+
+    @pytest.mark.asyncio
+    async def test_dead_chain_with_a_fresh_lender_is_borrowed(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        monkeypatch.setattr(
+            claude_auth,
+            "_resolve_credentials_path",
+            lambda: dirs["own"],
+        )
+        claude_auth._DEAD_REFRESH_TOKENS.add("sk-ant-ort01-own-DEAD")
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "borrowed"
+        assert status.borrowed_from == str(dirs["cli"])
+
+    @pytest.mark.asyncio
+    async def test_dead_chain_with_a_stale_lender_is_expired(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        """This is the state that turns into "Internal error" replies —
+        the banner must not call it a stopgap."""
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_creds(
+            dirs["cli"],
+            access="sk-ant-oat01-cli-STALE",
+            refresh="sk-ant-ort01-cli-PRECIOUS",
+            expires_in_h=-1,
+        )
+        monkeypatch.setattr(
+            claude_auth,
+            "_resolve_credentials_path",
+            lambda: dirs["own"],
+        )
+        claude_auth._DEAD_REFRESH_TOKENS.add("sk-ant-ort01-own-DEAD")
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "expired"
+        assert status.borrowed_from is None
+        assert "borrowed" not in (status.error or "")
+
+    @pytest.mark.asyncio
+    async def test_healthy_chain_is_ok(self, dirs, monkeypatch):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_creds(
+            dirs["own"],
+            access="sk-ant-oat01-own-GOOD",
+            refresh="sk-ant-ort01-own-LIVE",
+            expires_in_h=7,
+        )
+        monkeypatch.setattr(
+            claude_auth,
+            "_resolve_credentials_path",
+            lambda: dirs["own"],
+        )
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "ok"
+
+    @pytest.mark.asyncio
+    async def test_never_logged_in_is_missing_not_expired(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        """Installs that never used claude-oauth must not get a red
+        banner, so "no file" has to stay distinguishable from "died"."""
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        monkeypatch.setattr(
+            claude_auth,
+            "_resolve_credentials_path",
+            lambda: tmp_path / "nowhere" / ".credentials.json",
+        )
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "missing"
+
+    def test_peeking_the_lender_never_mutates_the_auth(self, dirs):
+        """The status endpoint must report, not act: peeking must leave
+        the in-memory credentials exactly as loaded."""
+        auth = ClaudeAuth(dirs["own"])
+        before = auth._creds
+
+        left = claude_auth.cli_borrow_seconds_left(dirs["own"])
+
+        assert left is not None and left > 0
+        assert auth._creds is before
+
+
 class TestKeepalive:
     @pytest.mark.asyncio
     async def test_disabled_interval_returns_immediately(self):
@@ -619,3 +726,99 @@ class TestKeepalive:
         assert len(calls) == 1
         assert calls[0]["url"].endswith("/v1/oauth/token")
         assert slept == [3600]
+
+
+# ---------------------------------------------------------------- #
+# save_login (console-driven /login)                                #
+# ---------------------------------------------------------------- #
+
+
+class TestSaveLogin:
+    """``save_login`` is what the console's OAuth panel calls after it
+    exchanges a pasted authorization code.  It must land a file that the
+    *running* ClaudeAuth picks up with no restart, which means writing
+    every field ``_load()`` hard-requires."""
+
+    def test_writes_a_file_the_loader_accepts(self, tmp_path):
+        path = tmp_path / "copaw" / ".credentials.json"
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-NEW",
+            refresh_token="sk-ant-ort01-NEW",
+            expires_in=28799,
+            scopes=["user:inference", "user:profile"],
+            subscription_type="max",
+        )
+
+        creds = claude_auth.ClaudeAuth(path)._creds
+        assert creds is not None
+        assert creds.access_token == "sk-ant-oat01-NEW"
+        assert creds.refresh_token == "sk-ant-ort01-NEW"
+        assert creds.seconds_until_expiry > 28000
+
+    def test_credentials_file_is_not_world_readable(self, tmp_path):
+        path = tmp_path / "copaw" / ".credentials.json"
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-NEW",
+            refresh_token="sk-ant-ort01-NEW",
+            expires_in=28799,
+        )
+
+        assert (path.stat().st_mode & 0o077) == 0
+
+    def test_retires_the_condemned_token_it_replaces(self, tmp_path):
+        """``_DEAD_REFRESH_TOKENS`` is module-level and never pruned, so a
+        login that supersedes a condemned token must retire it — otherwise
+        every re-login leaks an entry and a token the endpoint later
+        re-issues would be refused without ever being tried."""
+        path = tmp_path / "copaw" / ".credentials.json"
+        _write_creds(
+            path,
+            access="sk-ant-oat01-OLD",
+            refresh="sk-ant-ort01-OLD-DEAD",
+            expires_in_h=-1,
+        )
+        claude_auth._DEAD_REFRESH_TOKENS.add("sk-ant-ort01-OLD-DEAD")
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-NEW",
+            refresh_token="sk-ant-ort01-NEW",
+            expires_in=28799,
+        )
+
+        assert (
+            "sk-ant-ort01-OLD-DEAD" not in claude_auth._DEAD_REFRESH_TOKENS
+        )
+
+    def test_preserves_unrelated_fields_already_in_the_file(self, tmp_path):
+        """Anthropic writes fields we do not model (rateLimitTier,
+        refreshTokenExpiresAt).  Dropping them on login would silently
+        degrade what the CLI and copaw can read back."""
+        path = tmp_path / "copaw" / ".credentials.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "old",
+                        "refreshToken": "old",
+                        "expiresAt": 1,
+                        "rateLimitTier": "default_max",
+                    },
+                },
+            ),
+        )
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-NEW",
+            refresh_token="sk-ant-ort01-NEW",
+            expires_in=28799,
+        )
+
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        assert oauth["rateLimitTier"] == "default_max"

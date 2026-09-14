@@ -84,6 +84,16 @@ export interface BaseUrlOption {
 
 /* ---- OAuth provider status ---- */
 
+/** ``borrowed``: own refresh chain is dead and copaw is running on the
+ *  Claude Code CLI's access token (degraded, will lapse).  ``expired``:
+ *  dead with nothing to borrow — claude-oauth model calls are failing. */
+export type ClaudeOAuthState =
+  | "ok"
+  | "borrowed"
+  | "expired"
+  | "missing"
+  | "error";
+
 export interface ClaudeOAuthStatus {
   logged_in: boolean;
   credentials_path: string;
@@ -91,6 +101,8 @@ export interface ClaudeOAuthStatus {
   scopes: string[];
   subscription: string | null;
   error: string | null;
+  state: ClaudeOAuthState;
+  borrowed_from: string | null;
 }
 
 export interface CodexOAuthStatus {
