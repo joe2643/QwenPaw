@@ -64,7 +64,7 @@ CLAUDE_CODE_IDENTITY = (
 # A recent Claude Code CLI version string; what matters is that it
 # parses as ``claude-cli/<semver>`` — upstream uses this for rough
 # client-version bucketing, not for gating.
-CLAUDE_CLI_VERSION = "2.1.150"
+CLAUDE_CLI_VERSION = "2.1.258"
 
 # Minimum required beta flags.  ``oauth-2025-04-20`` marks the request
 # as OAuth-authed, ``claude-code-20250219`` marks it as coming from the
