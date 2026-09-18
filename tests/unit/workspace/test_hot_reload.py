@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -211,12 +210,15 @@ class TestReloadHotAddRemove:
         ws.workspace_dir = "/tmp/agent_ws"
         ws.agent_id = "trader"
 
-        with patch(
-            "qwenpaw.app.channels.registry.get_channel_registry",
-            return_value={"telegram": _StubChannel},
-        ), patch(
-            "qwenpaw.config.get_available_channels",
-            return_value=("telegram",),
+        with (
+            patch(
+                "qwenpaw.app.channels.registry.get_channel_registry",
+                return_value={"telegram": _StubChannel},
+            ),
+            patch(
+                "qwenpaw.config.get_available_channels",
+                return_value=("telegram",),
+            ),
         ):
             await reload_channel_service(ws, cm)
 
@@ -259,12 +261,15 @@ class TestReloadHotAddRemove:
         ws.workspace_dir = "/tmp/agent_ws"
         ws.agent_id = "trader"
 
-        with patch(
-            "qwenpaw.app.channels.registry.get_channel_registry",
-            return_value={"telegram": MagicMock},
-        ), patch(
-            "qwenpaw.config.get_available_channels",
-            return_value=("telegram",),
+        with (
+            patch(
+                "qwenpaw.app.channels.registry.get_channel_registry",
+                return_value={"telegram": MagicMock},
+            ),
+            patch(
+                "qwenpaw.config.get_available_channels",
+                return_value=("telegram",),
+            ),
         ):
             await reload_channel_service(ws, cm)
 
@@ -301,12 +306,15 @@ class TestReloadHotAddRemove:
         ws.workspace_dir = "/tmp/agent_ws"
         ws.agent_id = "trader"
 
-        with patch(
-            "qwenpaw.app.channels.registry.get_channel_registry",
-            return_value={"telegram": MagicMock},
-        ), patch(
-            "qwenpaw.config.get_available_channels",
-            return_value=("telegram",),
+        with (
+            patch(
+                "qwenpaw.app.channels.registry.get_channel_registry",
+                return_value={"telegram": MagicMock},
+            ),
+            patch(
+                "qwenpaw.config.get_available_channels",
+                return_value=("telegram",),
+            ),
         ):
             await reload_channel_service(ws, cm)
 
@@ -445,10 +453,16 @@ class TestHotReloadChannelState:
         # Use asyncio.run (fresh loop) rather than get_event_loop, which
         # raises "no current event loop" when a prior test's asyncio.run
         # already closed the thread's loop (test-ordering robustness).
-        result = asyncio.run(create_channel_service(ws, mock_cm))
+        published: list = []
+        result = asyncio.run(
+            create_channel_service(ws, mock_cm, published.append),
+        )
         assert (
             result is mock_cm
         ), "create_channel_service must return existing_cm, not create a new one"
+        # 2.2: the factory hands the manager to the ServiceManager through
+        # the publish callback instead of writing ``services`` itself.
+        assert published == [mock_cm]
 
     def test_old_runner_health_false_after_stop(self):
         """When old workspace stops, its runner._health should be False."""

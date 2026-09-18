@@ -10,5 +10,4 @@ export { ToolExecutionLevelCard } from "./ToolExecutionLevelCard";
 export { FallbackVideoModelCard } from "./FallbackVideoModelCard";
 export { FallbackLlmModelCard } from "./FallbackLlmModelCard";
 export { FallbackImageModelCard } from "./FallbackImageModelCard";
-export { ADBPGConfigCard } from "./ADBPGConfigCard";
 export { SteerCard } from "./SteerCard";

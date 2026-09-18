@@ -4,14 +4,24 @@ from models import config
 
 
 def test_text_protocol_defaults_to_openai_compatible(tmp_path, monkeypatch):
+    """An unset protocol is the empty label, which every classifier treats
+    as the keyless-capable OpenAI-compatible transport."""
     config_path = tmp_path / "missing-model-config.json"
     monkeypatch.setenv("CREATOR_MODEL_CONFIG_PATH", str(config_path))
     monkeypatch.delenv("TEXT_PROTOCOL", raising=False)
     config._clear_user_config_cache()
 
     try:
-        assert config.get_text_protocol() == "OpenAI-Compatible"
+        protocol = config.get_text_protocol()
+        assert protocol == ""
+        assert config.is_anthropic_protocol(protocol) is False
+        assert config.is_gemini_protocol(protocol) is False
+        assert config.protocol_requires_api_key(protocol) is False
         assert config.protocol_requires_api_key("OpenAI-Compatible") is False
+        assert (
+            config.chat_url_for("https://gateway.example.test/v1", protocol)
+            == "https://gateway.example.test/v1/chat/completions"
+        )
     finally:
         config._clear_user_config_cache()
 
@@ -66,7 +76,9 @@ def test_text_protocol_reads_request_tool_config():
         config.reset_request_tool_configs(token)
 
 
-def test_vlm_protocol_reuses_text_protocol_when_configured(tmp_path, monkeypatch):
+def test_vlm_protocol_reuses_text_protocol_when_configured(
+    tmp_path, monkeypatch
+):
     config_path = tmp_path / "model_config.json"
     config_path.write_text(
         '{"llm":{"enabled":true,"protocol":"Anthropic Messages"},'

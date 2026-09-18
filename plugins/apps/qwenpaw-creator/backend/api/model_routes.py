@@ -18,7 +18,7 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Body, Header, Request, Response, status
+from fastapi import APIRouter, Body, Header, Query, Request, Response, status
 from pydantic import ValidationError as PydanticValidationError
 
 from domain.errors import ConflictError, StorageIntegrityError, ValidationError
@@ -76,6 +76,7 @@ from .dependencies import (
     resolve_idempotency_key,
 )
 
+from utils.exceptions import redact_url, upstream_status_hint
 from utils.logger import setup_logger
 
 logger = setup_logger("model_routes")
@@ -392,10 +393,10 @@ def _assemble_model_config(
         include_environment
         and os.environ.get("WEB_GROUNDING_VALIDATION_SOURCE")
     ):
-        base["grounding"][
-            "validation_source"
-        ] = validation_source_from_reuse_llm(
-            base["grounding"].get("reuse_llm", True),
+        base["grounding"]["validation_source"] = (
+            validation_source_from_reuse_llm(
+                base["grounding"].get("reuse_llm", True),
+            )
         )
     base["grounding"]["reuse_llm"] = reuse_llm_from_validation_source(
         base["grounding"].get("validation_source") or "",
@@ -461,7 +462,8 @@ def _assemble_model_config(
         field = ".".join(str(part) for part in loc) if loc else "unknown field"
         message = first_error.get("msg", str(exc))
         raise ValidationError(
-            f"模型配置文件不可用: {field} {message}；" "请修正 model_config.json 或重新保存模型配置",
+            f"模型配置文件不可用: {field} {message}；"
+            "请修正 model_config.json 或重新保存模型配置",
         ) from exc
 
 
@@ -642,7 +644,7 @@ def mutate_model_config(
         # The self-review env-override report is response-only state and
         # must never land in the persisted file.
         updated_dict = updated.model_dump(
-            exclude={"self_review": {"env_overrides"}},
+            exclude={"self_review": {"env_overrides", "operator_status"}},
         )
         _encrypt_secret_fields(updated_dict)
 
@@ -686,11 +688,41 @@ def _supports_dashscope_native_search(item: ModelConfigItem) -> bool:
     protocol = item.protocol.casefold()
     host = urlparse(item.base_url).hostname or ""
     return (
-        "dashscope" in protocol or "百炼" in item.protocol or "dashscope" in host
+        "dashscope" in protocol
+        or "百炼" in item.protocol
+        or "dashscope" in host
     )
 
 
-def _ensure_grounding_model_configured(data: ModelConfigData) -> None:
+def _grounding_config_inputs(data: ModelConfigData) -> tuple[dict, ...]:
+    connection_fields = {
+        "model_name",
+        "api_key",
+        "base_url",
+        "protocol",
+        "custom_protocol",
+    }
+    return (
+        data.grounding.model_dump(),
+        _grounding_validation_model(data).model_dump(
+            include=connection_fields,
+        ),
+        _grounding_search_model(data).model_dump(include=connection_fields),
+    )
+
+
+def _ensure_grounding_model_configured(
+    data: ModelConfigData,
+    *,
+    previous: ModelConfigData | None = None,
+) -> None:
+    # Legacy search settings must not prevent unrelated media-model repairs.
+    # Compare resolved secrets and dependencies under the config write lock;
+    # first-time setup and actual grounding edits still require validation.
+    if previous is not None and (
+        _grounding_config_inputs(data) == _grounding_config_inputs(previous)
+    ):
+        return
     grounding = data.grounding
     if not grounding.enabled:
         return
@@ -726,6 +758,47 @@ def _ensure_grounding_model_configured(data: ModelConfigData) -> None:
         raise ValidationError(
             "当前搜索模型不支持 Qwen/DashScope 原生 web_search；请配置 Tavily/Serper，或选择 DashScope（百炼）搜索模型",
         )
+
+
+def _image_backend_for_protocol(protocol: str) -> str:
+    """Map the persisted image protocol label onto a provider switch."""
+
+    lowered = protocol.casefold()
+    # Local fork providers: Codex OAuth gpt-image-2 and xAI Grok Imagine.
+    if "codex" in lowered and "image" in lowered and "oauth" in lowered:
+        return "CODEX_IMAGE2"
+    if "grok" in lowered and ("imagine" in lowered or "xai" in lowered):
+        return "GROK_IMAGINE"
+    if (
+        "dashscope" in lowered
+        or "百炼" in protocol
+        or "token plan" in lowered
+        or "tokenplan" in lowered
+    ):
+        return "DASHSCOPE"
+    if "gemini" in lowered:
+        return "GEMINI"
+    if "volcano" in lowered or "火山" in protocol or "ark" in lowered:
+        return "ARK"
+    if "flux" in lowered or "black forest" in lowered or "bfl" in lowered:
+        return "BFL"
+    if "ideogram" in lowered:
+        return "IDEOGRAM"
+    if "openai" in lowered:
+        return "OPENAI"
+    return ""
+
+
+def _video_backend_for_protocol(protocol: str) -> str:
+    """Map the persisted video protocol label onto a transport backend.
+
+    Delegates to the shared mapping in ``models.config`` so the
+    request-scoped value and every fallback resolve the channel from the
+    same user configuration rule (Bailian hosting vs official Kling/Vidu
+    channels, Volcano Engine, Google Gemini, MiniMax).
+    """
+
+    return model_config.video_backend_for_protocol(protocol) or "wan"
 
 
 def request_tool_configs() -> dict[str, dict[str, Any]]:
@@ -765,32 +838,15 @@ def request_tool_configs() -> dict[str, dict[str, Any]]:
                     "reuse_llm_key": item.reuse_llm_key,
                 },
             )
-        if section == "image" and "dashscope" in item.protocol.casefold():
-            tool_config["_image_backend"] = "DASHSCOPE"
         if section == "image":
-            from models.image.codex_image2_provider import (
-                is_codex_image2_protocol,
-            )
-            from models.image.grok_imagine_provider import (
-                is_grok_imagine_protocol,
-            )
-
-            if is_codex_image2_protocol(item.protocol):
-                tool_config["_image_backend"] = "CODEX_IMAGE2"
-            elif is_grok_imagine_protocol(item.protocol):
-                tool_config["_image_backend"] = "GROK_IMAGINE"
+            image_backend = _image_backend_for_protocol(item.protocol)
+            if image_backend:
+                tool_config["_image_backend"] = image_backend
         if section == "image" and item.translate_model:
             tool_config["translate_model"] = item.translate_model
         if section == "video":
-            protocol_lower = item.protocol.casefold()
-            tool_config["_video_backend"] = (
-                "seedance2"
-                if "volcano" in protocol_lower
-                or "火山" in item.protocol
-                else "grok_imagine"
-                if "grok" in protocol_lower
-                and ("imagine" in protocol_lower or "xai" in protocol_lower)
-                else "wan"
+            tool_config["_video_backend"] = _video_backend_for_protocol(
+                item.protocol,
             )
         configs[tool_name] = tool_config
     grounding = data.grounding
@@ -951,7 +1007,16 @@ async def _validate_section_connectivity(
             "llm",
             {},
         ).get("api_key", "")
-    if not item.get("base_url") or not api_key:
+    # Self-hosted SGLang video serves without authentication unless
+    # started with --api-key, so an empty key is a valid configuration.
+    key_optional = (
+        section == "video"
+        and model_config.video_backend_for_protocol(
+            str(item.get("protocol") or ""),
+        )
+        == "minimax_sglang"
+    )
+    if not item.get("base_url") or (not api_key and not key_optional):
         raise ValidationError(
             f"{section}: 缺少 Base URL 或 API Key，请检查配置",
         )
@@ -1026,6 +1091,11 @@ async def get_model_config() -> ModelConfigData:
         for name, value in forced_review_env_overrides().items()
         if name in env_to_tier
     }
+    # Advanced per-operator resolution (user/auto + dependency probe);
+    # response-only, mirrors the env-override report above.
+    from services.run_review.operator_registry import operator_status_report
+
+    loaded.self_review.operator_status = operator_status_report()
     return _mask_secrets(loaded)
 
 
@@ -1043,30 +1113,52 @@ async def get_resolved_models() -> dict[str, Any]:
     model, so mode workbenches can show the model their element will bill
     against.  Read-only.
     """
-    from models.video_capabilities import (
-        effective_video_model_name,
-        video_backend_key,
-    )
+    from models.video_capabilities import video_model_capability_payload
 
     video_model = model_config.get_video_model_name()
-    backend_key = video_backend_key(video_model)
+    protocol_backend = model_config.get_video_backend()
+    capability = video_model_capability_payload(
+        video_model,
+        protocol_backend,
+    )
     return {
         "video": {
-            "provider": model_config.get_video_backend(),
+            "provider": capability["provider"],
             "model": video_model,
-            "byMode": {
-                mode: effective_video_model_name(
-                    video_model,
-                    mode,
-                    backend_key,
-                )
-                for mode in ("r2v", "t2v", "i2v", "video_edit")
-            },
+            "known": capability["known"],
+            "supportedModes": capability["supportedModes"],
+            "byMode": capability["effectiveModels"],
         },
         "s2v": {
             "model": model_config.get_s2v_model_name(),
         },
     }
+
+
+@router.get("/video-capabilities")
+async def get_video_capabilities(
+    model_name: str = Query(default="", alias="modelName"),
+    protocol: str = Query(default=""),
+) -> dict[str, object]:
+    """Exact, documented generation modes for one video selection.
+
+    The settings UI calls this before saving, so query values take priority;
+    omitted values resolve to the active runtime configuration.  This route is
+    read-only and never probes or bills an upstream provider.
+    """
+
+    from models.video_capabilities import video_model_capability_payload
+
+    selected_model = model_name.strip() or model_config.get_video_model_name()
+    selected_backend = (
+        model_config.video_backend_for_protocol(protocol)
+        if protocol.strip()
+        else model_config.get_video_backend()
+    )
+    return video_model_capability_payload(
+        selected_model,
+        selected_backend or "",
+    )
 
 
 @router.get("/tts-capabilities")
@@ -1108,6 +1200,15 @@ async def update_model_config(
     payload = data.model_dump(mode="json", by_alias=True)
     request_hash = records.request_hash(payload)
 
+    def mutate(current: ModelConfigData) -> ModelConfigData:
+        resolved = _resolve_secret_masks(data, current)
+        resolved.llm.enabled = True
+        _ensure_grounding_model_configured(
+            resolved,
+            previous=current if _config_paths().is_file() else None,
+        )
+        return resolved
+
     def transaction() -> bool:
         with records.operation_lock(
             owner_id="creator-model-config",
@@ -1127,9 +1228,7 @@ async def update_model_config(
                 raise StorageIntegrityError(
                     "上一次模型配置写入失败，请使用新的 Idempotency-Key 重试",
                 )
-            data.llm.enabled = True
-            _ensure_grounding_model_configured(data)
-            save_model_config(data)
+            mutate_model_config(mutate)
             _notify_agent_model_config_changed()
             records.complete(
                 owner_id="creator-model-config",
@@ -1176,7 +1275,9 @@ async def patch_creation_checkpoints(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
 
     def transaction() -> None:
         mutate_model_config(mutate)
@@ -1234,7 +1335,9 @@ async def patch_permission_mode(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
 
     def transaction() -> None:
         mutate_model_config(mutate)
@@ -1261,7 +1364,9 @@ async def patch_media_review(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
 
     def transaction() -> None:
         mutate_model_config(mutate)
@@ -1288,7 +1393,9 @@ async def patch_execution_authorization(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
 
     def transaction() -> None:
         mutate_model_config(mutate)
@@ -1320,21 +1427,51 @@ async def patch_self_review(
         if not isinstance(value, bool):
             raise ValidationError(f"{tier} 必须是布尔值")
         updates[tier] = value
-    unknown = set(data) - set(tier_keys)
+    operator_updates: dict[str, bool | None] | None = None
+    if "operators" in data:
+        raw_operators = data["operators"]
+        if not isinstance(raw_operators, dict):
+            raise ValidationError("operators 必须是对象")
+        from services.run_review.operator_registry import operator_keys
+
+        known = set(operator_keys())
+        unknown_ops = set(raw_operators) - known
+        if unknown_ops:
+            raise ValidationError(
+                f"不支持的算子: {', '.join(sorted(unknown_ops))}",
+            )
+        operator_updates = {}
+        for key, value in raw_operators.items():
+            # ``null`` restores the auto (能开尽开) resolution for one
+            # operator; booleans persist an explicit user choice.
+            if value is not None and not isinstance(value, bool):
+                raise ValidationError(f"operators.{key} 必须是布尔值或 null")
+            operator_updates[key] = value
+    unknown = set(data) - set(tier_keys) - {"operators"}
     if unknown:
         raise ValidationError(f"不支持的字段: {', '.join(sorted(unknown))}")
-    if not updates:
+    if not updates and operator_updates is None:
         raise ValidationError(
-            "至少提供 sync_enabled / media_enabled / render_enabled 之一",
+            "至少提供 sync_enabled / media_enabled / render_enabled / "
+            "operators 之一",
         )
 
     def mutate(current: ModelConfigData) -> ModelConfigData:
         merged = current.model_dump()
         section = dict(merged.get("self_review") or {})
         section.update(updates)
-        # Response-only state: the env-override report must never land in
-        # the persisted config file.
+        if operator_updates is not None:
+            operators = dict(section.get("operators") or {})
+            for key, value in operator_updates.items():
+                if value is None:
+                    operators.pop(key, None)
+                else:
+                    operators[key] = value
+            section["operators"] = operators
+        # Response-only state: the env-override / operator-status reports
+        # must never land in the persisted config file.
         section.pop("env_overrides", None)
+        section.pop("operator_status", None)
         merged["self_review"] = section
         try:
             return ModelConfigData.model_validate(merged)
@@ -1342,7 +1479,9 @@ async def patch_self_review(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
 
     def transaction() -> None:
         mutate_model_config(mutate)
@@ -1390,8 +1529,13 @@ async def patch_model_config_section(
             first_error = exc.errors()[0] if exc.errors() else {}
             field = ".".join(str(loc) for loc in first_error.get("loc", []))
             message = first_error.get("msg", str(exc))
-            raise ValidationError(f"模型配置校验失败: {field} {message}") from exc
-        _ensure_grounding_model_configured(resolved)
+            raise ValidationError(
+                f"模型配置校验失败: {field} {message}"
+            ) from exc
+        _ensure_grounding_model_configured(
+            resolved,
+            previous=current if _config_paths().is_file() else None,
+        )
         return resolved
 
     def transaction() -> None:
@@ -1436,8 +1580,6 @@ async def patch_model_config_section(
 def _dashscope_policy_probe(
     body: ModelConnectionTestRequest,
     headers: dict[str, str],
-    *,
-    model_name: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Zero-cost DashScope probe via the model-bound upload-policy API.
 
@@ -1450,25 +1592,30 @@ def _dashscope_policy_probe(
     return (
         f"{parsed.scheme}://{parsed.netloc}/api/v1/uploads",
         headers,
-        {
-            "_get_probe": True,
-            "action": "getPolicy",
-            "model": model_name or body.model_name,
-        },
+        {"_get_probe": True, "action": "getPolicy", "model": body.model_name},
     )
 
 
-def _dashscope_video_probe_model_name(model_name: str) -> str:
-    """Return a concrete DashScope video model for zero-cost policy probes."""
-    from models.video_capabilities import (
-        effective_video_model_name,
-        video_backend_key,
-    )
+def _dashscope_video_task_probe(
+    body: ModelConnectionTestRequest,
+    headers: dict[str, str],
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Validate a DashScope video endpoint with a zero-cost task lookup.
 
-    backend_key = video_backend_key(model_name)
-    if backend_key == "happyhorse":
-        return effective_video_model_name(model_name, "t2v", backend_key)
-    return model_name
+    The task endpoint is shared by Bailian's video models on both legacy and
+    Workspace API roots.  Unlike the temporary-upload policy endpoint, this
+    checks the configured host itself without creating a billable task.
+    """
+
+    base = body.base_url.rstrip("/")
+    submit_suffix = "/services/aigc/video-generation/video-synthesis"
+    api_root = (
+        base[: -len(submit_suffix)] if base.endswith(submit_suffix) else base
+    )
+    # A syntactically valid but nonexistent task ID produces the documented
+    # UNKNOWN status without creating or billing a generation task.
+    task_id = "11111111-1111-4111-8111-111111111111"
+    return f"{api_root}/tasks/{task_id}", headers, {"_get_probe": True}
 
 
 def _openai_model_probe(
@@ -1484,29 +1631,102 @@ def _openai_model_probe(
     )
 
 
+def _token_plan_models_probe(
+    body: ModelConnectionTestRequest,
+    headers: dict[str, str],
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Token Plan probe: list models endpoint (zero-cost, validates API key).
+
+    Token Plan uses /api/v1 as base_url but the models endpoint is at
+    /compatible-mode/v1/models. This probe verifies the API key and base
+    URL without submitting any billable generation task.
+    """
+    parsed = urlparse(body.base_url)
+    url = f"{parsed.scheme}://{parsed.netloc}/compatible-mode/v1/models"
+    return url, headers, {"_get_probe": True}
+
+
+def _anthropic_llm_probe(
+    body: ModelConnectionTestRequest,
+    base: str,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Anthropic Messages API probe for llm/vlm connectivity tests."""
+    headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+    }
+    # Free-tier providers probe with require_api_key=False and an empty
+    # key; sending an empty x-api-key would fail with 401 instead of
+    # letting the unauthenticated probe proceed.
+    if body.api_key:
+        headers["x-api-key"] = body.api_key
+    if body.type == "vlm":
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": "Reply with red only."},
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4I2JDEmIY1TCqYfhqAAAeBCwQ8YdREQAAAABJRU5ErkJggg==",
+                },
+            },
+        ]
+    else:
+        content = "Reply with pong only."
+    return (
+        f"{base}/v1/messages",
+        headers,
+        {
+            "model": body.model_name,
+            "max_tokens": 8,
+            "messages": [{"role": "user", "content": content}],
+        },
+    )
+
+
+def _gemini_llm_probe(
+    body: ModelConnectionTestRequest,
+    base: str,
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Google Gemini Generative AI probe for llm/vlm connectivity tests.
+
+    Gemini authenticates through the ``key=`` query parameter (the same
+    transport used by ``text_model._call_gemini``); without it the probe
+    always fails with 400/401/403.
+    """
+    url = f"{base}/v1beta/models/{body.model_name}:generateContent"
+    if body.api_key:
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}key={body.api_key}"
+    headers = {
+        "Content-Type": "application/json",
+    }
+    if body.type == "vlm":
+        parts: list[dict[str, Any]] = [
+            {"text": "Reply with red only."},
+            {
+                "inline_data": {
+                    "mime_type": "image/png",
+                    "data": "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGO4I2JDEmIY1TCqYfhqAAAeBCwQ8YdREQAAAABJRU5ErkJggg==",
+                },
+            },
+        ]
+    else:
+        parts = [{"text": "Reply with pong only."}]
+    payload: dict[str, Any] = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {"maxOutputTokens": 8},
+    }
+    return url, headers, payload
+
+
 def _is_token_plan_media_probe(body: ModelConnectionTestRequest) -> bool:
     if body.type not in {"image", "video"}:
         return False
     host = (urlparse(body.base_url).hostname or "").casefold()
-    return host.startswith("token-plan.") and host.endswith(".maas.aliyuncs.com")
-
-
-def _token_plan_model_listing_probe(
-    body: ModelConnectionTestRequest,
-    headers: dict[str, str],
-) -> tuple[str, dict[str, str], dict[str, Any]]:
-    """Read-only Token Plan credential probe.
-
-    QwenCloud media generation documents direct ``/api/v1/services/aigc/...``
-    task submission. Its Token Plan host does not expose DashScope's
-    ``/api/v1/uploads`` policy endpoint, so using uploads for a non-billable
-    connection test gives a false HTTP 404.
-    """
-    parsed = urlparse(body.base_url)
-    return (
-        f"{parsed.scheme}://{parsed.netloc}/compatible-mode/v1/models",
-        headers,
-        {"_get_probe": True},
+    return host.startswith("token-plan.") and host.endswith(
+        ".maas.aliyuncs.com"
     )
 
 
@@ -1541,10 +1761,13 @@ def _probe_payload(
     body: ModelConnectionTestRequest,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = body.base_url.rstrip("/")
-    headers = {
-        "Authorization": f"Bearer {body.api_key}",
-        "Content-Type": "application/json",
-    }
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    # Send the credential whenever one is present so paid models behind a
+    # free-tier-capable provider still authenticate; ``require_api_key``
+    # only controls whether an *absent* key is tolerated (validated by the
+    # route before probing).
+    if body.api_key:
+        headers["Authorization"] = f"Bearer {body.api_key}"
     if body.type == "asr":
         provider = body.provider or (
             "whisper" if "whisper" in body.protocol.casefold() else "fun-asr"
@@ -1608,6 +1831,10 @@ def _probe_payload(
             },
         )
     if body.type in {"llm", "vlm"}:
+        if model_config.is_anthropic_protocol(body.protocol):
+            return _anthropic_llm_probe(body, base)
+        if model_config.is_gemini_protocol(body.protocol):
+            return _gemini_llm_probe(body, base)
         content: Any = "Reply with pong only."
         if body.type == "vlm":
             content = [
@@ -1629,13 +1856,73 @@ def _probe_payload(
             },
         )
     if _is_token_plan_media_probe(body):
-        return _token_plan_model_listing_probe(body, headers)
+        return _token_plan_models_probe(body, headers)
     if body.type == "image":
+        if "token plan" in body.protocol.casefold():
+            return _token_plan_models_probe(body, headers)
         if _is_dashscope_image_probe(body):
             return _dashscope_policy_probe(body, headers)
         return _openai_model_probe(body, headers)
-    if body.type == "video" and _is_grok_video_probe(body):
-        return _openai_model_probe(body, headers)
+    if body.type == "video":
+        from models.video_capabilities import video_model_capability
+
+        video_backend = (
+            model_config.video_backend_for_protocol(
+                body.protocol,
+            )
+            or ""
+        )
+        capability = video_model_capability(
+            body.model_name,
+            video_backend,
+        )
+        if not capability.known:
+            unknown_capability_error = (
+                "VIDEO_MODEL_CAPABILITY_UNKNOWN: 精确模型 ID 与协议组合"
+                + "未收录，已停止连接探测"
+            )
+            raise ValueError(unknown_capability_error)
+        if video_backend == "grok_imagine" or _is_grok_video_probe(body):
+            # Local fork channel: xAI exposes the OpenAI-style model
+            # retrieve API, a free read-only credential check.
+            return _openai_model_probe(body, headers)
+        if video_backend == "veo":
+            headers.pop("Authorization", None)
+            headers["x-goog-api-key"] = body.api_key
+            return (
+                f"{base}/models/{body.model_name}",
+                headers,
+                {"_get_probe": True},
+            )
+        if video_backend == "minimax":
+            return (
+                f"{base}/v1/query/video_generation",
+                headers,
+                {
+                    "_get_probe": True,
+                    "task_id": "creator-connection-probe",
+                },
+            )
+        if video_backend == "minimax_sglang":
+            # Zero-cost self-hosted probe: the SGLang multimodal server
+            # exposes GET /health (2xx when healthy and warmed up).
+            return (f"{base}/health", headers, {"_get_probe": True})
+        if video_backend == "kling":
+            return (
+                f"{base}/tasks",
+                headers,
+                {
+                    "_get_probe": True,
+                    "task_ids": "creator-connection-probe",
+                },
+            )
+        if video_backend == "vidu":
+            headers["Authorization"] = f"Token {body.api_key}"
+            return (
+                f"{base}/ent/v2/credits",
+                headers,
+                {"_get_probe": True, "show_detail": "false"},
+            )
     if "volcano" in body.protocol.casefold() or "火山" in body.protocol:
         # Zero-cost Ark probe: the task-list API is read-only and free,
         # unlike posting a real generation task.
@@ -1644,12 +1931,19 @@ def _probe_payload(
             headers,
             {"_get_probe": True, "page_size": 1},
         )
+    if "token plan" in body.protocol.casefold():
+        return _token_plan_models_probe(body, headers)
     if body.type == "video":
-        return _dashscope_policy_probe(
-            body,
-            headers,
-            model_name=_dashscope_video_probe_model_name(body.model_name),
+        hostname = (urlparse(body.base_url).hostname or "").casefold()
+        is_dashscope_protocol = (
+            "dashscope" in body.protocol.casefold() or "百炼" in body.protocol
         )
+        if is_dashscope_protocol and (
+            hostname
+            in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"}
+            or hostname.endswith(".maas.aliyuncs.com")
+        ):
+            return _dashscope_video_task_probe(body, headers)
     return _dashscope_policy_probe(body, headers)
 
 
@@ -1679,7 +1973,7 @@ async def test_model_connection(
             "voice": body.voice or getattr(item, "voice", ""),
         },
     )
-    start = time.monotonic()
+    probe_start = time.monotonic()
     if selected.type == "image":
         from models.image.codex_image2_provider import (
             is_codex_image2_protocol,
@@ -1690,23 +1984,31 @@ async def test_model_connection(
             ok, detail = await asyncio.to_thread(
                 probe_codex_image2_environment,
             )
-            elapsed = round((time.monotonic() - start) * 1000)
+            elapsed = round((time.monotonic() - probe_start) * 1000)
             return ConnectionTestResponse(
                 ok=ok,
                 ms=elapsed,
                 detail=detail if ok else None,
                 error=None if ok else detail,
             )
-    if (
-        not selected.base_url
-        or not selected.api_key
-        or not selected.model_name
-    ):
+    missing: list[str] = []
+    if not selected.base_url:
+        missing.append("Base URL")
+    if body.require_api_key and not selected.api_key:
+        missing.append("API Key")
+    if not selected.model_name:
+        missing.append("模型名称")
+    if missing:
         return ConnectionTestResponse(
             ok=False,
             ms=0,
-            error="配置不完整，请检查 Base URL、API Key 和模型名称",
+            error=(
+                f"配置不完整：缺少 {'、'.join(missing)}（配置项: "
+                f"{body.type}，协议: {selected.protocol or '未指定'}）。"
+                "请在模型配置弹窗中补齐后重试。"
+            ),
         )
+    start = time.monotonic()
     try:
         url, headers, payload = _probe_payload(selected)
         async with httpx.AsyncClient(timeout=30) as client:
@@ -1750,28 +2052,43 @@ async def test_model_connection(
                 provider_error = str(provider_body)
         except ValueError:
             provider_error = response.text[:300]
+        hint = upstream_status_hint(response.status_code)
         return ConnectionTestResponse(
             ok=False,
             ms=elapsed,
-            error=f"HTTP {response.status_code}: {provider_error or '请求失败'}",
+            error=(
+                f"HTTP {response.status_code}: "
+                f"{provider_error or '请求失败'} "
+                f"[探测端点: {redact_url(url)}，协议: {selected.protocol}]"
+                + (f"。{hint}" if hint else "")
+            ),
         )
     except httpx.ConnectError:
         return ConnectionTestResponse(
             ok=False,
             ms=round((time.monotonic() - start) * 1000),
-            error="无法连接到服务，请检查 Base URL 是否正确",
+            error=(
+                f"无法连接到服务，请检查 Base URL 是否正确"
+                f"（当前 Base URL: {selected.base_url}）"
+            ),
         )
     except httpx.TimeoutException:
         return ConnectionTestResponse(
             ok=False,
             ms=round((time.monotonic() - start) * 1000),
-            error="连接超时，请检查网络或 Base URL",
+            error=(
+                f"连接超时，请检查网络或 Base URL"
+                f"（当前 Base URL: {selected.base_url}）"
+            ),
         )
     except (httpx.HTTPError, ValueError) as exc:
         return ConnectionTestResponse(
             ok=False,
             ms=round((time.monotonic() - start) * 1000),
-            error=str(exc),
+            error=(
+                f"{type(exc).__name__}: {exc} "
+                f"[配置项: {body.type}，协议: {selected.protocol}]"
+            ),
         )
 
 

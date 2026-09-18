@@ -98,7 +98,10 @@ class TestCurrentPlan:
         plan = mode._notebooks["sess-1"].current_plan
         broadcast.broadcast_plan_update(
             AGENT_ID,
-            {"type": "plan_update", "plan": plan_to_response(plan).model_dump()},
+            {
+                "type": "plan_update",
+                "plan": plan_to_response(plan).model_dump(),
+            },
             session_id="sess-1",
         )
 
@@ -157,10 +160,15 @@ class TestPlanConfig:
         ws = _workspace(enabled=False)
         saved: list = []
 
-        with _patch_workspace(ws), patch.object(
-            plan_router_mod,
-            "save_agent_config",
-            side_effect=lambda agent_id, cfg: saved.append((agent_id, cfg)),
+        with (
+            _patch_workspace(ws),
+            patch.object(
+                plan_router_mod,
+                "save_agent_config",
+                side_effect=lambda agent_id, cfg: saved.append(
+                    (agent_id, cfg)
+                ),
+            ),
         ):
             resp = await client.put(
                 "/api/plan/config",
@@ -286,11 +294,13 @@ class TestProductionMount:
 
     @staticmethod
     def _plan_paths(router) -> set[str]:
-        return {
-            path
-            for r in router.routes
-            if "/plan" in (path := getattr(r, "path", ""))
-        }
+        # Resolve through a real app: newer FastAPI includes routers
+        # lazily, so ``router.routes`` no longer lists nested paths.
+        from fastapi import FastAPI
+
+        app = FastAPI()
+        app.include_router(router)
+        return {path for path in app.openapi()["paths"] if "/plan" in path}
 
     def test_mounted_on_the_global_router(self) -> None:
         from qwenpaw.app.routers import router as production_router
@@ -381,6 +391,5 @@ class TestProductionMount:
             "PlanMode" in imported
         ), "bootstrap_factory.py no longer imports PlanMode"
         assert any(
-            "PlanMode" in names and "GoalMode" in names
-            for names in mode_lists
+            "PlanMode" in names and "GoalMode" in names for names in mode_lists
         ), "PlanMode is not in the builtin mode bootstrap list"

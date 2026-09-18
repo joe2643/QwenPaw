@@ -29,6 +29,8 @@ import {
   SparkDateLine,
   SparkDebugLine,
   SparkEmailLine,
+  SparkFile2Line,
+  SparkHistoryLine,
   SparkInternetLine,
   SparkMagicWandLine,
   SparkMcpMcpLine,
@@ -37,7 +39,6 @@ import {
   SparkModifyLine,
   SparkMyApplicationLine,
   SparkOtherLine,
-  SparkPluginLine,
   SparkSaveLine,
   SparkScanLine,
   SparkToolLine,
@@ -45,9 +46,7 @@ import {
   SparkVoiceChat01Line,
   SparkWifiLine,
 } from "@agentscope-ai/icons";
-import { GitBranch } from "lucide-react";
 import i18next from "i18next";
-import { Files } from "lucide-react";
 import { menuRegistry } from "../../plugins/registry/store";
 import type { MenuItem } from "../../plugins/registry/types";
 
@@ -67,11 +66,11 @@ export const BUILTIN_MENU: MenuItem[] = [
   },
 
   {
-    id: "core.app-center",
+    id: "core.marketplace",
     location: "primary.agentScoped",
-    label: navLabel("nav.apps", "Apps"),
+    label: navLabel("nav.marketplace", "Extension"),
     icon: SparkMyApplicationLine,
-    route: "core.app-center",
+    route: "core.marketplace",
     order: 15,
   },
 
@@ -143,7 +142,7 @@ export const BUILTIN_MENU: MenuItem[] = [
     location: "primary.agentScoped",
     parentId: "core.workspace-group",
     label: navLabel("nav.files"),
-    icon: Files,
+    icon: SparkFile2Line,
     route: "core.files",
     order: 5,
   },
@@ -206,7 +205,7 @@ export const BUILTIN_MENU: MenuItem[] = [
     location: "primary.agentScoped",
     parentId: "core.agent-group",
     label: navLabel("checkpoints.nav"),
-    icon: GitBranch,
+    icon: SparkHistoryLine,
     route: "core.checkpoints",
     order: 80,
   },
@@ -308,15 +307,6 @@ export const BUILTIN_MENU: MenuItem[] = [
     icon: SparkDebugLine,
     route: "core.debug",
     order: 100,
-  },
-  {
-    id: "core.plugin-manager",
-    location: "primary.settings",
-    parentId: "core.settings-group",
-    label: navLabel("nav.pluginManager", "Plugin Manager"),
-    icon: SparkPluginLine,
-    route: "core.plugin-manager",
-    order: 110,
   },
 ];
 

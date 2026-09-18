@@ -2,6 +2,7 @@
 """Tests for message_request_normalizer module."""
 
 # pylint: disable=redefined-outer-name,protected-access
+from copy import deepcopy
 import json
 
 import pytest
@@ -18,10 +19,10 @@ from qwenpaw.agents.utils.message_request_normalizer import (
     _clean_provider_specific_fields,
     _clone_msg,
     _clone_messages,
+    _is_media_block,
     _strip_media_blocks_in_place,
     normalize_messages_for_model_request,
 )
-
 
 # -----------------------------------------------------------------------------
 # Helpers
@@ -32,7 +33,7 @@ def _data_block(media_type: str, url: str = "file:///tmp/test") -> DataBlock:
     return DataBlock(source=URLSource(url=url, media_type=media_type))
 
 
-def _is_media_block(block) -> bool:
+def _is_data_block(block) -> bool:
     return getattr(block, "type", None) == "data"
 
 
@@ -230,6 +231,28 @@ def test_strip_media_blocks_preserves_non_media_content(text_message):
     assert msgs[0].content == text_message.content
 
 
+@pytest.mark.parametrize(
+    "block",
+    [
+        _data_block("application/pdf", "file:///tmp/report.pdf"),
+        {
+            "type": "data",
+            "source": {
+                "type": "url",
+                "url": "file:///tmp/report.pdf",
+                "media_type": "application/pdf",
+            },
+        },
+    ],
+)
+def test_is_media_block_recognizes_pdf_data_blocks(block):
+    assert _is_media_block(block) is True
+
+
+def test_is_media_block_preserves_plain_text_data_block():
+    assert _is_media_block(_data_block("text/plain")) is False
+
+
 def test_strip_media_blocks_handles_empty_content():
     msg = Msg(name="user", role="user", content=[])
     msgs = [msg]
@@ -277,6 +300,83 @@ def test_normalize_without_multimodal_support_strips_media(image_message):
     assert "file:///tmp/test.png" in normalized[0].content[0].text
 
 
+def test_normalize_without_multimodal_support_strips_pdf():
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[_data_block("application/pdf", "file:///tmp/report.pdf")],
+    )
+
+    normalized = normalize_messages_for_model_request(
+        [msg],
+        supports_multimodal=False,
+    )
+
+    assert _is_data_block(msg.content[0])
+    assert len(normalized[0].content) == 1
+    assert normalized[0].content[0].type == "text"
+    # Fork: a stripped block becomes a path-preserving note, not the
+    # bare MEDIA_UNSUPPORTED_PLACEHOLDER, so the agent can still reach
+    # the file with another tool.
+    assert "/tmp/report.pdf" in normalized[0].content[0].text
+
+
+def test_normalize_keeps_user_pdf_for_multimodal_model():
+    msg = Msg(
+        name="user",
+        role="user",
+        content=[_data_block("application/pdf", "file:///tmp/report.pdf")],
+    )
+
+    normalized = normalize_messages_for_model_request(
+        [msg],
+        supports_multimodal=True,
+    )
+
+    assert _is_data_block(normalized[0].content[0])
+
+
+def test_normalize_keeps_pdf_returned_by_tool_for_multimodal_model():
+    msg = Msg(
+        name="assistant",
+        role="assistant",
+        content=[
+            ToolCallBlock(
+                type="tool_call",
+                id="call_read",
+                name="read_document",
+                input='{"path":"/tmp/report.pdf"}',
+            ),
+            ToolResultBlock(
+                type="tool_result",
+                id="call_read",
+                name="read_document",
+                output=[
+                    _data_block(
+                        "application/pdf",
+                        "file:///tmp/report.pdf",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    # Fork: media outside the current user turn is historical and gets a
+    # path placeholder, so anchor the tool result to a live turn.
+    user = Msg(
+        name="user",
+        role="user",
+        content=[TextBlock(text="read the report")],
+    )
+
+    normalized = normalize_messages_for_model_request(
+        [user, msg],
+        supports_multimodal=True,
+    )
+
+    assert _is_data_block(normalized[1].content[1].output[0])
+
+
 def test_normalize_preserves_original_messages(mixed_content_message):
     original_dict = mixed_content_message.to_dict()
     normalize_messages_for_model_request(
@@ -284,6 +384,58 @@ def test_normalize_preserves_original_messages(mixed_content_message):
         supports_multimodal=False,
     )
     assert mixed_content_message.to_dict() == original_dict
+
+
+def test_normalize_strip_audio_handles_nested_tool_result():
+    msgs = [
+        Msg(
+            name="assistant",
+            role="assistant",
+            content=[
+                ToolCallBlock(
+                    type="tool_call",
+                    id="call_1",
+                    name="media_tool",
+                    input="{}",
+                ),
+                ToolResultBlock(
+                    type="tool_result",
+                    id="call_1",
+                    name="media_tool",
+                    output=[
+                        TextBlock(text="Tool output"),
+                        _data_block("image/png", "file:///tmp/image.png"),
+                        _data_block("audio/mpeg", "file:///tmp/audio.mp3"),
+                        _data_block("video/mp4", "file:///tmp/video.mp4"),
+                    ],
+                ),
+            ],
+        ),
+    ]
+    # Fork: anchor to a live user turn (older media is historical), and a
+    # stripped block becomes a path-preserving note instead of vanishing.
+    msgs.insert(
+        0,
+        Msg(name="user", role="user", content=[TextBlock(text="play it")]),
+    )
+    original = [msg.model_dump(mode="json") for msg in msgs]
+
+    normalized = normalize_messages_for_model_request(
+        msgs,
+        supports_multimodal=True,
+        strip_audio=True,
+    )
+
+    assert [msg.model_dump(mode="json") for msg in msgs] == original
+    output = normalized[1].content[1].output
+    assert len(output) == 4
+    assert output[0].text == "Tool output"
+    assert _is_data_block(output[1])
+    assert output[1].source.media_type == "image/png"
+    assert output[2].type == "text"
+    assert "/tmp/audio.mp3" in output[2].text
+    assert _is_data_block(output[3])
+    assert output[3].source.media_type == "video/mp4"
 
 
 def test_normalize_returns_new_message_instances(text_message):
@@ -491,18 +643,34 @@ def test_mid_history_system_demoted_for_anthropic():
 
     def _msgs():
         return [
-            Msg(name="sys", role="system", content=[
-                TextBlock(type="text", text="You are CoPaw."),
-            ]),
-            Msg(name="u", role="user", content=[
-                TextBlock(type="text", text="hi"),
-            ]),
-            Msg(name="scroll", role="system", content=[
-                TextBlock(type="text", text="[scroll milestone]"),
-            ]),
-            Msg(name="a", role="assistant", content=[
-                TextBlock(type="text", text="hello"),
-            ]),
+            Msg(
+                name="sys",
+                role="system",
+                content=[
+                    TextBlock(type="text", text="You are CoPaw."),
+                ],
+            ),
+            Msg(
+                name="u",
+                role="user",
+                content=[
+                    TextBlock(type="text", text="hi"),
+                ],
+            ),
+            Msg(
+                name="scroll",
+                role="system",
+                content=[
+                    TextBlock(type="text", text="[scroll milestone]"),
+                ],
+            ),
+            Msg(
+                name="a",
+                role="assistant",
+                content=[
+                    TextBlock(type="text", text="hello"),
+                ],
+            ),
         ]
 
     out = normalize_messages_for_model_request(

@@ -41,6 +41,7 @@ from .tool_message_utils import _sanitize_tool_messages
 # user-facing history; this one prepares retryable requests.
 _MEDIA_BLOCK_TYPES = {"image", "audio", "video", "file"}
 _MEDIA_MIME_PREFIXES = ("image/", "audio/", "video/")
+_DOCUMENT_MIME_TYPES = frozenset({"application/pdf"})
 
 # Fields that are provider-specific and should not leak across families.
 # Gemini: extra_content carries thought_signature.
@@ -137,14 +138,28 @@ def _clone_messages(msgs: list[Msg]) -> list[Msg]:
 
 
 def _is_media_block(block: Any) -> bool:
-    """True for any media/document block — dict or 2.0 pydantic DataBlock.
+    """True for a block that carries model media or a PDF document.
 
-    Delegates to :func:`_media_kind` so the two detectors never diverge:
-    a raw ``type="data"`` dict block (and any non-image/video/audio
-    document DataBlock) used to slip through here while ``_media_kind``
-    recognised it, leaving historical documents un-placeholdered.
+    This is upstream's contract, and ``react_agent`` relies on it for its
+    strip-media-and-retry path: image / audio / video / file blocks, 2.0
+    ``DataBlock``s whose ``source.media_type`` is a media MIME, and PDFs.
+    A plain-text ``DataBlock`` is deliberately NOT media — stripping it
+    would throw away content every model can read.
+
+    The fork's own placeholder passes below want the broader notion
+    ("anything with a media_type is a document worth placeholdering once
+    it is historical") and therefore key on :func:`_media_kind` instead.
     """
-    return _media_kind(block) is not None
+    btype = _block_type(block)
+    if btype in _MEDIA_BLOCK_TYPES:
+        return True
+    if btype == "data":
+        media_type = _block_media_type(block)
+        return (
+            media_type.startswith(_MEDIA_MIME_PREFIXES)
+            or media_type in _DOCUMENT_MIME_TYPES
+        )
+    return False
 
 
 def _block_type(block: Any) -> Any:
@@ -377,6 +392,37 @@ def _should_strip(block_type: str, support: "_MediaSupport") -> bool:
     return False
 
 
+def _block_media_type(block: Any) -> str:
+    """Return ``source.media_type`` for a dict or pydantic DataBlock."""
+    source = (
+        block.get("source")
+        if isinstance(block, dict)
+        else getattr(block, "source", None)
+    )
+    media_type = (
+        source.get("media_type")
+        if isinstance(source, dict)
+        else getattr(source, "media_type", None)
+    )
+    return media_type or ""
+
+
+def _should_strip_block(
+    block: Any,
+    block_type: str,
+    support: "_MediaSupport",
+) -> bool:
+    """Per-block strip decision: media kinds by capability, plus the
+    upstream #7621 rule that a text-only model cannot take a PDF payload
+    (its text was already extracted upstream of the request)."""
+    if block_type == "file":
+        return (
+            not support.documents
+            and _block_media_type(block) in _DOCUMENT_MIME_TYPES
+        )
+    return _should_strip(block_type, support)
+
+
 class _MediaSupport:
     """Compact view of per-type multimodal capability.
 
@@ -386,7 +432,7 @@ class _MediaSupport:
     yet.
     """
 
-    __slots__ = ("image", "video", "audio")
+    __slots__ = ("image", "video", "audio", "documents")
 
     def __init__(
         self,
@@ -395,8 +441,14 @@ class _MediaSupport:
         supports_image: bool | None = None,
         supports_video: bool | None = None,
         supports_audio: bool | None = None,
+        supports_documents: bool | None = None,
     ) -> None:
         fallback = supports_multimodal
+        # Documents (PDF) follow the catch-all flag unless the caller
+        # knows better — never the per-type image/video/audio probes.
+        self.documents = (
+            fallback if supports_documents is None else supports_documents
+        )
         self.image = fallback if supports_image is None else supports_image
         self.video = fallback if supports_video is None else supports_video
         self.audio = fallback if supports_audio is None else supports_audio
@@ -424,7 +476,7 @@ def _replace_media_in_tool_result_output(
     new_output: list = []
     replaced = 0
     for item in output:
-        block_type = _media_kind(item) if _is_media_block(item) else None
+        block_type = _media_kind(item)
         if block_type:
             if historical:
                 new_output.append(
@@ -435,7 +487,11 @@ def _replace_media_in_tool_result_output(
                 )
                 replaced += 1
                 continue
-            if support is not None and _should_strip(block_type, support):
+            if support is not None and _should_strip_block(
+                item,
+                block_type,
+                support,
+            ):
                 new_output.append(
                     _path_preserving_placeholder(
                         block_type,
@@ -472,10 +528,11 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
         new_content: list = []
         replaced_this_message = 0
         for block in msg.content:
-            if _is_media_block(block):
+            historical_kind = _media_kind(block)
+            if historical_kind is not None:
                 new_content.append(
                     _historical_media_placeholder(
-                        _media_kind(block),
+                        historical_kind,
                         _extract_media_path(block),
                     ),
                 )
@@ -488,7 +545,9 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
                 if isinstance(block, dict)
                 else getattr(block, "output", None)
             )
-            if _block_type(block) == "tool_result" and isinstance(output, list):
+            if _block_type(block) == "tool_result" and isinstance(
+                output, list
+            ):
                 new_output, replaced = _replace_media_in_tool_result_output(
                     output,
                     historical=True,
@@ -543,9 +602,13 @@ def _strip_media_blocks_in_place(
         new_content = []
         stripped_this_message = 0
         for block in msg.content:
-            if _is_media_block(block):
-                block_type = _media_kind(block)
-                if block_type and _should_strip(block_type, support):
+            block_type = _media_kind(block)
+            if block_type is not None:
+                if _should_strip_block(
+                    block,
+                    block_type,
+                    support,
+                ):
                     path = _extract_media_path(block)
                     new_content.append(
                         _path_preserving_placeholder(block_type, path),
@@ -562,10 +625,12 @@ def _strip_media_blocks_in_place(
                 else getattr(block, "output", None)
             )
             if btype == "tool_result" and isinstance(output, list):
-                new_output, local_stripped = _replace_media_in_tool_result_output(
-                    output,
-                    historical=False,
-                    support=support,
+                new_output, local_stripped = (
+                    _replace_media_in_tool_result_output(
+                        output,
+                        historical=False,
+                        support=support,
+                    )
                 )
                 total_stripped += local_stripped
                 stripped_this_message += local_stripped
@@ -656,6 +721,8 @@ def normalize_messages_for_model_request(
     supports_video: bool | None = None,
     supports_audio: bool | None = None,
     target_family: str = "openai",
+    strip_audio: bool = False,
+    supports_documents: bool | None = None,
 ) -> list[Msg]:
     """Return a normalized copy for provider request formatting.
 
@@ -674,6 +741,14 @@ def normalize_messages_for_model_request(
         target_family: Provider family of the *current* model
             (``"openai"`` | ``"anthropic"`` | ``"gemini"``).  Used
             to strip fields that belong to other providers.
+        strip_audio: Force audio out of the request copy even when the
+            model is otherwise multimodal (upstream #7024, DashScope
+            audio fallback retry).  Other media types are unaffected.
+        supports_documents: Whether PDF payloads may stay in the request
+            (upstream #7621).  ``None`` follows ``supports_multimodal``.
+            The formatter passes an explicit value so a model whose
+            capabilities are merely *unknown* keeps its PDFs, while a
+            known text-only model (or a strip-media retry) loses them.
     """
     normalized = _clone_messages(msgs)
     # Sanitize first: _repair_empty_tool_inputs needs raw_input to fix
@@ -699,12 +774,15 @@ def normalize_messages_for_model_request(
         supports_multimodal=supports_multimodal,
         supports_image=supports_image,
         supports_video=supports_video,
-        supports_audio=supports_audio,
+        supports_audio=False if strip_audio else supports_audio,
+        supports_documents=supports_documents,
     )
     # Skip the capability walk when every media type is supported —
     # historical media was already handled above, and current-turn media
     # can safely stay native for multimodal-capable models.
-    if not (support.image and support.video and support.audio):
+    if not (
+        support.documents and support.image and support.video and support.audio
+    ):
         _strip_media_blocks_in_place(normalized, support)
     return normalized
 

@@ -5,23 +5,18 @@ WhatsApp Channel Contract Test
 Ensures WhatsAppChannel satisfies all BaseChannel contracts.
 When BaseChannel changes, this test validates WhatsAppChannel still complies.
 
-Skipped automatically in environments where the optional ``neonize-qwenpaw``
-dependency (declared under ``[project.optional-dependencies] whatsapp``) is
-not installed — the test does NOT require users who install vanilla
-``qwenpaw`` to pull in the WhatsApp runtime.
+Runs without the optional ``neonize`` dependency (declared under
+``[project.optional-dependencies] whatsapp``): the channel module guards
+that import behind ``NEONIZE_AVAILABLE`` and the instance below is
+disabled, so nothing here reaches the WhatsApp runtime.  A module-scope
+``pytest.importorskip`` is not allowed — the contract-coverage checker
+treats a skippable contract module as missing coverage.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock
-
-import pytest
-
-# The WhatsApp channel imports `neonize` at module load. Skip this whole
-# contract module when the optional dep is not installed so the rest of
-# the test suite runs cleanly in `pip install qwenpaw[dev]` environments.
-pytest.importorskip("neonize")
 
 from tests.contract.channels import ChannelContractTest
 

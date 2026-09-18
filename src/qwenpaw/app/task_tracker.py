@@ -5,6 +5,7 @@
 event buffer. Reconnects get buffer replay + new events. Cleanup when task
 completes.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -14,7 +15,14 @@ import uuid
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncGenerator, Callable, Coroutine, Optional
+from typing import (
+    Any,
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Optional,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -279,9 +287,10 @@ class TaskTracker:
         self,
         run_key: str,
         payload: Any,
-        stream_fn: Callable[..., Coroutine],
+        stream_fn: Callable[[Any], AsyncIterator[str]],
         max_concurrent_runs: int = 1,
         owner: object | None = None,
+        on_finished: Callable[[str, datetime], Awaitable[Any]] | None = None,
     ) -> tuple[asyncio.Queue, bool]:
         """Attach to an existing run or start a new one.
 
@@ -369,6 +378,14 @@ class TaskTracker:
                                 q.put_nowait(err_sse)
                 finally:
                     finish_time = datetime.now(timezone.utc)
+                    if on_finished is not None:
+                        try:
+                            await on_finished(run_key, finish_time)
+                        except Exception:  # pylint: disable=broad-except
+                            logger.exception(
+                                "run completion callback failed run_key=%s",
+                                run_key,
+                            )
                     tracker = tracker_ref()
                     if tracker is not None:
                         async with tracker.lock:

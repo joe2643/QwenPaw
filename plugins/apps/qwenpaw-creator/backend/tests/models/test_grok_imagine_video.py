@@ -15,13 +15,12 @@ import pytest
 from models import config as model_config
 from models import video_model
 from models.video_capabilities import (
-    VIDEO_MODE_MATRIX,
     effective_video_model_name,
     validate_video_mode,
     video_backend_key,
+    video_model_supported_modes,
 )
 from utils.exceptions import ModelError
-
 
 pytestmark = pytest.mark.unit
 
@@ -121,22 +120,26 @@ def _bind_grok_video(monkeypatch, captured: dict | None = None, **kwargs):
 
 def test_grok_video_backend_key_and_mode_matrix() -> None:
     assert video_backend_key("grok-imagine-video-1.5") == "grok_imagine"
-    assert VIDEO_MODE_MATRIX["grok_imagine"] == {
-        "r2v",
-        "t2v",
-        "i2v",
-        "video_edit",
-    }
-    assert validate_video_mode(
-        "grok_imagine",
+    assert video_model_supported_modes(
         "grok-imagine-video-1.5",
-        "video_edit",
-    ) == "video_edit"
-    assert effective_video_model_name(
-        "grok-imagine-video-1.5",
-        "video_edit",
         "grok_imagine",
-    ) == "grok-imagine-video"
+    ) == {"r2v", "t2v", "i2v", "video_edit"}
+    assert (
+        validate_video_mode(
+            "grok_imagine",
+            "grok-imagine-video-1.5",
+            "video_edit",
+        )
+        == "video_edit"
+    )
+    assert (
+        effective_video_model_name(
+            "grok-imagine-video-1.5",
+            "video_edit",
+            "grok_imagine",
+        )
+        == "grok-imagine-video"
+    )
 
 
 def test_grok_video_config_derives_xai_urls() -> None:
@@ -274,7 +277,9 @@ def test_grok_video_edit_uses_edit_endpoint_and_model(monkeypatch) -> None:
 
 def test_grok_r2v_validates_reference_limits(monkeypatch) -> None:
     _bind_grok_video(monkeypatch)
-    with pytest.raises(ModelError, match="requires at least 1 reference image"):
+    with pytest.raises(
+        ModelError, match="requires at least 1 reference image"
+    ):
         asyncio.run(
             video_model.submit_video_task(
                 "prompt",

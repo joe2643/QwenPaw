@@ -89,7 +89,12 @@ class XaiOAuthChatModel(OpenAIChatModelCompat):
             model=model_name,
             parameters=OpenAIChatModel.Parameters(**params_kwargs),
             stream=stream,
-            client_kwargs=ck,
+            # agentscope >= 2.0.7 passes ``api_key`` / ``base_url`` from the
+            # credential to its own client ctor; repeating them here is a
+            # duplicate-keyword TypeError.
+            client_kwargs={
+                k: v for k, v in ck.items() if k not in ("api_key", "base_url")
+            },
             extra_generate_kwargs=gen or None,
         )
         self._auth = auth
@@ -125,12 +130,14 @@ class XaiOAuthChatModel(OpenAIChatModelCompat):
     ) -> Any:
         """Inject a fresh OAuth bearer before delegating to the parent.
 
-        agentscope 2.0 builds a throwaway ``openai.AsyncClient`` from
-        ``self.credential`` at the top of the parent ``_call_api``
-        (synchronously, before any ``await``), so rebuilding the
-        credential here places the fresh bearer on the client that
-        actually makes the request.  We rebuild rather than mutate to
-        avoid sharing a bearer string across concurrent instances.
+        agentscope 2.0.0-2.0.6 built a throwaway ``openai.AsyncClient``
+        from ``self.credential`` at the top of the parent ``_call_api``,
+        so rebuilding the credential here put the fresh bearer on the
+        wire.  From 2.0.7 the parent dispatches through the persistent
+        ``self.client`` instead — ours, whose wrapped ``create`` swaps the
+        bearer in on every call — so this rebuild is belt-and-braces that
+        keeps both agentscope generations correct.  We rebuild rather
+        than mutate to avoid sharing a bearer string across instances.
         """
         creds = await self._auth.ensure_fresh()
         self.credential = OpenAICredential(

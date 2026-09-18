@@ -305,7 +305,14 @@ class ClaudeAcpxChatModel(OpenAIChatModel):
             model=model_name,
             parameters=OpenAIChatModel.Parameters(**params_kwargs),
             stream=stream,
-            client_kwargs=client_kwargs,
+            # agentscope >= 2.0.7 passes ``api_key`` / ``base_url`` from the
+            # credential to its own client ctor; repeating them here is a
+            # duplicate-keyword TypeError.
+            client_kwargs={
+                k: v
+                for k, v in client_kwargs.items()
+                if k not in ("api_key", "base_url")
+            },
         )
 
         # Fork-body attributes the daemon wrapper / env-hash path read.
@@ -348,6 +355,7 @@ class ClaudeAcpxChatModel(OpenAIChatModel):
                 get_current_agent_id,
                 get_current_session_id,
             )
+
             agent_id = get_current_agent_id()
             session_id = get_current_session_id()
             if not agent_id or not session_id:

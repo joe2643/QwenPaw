@@ -13,6 +13,7 @@ cache, group history, envelope prefix, bot-identity hint, quote
 extraction, ack reactions, continuous typing loop) is preserved from the
 prior implementation — only the transport layer changed.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -305,9 +306,11 @@ class SignalChannel(BaseChannel):
                 "signal: initialized (account=%s, uuid=%s, signal_cli=%s, "
                 "data_dir=%s)",
                 account,
-                self._account_uuid[:8] + "…"
-                if self._account_uuid
-                else "<unset>",
+                (
+                    self._account_uuid[:8] + "…"
+                    if self._account_uuid
+                    else "<unset>"
+                ),
                 signal_cli_path,
                 self._data_dir,
             )
@@ -365,7 +368,9 @@ class SignalChannel(BaseChannel):
         import os
 
         allow_from_env = os.getenv("SIGNAL_ALLOW_FROM", "")
-        allow_from = [s.strip() for s in allow_from_env.split(",") if s.strip()]
+        allow_from = [
+            s.strip() for s in allow_from_env.split(",") if s.strip()
+        ]
         extra_args_env = os.getenv("SIGNAL_EXTRA_ARGS", "")
         extra_args = [s for s in extra_args_env.split() if s]
         return cls(
@@ -517,7 +522,9 @@ class SignalChannel(BaseChannel):
             "text_chunk_limit",
             SIGNAL_MAX_TEXT_LENGTH,
         )
-        self._ack_reaction_thinking = c.get("ack_reaction_thinking", "🤔") or ""
+        self._ack_reaction_thinking = (
+            c.get("ack_reaction_thinking", "🤔") or ""
+        )
         self._ack_reaction_done = c.get("ack_reaction_done", "👀") or ""
         self._ack_reaction_error = c.get("ack_reaction_error", "⚠️") or ""
         self._groups = list(c.get("groups") or [])
@@ -789,9 +796,11 @@ class SignalChannel(BaseChannel):
                 "signal: from %s%s: %s",
                 source or source_uuid[:12],
                 " (group)" if group_id else "",
-                body[:80]
-                if body
-                else f"[{len(attachments_raw)} attachment(s)]",
+                (
+                    body[:80]
+                    if body
+                    else f"[{len(attachments_raw)} attachment(s)]"
+                ),
             )
 
             # ── Build content parts ───────────────────────────────
@@ -1265,9 +1274,9 @@ class SignalChannel(BaseChannel):
         # UUID prefix → full UUID MUST be recorded unconditionally so that
         # outbound mentions can resolve short-form uuids from older history.
         if source_uuid:
-            self._uuid_prefix_lookup[
-                source_uuid[:8].lower()
-            ] = source_uuid.lower()
+            self._uuid_prefix_lookup[source_uuid[:8].lower()] = (
+                source_uuid.lower()
+            )
         if not name or _looks_like_uuid(name):
             return
         if source:
@@ -1421,9 +1430,7 @@ class SignalChannel(BaseChannel):
             phone_str = (
                 number
                 if number.startswith("+")
-                else f"+{number}"
-                if number
-                else ""
+                else f"+{number}" if number else ""
             )
             id_str = (
                 phone_str
@@ -1626,9 +1633,11 @@ class SignalChannel(BaseChannel):
             else:
                 emoji = str(quote_sticker.get("emoji") or "").strip()
                 media_labels.append(
-                    f"sticker {emoji} (fetch failed)"
-                    if emoji
-                    else "sticker (fetch failed)",
+                    (
+                        f"sticker {emoji} (fetch failed)"
+                        if emoji
+                        else "sticker (fetch failed)"
+                    ),
                 )
 
         if quote_text or media_labels:
@@ -2144,6 +2153,32 @@ class SignalChannel(BaseChannel):
                 logger.debug("signal: close reaction failed: %s", e)
 
     # ── Session / routing ────────────────────────────────────────────
+
+    def build_agent_request_from_native(self, native_payload: Any) -> Any:
+        """Build an AgentRequest from a Signal native dict payload.
+
+        Signal's inbound path builds its AgentRequest inline in the
+        receive loop (envelope, quote and mention handling live there),
+        but BaseChannel requires this hook so anything routing through
+        ``_payload_to_request()`` — re-delivery, replay, tests — still
+        gets a request with ``session_id`` and ``channel_meta`` set the
+        same way the live path sets them.
+        """
+        payload = native_payload if isinstance(native_payload, dict) else {}
+        channel_id = payload.get("channel_id") or self.channel
+        sender_id = payload.get("sender_id") or ""
+        content_parts = payload.get("content_parts") or []
+        meta = payload.get("meta") or {}
+        session_id = self.resolve_session_id(sender_id, meta)
+        request = self.build_agent_request_from_user_content(
+            channel_id=channel_id,
+            sender_id=sender_id,
+            session_id=session_id,
+            content_parts=content_parts,
+            channel_meta=meta,
+        )
+        request.channel_meta = meta
+        return request
 
     def resolve_session_id(
         self,

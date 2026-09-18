@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextvars
+import inspect
 import json
 import logging
 import os
@@ -26,13 +27,18 @@ from qwenpaw.providers.multimodal_prober import (
     evaluate_image_probe_answer,
     evaluate_video_probe_answer,
 )
-from qwenpaw.providers.provider import ModelInfo, Provider
+from qwenpaw.providers.provider import (
+    ModelConnectionResult,
+    ModelInfo,
+    Provider,
+)
 from qwenpaw.exceptions import ModelRefusalException
 from qwenpaw.local_models.tag_parser import (
     parse_tool_calls_from_text,
     text_contains_tool_call_tag,
 )
 
+from ..utils.logging import sanitize_log_value
 from .capping_formatter import _CappingAnthropicFormatter
 from .capping_formatter import MAX_INLINE_MEDIA_BYTES
 
@@ -118,9 +124,9 @@ def _unprefix_tool_name_heuristic(name: str) -> str:
 # strip pass gets a lossless round-trip even for originally
 # PascalCase-first names.  Kept as a ContextVar so concurrent agent
 # calls get independent maps.
-_TOOL_NAME_REVERSE_MAP: contextvars.ContextVar[
-    dict[str, str] | None
-] = contextvars.ContextVar("claude_oauth_tool_name_reverse_map", default=None)
+_TOOL_NAME_REVERSE_MAP: contextvars.ContextVar[dict[str, str] | None] = (
+    contextvars.ContextVar("claude_oauth_tool_name_reverse_map", default=None)
+)
 
 
 def _record_tool_name_mapping(original: str, prefixed: str) -> None:
@@ -221,7 +227,9 @@ def _recover_text_tool_calls_inplace(resp: Any) -> None:
         return
 
     def _btype(b: Any) -> Any:
-        return b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+        return (
+            b.get("type") if isinstance(b, dict) else getattr(b, "type", None)
+        )
 
     def _btext(b: Any) -> str:
         raw = b.get("text") if isinstance(b, dict) else getattr(b, "text", "")
@@ -500,9 +508,9 @@ def _add_cache_breakpoints(call_kwargs: dict[str, Any]) -> None:
 # the outer ``__call__`` can attach them to ``ChatUsage.metadata`` for
 # the recording layer.  ContextVar — concurrent agent calls each see
 # their own buffer.
-_CURRENT_CACHE_BUF: contextvars.ContextVar[
-    dict[str, int] | None
-] = contextvars.ContextVar("claude_oauth_cache_buf", default=None)
+_CURRENT_CACHE_BUF: contextvars.ContextVar[dict[str, int] | None] = (
+    contextvars.ContextVar("claude_oauth_cache_buf", default=None)
+)
 
 
 def _read_cache_into_buf(usage_obj: Any, buf: dict[str, int]) -> None:
@@ -599,11 +607,7 @@ def _check_response_model(
     response_id: str | None,
 ) -> None:
     """Compare requested vs actual model + stop_reason and log anomalies."""
-    if (
-        requested_model
-        and actual_model
-        and actual_model != requested_model
-    ):
+    if requested_model and actual_model and actual_model != requested_model:
         _log_model_anomaly(
             requested_model,
             actual_model,
@@ -651,7 +655,9 @@ async def _peek_stream_for_cache(
             msg = getattr(event, "message", None)
             if msg is not None:
                 if cache_buf is not None:
-                    _read_cache_into_buf(getattr(msg, "usage", None), cache_buf)
+                    _read_cache_into_buf(
+                        getattr(msg, "usage", None), cache_buf
+                    )
                 actual_model = getattr(msg, "model", None)
                 response_id = getattr(msg, "id", None)
                 if (
@@ -698,6 +704,48 @@ async def _peek_stream_for_cache(
         yield event
 
 
+class _PeekedStream:
+    """``_peek_stream_for_cache`` output shaped like an SDK ``AsyncStream``.
+
+    agentscope >= 2.0.7 consumes a streaming response as
+    ``async with response as stream: async for event in stream`` so the
+    HTTP response is released deterministically.  A bare async generator
+    has no ``__aenter__`` and would die there with ``TypeError``, so this
+    pairs the peeking generator with the SDK stream's own context manager:
+    iteration goes through the generator (cache capture, model-mismatch
+    logging, refusal detection), enter/exit/close go to the SDK stream.
+    """
+
+    def __init__(self, sdk_stream: Any, events: Any) -> None:
+        self._sdk_stream = sdk_stream
+        self._events = events
+
+    def __aiter__(self) -> Any:
+        return self._events
+
+    async def __anext__(self) -> Any:
+        return await self._events.__anext__()
+
+    async def __aenter__(self) -> "_PeekedStream":
+        enter = getattr(self._sdk_stream, "__aenter__", None)
+        if enter is not None:
+            await enter()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        try:
+            await self._events.aclose()
+        finally:
+            close = getattr(self._sdk_stream, "close", None)
+            if close is not None:
+                closed = close()
+                if inspect.isawaitable(closed):
+                    await closed
+
+
 class ClaudeOAuthChatModel(AnthropicChatModel):
     """Claude Code OAuth variant of :class:`AnthropicChatModel`.
 
@@ -720,11 +768,10 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
     ) -> None:
         # agentscope 2.0 moved the 1.x top-level ``model_name`` / ``api_key`` /
         # ``max_tokens`` ctor kwargs onto a ``credential`` + ``parameters``
-        # pair, and no longer keeps a persistent ``self.client`` (it mints a
-        # throwaway one inside ``_call_api``).  The OAuth dispatch branch in
-        # ``get_chat_model_instance`` still passes the 1.x shape, so translate
-        # here — keeping the public ctor signature stable — and recreate a
-        # persistent client for ``_install_wrappers`` to wrap.
+        # pair.  The OAuth dispatch branch in ``get_chat_model_instance``
+        # still passes the 1.x shape, so translate here — keeping the public
+        # ctor signature stable — and install our own persistent client
+        # (bearer auth, no ``x-api-key``) for ``_install_wrappers`` to wrap.
         from agentscope.credential import AnthropicCredential
 
         model_name = kwargs.pop("model_name")
@@ -741,16 +788,27 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             if key in generate_kwargs:
                 params_kwargs[key] = generate_kwargs[key]
 
-        cred_kwargs: Dict[str, Any] = {"api_key": api_key or "oauth-placeholder"}
+        cred_kwargs: Dict[str, Any] = {
+            "api_key": api_key or "oauth-placeholder"
+        }
         if client_kwargs.get("base_url"):
             cred_kwargs["base_url"] = client_kwargs["base_url"]
 
+        # agentscope >= 2.0.7 builds its own persistent client in the base
+        # ctor as ``AsyncAnthropic(api_key=..., base_url=..., **client_kwargs)``,
+        # so ``base_url`` must travel on the credential only — passing it in
+        # ``client_kwargs`` as well is a duplicate-keyword TypeError.  That
+        # base client is replaced by the OAuth one a few lines down.
         super().__init__(
             credential=AnthropicCredential(**cred_kwargs),
             model=model_name,
             parameters=AnthropicChatModel.Parameters(**params_kwargs),
             stream=stream,
-            client_kwargs=client_kwargs,
+            client_kwargs={
+                k: v
+                for k, v in client_kwargs.items()
+                if k not in ("api_key", "base_url")
+            },
         )
         # Keep the 1.x attribute names the fork body / discovery paths read.
         self.model_name = model_name
@@ -792,10 +850,13 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             if call_kwargs.get("stream"):
                 # Always wrap: even without a cache buffer we want
                 # fallback/stop_reason anomaly detection (Fable 5).
-                return _peek_stream_for_cache(
+                return _PeekedStream(
                     result,
-                    cache_buf,
-                    requested_model,
+                    _peek_stream_for_cache(
+                        result,
+                        cache_buf,
+                        requested_model,
+                    ),
                 )
 
             if cache_buf is not None:
@@ -837,8 +898,9 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
         Two things diverge from the base:
 
         1. **Dispatch through the wrapped client.**  agentscope 2.0's base
-           ``_call_api`` builds a throwaway ``anthropic.AsyncAnthropic``
-           from ``self.credential`` on every call.  For OAuth that is
+           ``_call_api`` builds its ``anthropic.AsyncAnthropic`` from
+           ``self.credential`` (per call up to 2.0.6, once in the ctor
+           from 2.0.7).  For OAuth that is
            doubly wrong — it would send the placeholder ``x-api-key``
            header, and it bypasses the wrapped
            ``self.client.messages.create`` that carries the bearer
@@ -1122,6 +1184,17 @@ class AnthropicProvider(Provider):
             default_headers=auth.default_headers(),
         )
 
+    async def _close_client(
+        self,
+        client: anthropic.AsyncAnthropic,
+    ) -> None:
+        """Close one SDK client without closing a shared HTTP client."""
+        if self.auth_mode == "auth_token":
+            return
+        close = getattr(client, "close", None)
+        if close is not None:
+            await close()
+
     @staticmethod
     def _normalize_models_payload(payload: Any) -> List[ModelInfo]:
         if isinstance(payload, dict):
@@ -1140,7 +1213,16 @@ class AnthropicProvider(Provider):
 
             if not model_id:
                 continue
-            models.append(ModelInfo(id=model_id, name=model_name))
+            metadata: dict[str, int] = {}
+            context_window = getattr(row, "context_window", None)
+            if (
+                isinstance(context_window, (int, float))
+                and context_window >= 1000
+            ):
+                metadata["max_input_length_auto_detected"] = int(
+                    context_window,
+                )
+            models.append(ModelInfo(id=model_id, name=model_name, **metadata))
 
         deduped: List[ModelInfo] = []
         seen: set[str] = set()
@@ -1181,7 +1263,6 @@ class AnthropicProvider(Provider):
                 auth = self._get_oauth()
                 await auth.ensure_fresh()
                 return True, ""
-            client = self._client(timeout=timeout)
             await client.models.list()
             return True, ""
         except FileNotFoundError as e:
@@ -1200,6 +1281,8 @@ class AnthropicProvider(Provider):
                 False,
                 f"Unknown exception when connecting to `{self.base_url}`",
             )
+        finally:
+            await self._close_client(client)
 
     async def _check_connection_via_messages(
         self,
@@ -1256,9 +1339,14 @@ class AnthropicProvider(Provider):
                 )
                 return []
         client = self._client(timeout=timeout)
-        payload = await client.models.list()
-        models = self._normalize_models_payload(payload)
-        return models
+        try:
+            payload = await client.models.list()
+            if hasattr(payload, "__aiter__"):
+                rows = [row async for row in payload]
+                return self._normalize_models_payload(rows)
+            return self._normalize_models_payload(payload)
+        finally:
+            await self._close_client(client)
 
     async def _fetch_models_via_rest(
         self,
@@ -1297,7 +1385,8 @@ class AnthropicProvider(Provider):
                     supports_multimodal=img,
                     supports_video=False,
                     probe_source="api",
-                    max_tokens=max_out,
+                    max_output_length=max_out,
+                    max_output_length_source="api",
                     max_input_length=max_in,
                     generate_kwargs={"max_tokens": gen_max},
                 )
@@ -1308,11 +1397,14 @@ class AnthropicProvider(Provider):
         self,
         model_id: str,
         timeout: float = 5,
-    ) -> tuple[bool, str]:
+    ) -> ModelConnectionResult:
         """Check if a specific model is reachable/usable."""
         target = (model_id or "").strip()
         if not target:
-            return False, "Empty model ID"
+            return ModelConnectionResult(
+                success=False,
+                message="Empty model ID",
+            )
 
         if self._is_acpx:
             # The Anthropic SDK ping path doesn't apply — acpx is a
@@ -1321,7 +1413,10 @@ class AnthropicProvider(Provider):
             # endpoint runs the real binary+OAuth probe.  We trust the
             # configured model list here so the UI doesn't show a red
             # "model unreachable" tile that we can't actually verify.
-            return True, ""
+            return ModelConnectionResult(
+                success=True,
+                verification="unverified",
+            )
 
         body: dict[str, Any] = {
             "model": target,
@@ -1346,22 +1441,48 @@ class AnthropicProvider(Provider):
                 None,
                 CLAUDE_CODE_IDENTITY,
             )
+        client: anthropic.AsyncAnthropic | None = None
         try:
             client = await self._async_client(timeout=timeout)
             resp = await client.messages.create(**body)
-            # consume the stream to ensure the model is actually responsive
-            async for _ in resp:
-                break
-            return True, ""
+            try:
+                # Consume one event to ensure the model is responsive.
+                async for _ in resp:
+                    break
+            finally:
+                await resp.close()
+            return ModelConnectionResult(success=True)
         except FileNotFoundError as e:
-            return False, f"Claude Code OAuth not set up: {e}"
-        except anthropic.APIError:
-            return False, f"Model '{model_id}' is not reachable or usable"
-        except Exception:
-            return (
-                False,
-                f"Unknown exception when connecting to model '{model_id}'",
+            return ModelConnectionResult(
+                success=False,
+                message=f"Claude Code OAuth not set up: {e}",
             )
+        except anthropic.APIError as exc:
+            status = getattr(exc, "status_code", None)
+            return ModelConnectionResult(
+                success=False,
+                message=(
+                    f"Model '{model_id}' is not reachable or usable: "
+                    f"{self.connection_error_message(exc)}"
+                ),
+                http_status=status if isinstance(status, int) else None,
+                error_kind=(
+                    "permission_denied"
+                    if status in (401, 403)
+                    else "model_not_found" if status == 404 else None
+                ),
+            )
+        except Exception as exc:
+            return ModelConnectionResult(
+                success=False,
+                message=(
+                    f"Unknown exception when connecting to model "
+                    f"'{model_id}': {self.connection_error_message(exc)}"
+                ),
+            )
+        finally:
+            if client is not None:
+                await self._close_client(client)
 
     def get_chat_model_instance(self, model_id: str) -> ChatModelBase:
         from agentscope.credential import AnthropicCredential
@@ -1433,7 +1554,9 @@ class AnthropicProvider(Provider):
             client_kwargs["auth_token"] = creds.access_token
             oauth_headers = dict(client_kwargs.get("default_headers") or {})
             oauth_headers.update(auth.default_headers())
-            oauth_generate_kwargs = self.get_effective_generate_kwargs(model_id)
+            oauth_generate_kwargs = self.get_effective_generate_kwargs(
+                model_id
+            )
             if self.fast_mode and _model_supports_fast_mode(model_id):
                 # Append the fast-mode beta to whatever auth.default_headers
                 # already shipped (CLAUDE_BASE_BETAS) so cache-ttl + oauth
@@ -1446,7 +1569,9 @@ class AnthropicProvider(Provider):
                 # Top-level body field — anthropic SDK funnels extra_body
                 # into the request body root, which is where the CLI puts
                 # ``speed`` (see fast-mode-2026-02-01 wire shape).
-                extra_body = dict(oauth_generate_kwargs.get("extra_body") or {})
+                extra_body = dict(
+                    oauth_generate_kwargs.get("extra_body") or {}
+                )
                 extra_body["speed"] = "fast"
                 oauth_generate_kwargs["extra_body"] = extra_body
             client_kwargs["default_headers"] = oauth_headers
@@ -1543,9 +1668,10 @@ class AnthropicProvider(Provider):
         Official Anthropic endpoints reject ``video`` blocks
         entirely; third-party providers may accept them.
         """
+        log_model = sanitize_log_value(model_id)
         logger.info(
             "Video probe start: model=%s url=%s",
-            model_id,
+            log_model,
             self.base_url,
         )
         start_time = time.monotonic()
@@ -1582,7 +1708,7 @@ class AnthropicProvider(Provider):
         elapsed = time.monotonic() - start_time
         logger.info(
             "Video probe: model=%s ok=False %.2fs",
-            model_id,
+            log_model,
             elapsed,
         )
         return False, f"Video not supported: {last_err}"
@@ -1603,6 +1729,7 @@ class AnthropicProvider(Provider):
         error summary is appended to help callers log the
         actual rejection reason.
         """
+        log_model = sanitize_log_value(model_id)
         client = self._client(timeout=timeout)
         try:
             resp = await client.messages.create(
@@ -1663,9 +1790,9 @@ class AnthropicProvider(Provider):
             err_type = type(e).__name__
             logger.warning(
                 "Video probe error: model=%s %s %s %.2fs",
-                model_id,
+                log_model,
                 err_type,
-                e,
+                sanitize_log_value(e),
                 elapsed,
             )
             if _is_media_keyword_error(e):
@@ -1676,12 +1803,14 @@ class AnthropicProvider(Provider):
             err_type = type(e).__name__
             logger.warning(
                 "Video probe error: model=%s %s %s %.2fs",
-                model_id,
+                log_model,
                 err_type,
-                e,
+                sanitize_log_value(e),
                 elapsed,
             )
             return False, f"Probe failed: {e}"
+        finally:
+            await self._close_client(client)
 
     async def _probe_image_support(
         self,
@@ -1699,12 +1828,16 @@ class AnthropicProvider(Provider):
            processing them, so a pure API-error check would produce
            false positives.
         """
+        log_model = sanitize_log_value(model_id)
         logger.info(
             "Image probe start: model=%s url=%s",
-            model_id,
+            log_model,
             self.base_url,
         )
         start_time = time.monotonic()
+        # Built inside the try: an OAuth refresh failure is a probe
+        # result, not an exception.
+        client: anthropic.AsyncAnthropic | None = None
         try:
             client = await self._async_client(timeout=timeout)
             create_kwargs: dict[str, Any] = dict(
@@ -1751,9 +1884,9 @@ class AnthropicProvider(Provider):
             elapsed = time.monotonic() - start_time
             logger.warning(
                 "Image probe error: model=%s type=%s msg=%s %.2fs",
-                model_id,
+                log_model,
                 type(e).__name__,
-                e,
+                sanitize_log_value(e),
                 elapsed,
             )
             status = getattr(e, "status_code", None)
@@ -1764,12 +1897,15 @@ class AnthropicProvider(Provider):
             elapsed = time.monotonic() - start_time
             logger.warning(
                 "Image probe error: model=%s type=%s msg=%s %.2fs",
-                model_id,
+                log_model,
                 type(e).__name__,
-                e,
+                sanitize_log_value(e),
                 elapsed,
             )
             return False, f"Probe failed: {e}"
+        finally:
+            if client is not None:
+                await self._close_client(client)
 
 
 class _AnthropicChatModelCompat:
@@ -1815,17 +1951,17 @@ class _AnthropicChatModelCompat:
                 if self._qp_default_headers:
                     client_kwargs["default_headers"] = self._qp_default_headers
                 if self._qp_auth_mode == "auth_token":
-                    client_kwargs[
-                        "auth_token"
-                    ] = self.credential.api_key.get_secret_value()
+                    client_kwargs["auth_token"] = (
+                        self.credential.api_key.get_secret_value()
+                    )
                     if self._qp_strip_http_client is not None:
-                        client_kwargs[
-                            "http_client"
-                        ] = self._qp_strip_http_client
+                        client_kwargs["http_client"] = (
+                            self._qp_strip_http_client
+                        )
                 else:
-                    client_kwargs[
-                        "api_key"
-                    ] = self.credential.api_key.get_secret_value()
+                    client_kwargs["api_key"] = (
+                        self.credential.api_key.get_secret_value()
+                    )
 
                 self._qp_cached_client = anthropic.AsyncAnthropic(
                     **client_kwargs,

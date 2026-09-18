@@ -437,9 +437,7 @@ class ClaudeAuth:
         if self._borrow_cli_access_token():
             return
         what = (
-            "long-lived OAuth token"
-            if long_lived
-            else "OAuth refresh token"
+            "long-lived OAuth token" if long_lived else "OAuth refresh token"
         )
         why = (
             "it reached the end of its lifetime"
@@ -732,11 +730,15 @@ async def keepalive_loop(interval_s: int | None = None) -> None:
     fallback order.  It costs one token-endpoint POST per expiry (~3/day)
     and never runs inference, so it burns no model quota.
     """
-    interval = interval_s if interval_s is not None else int(
-        os.environ.get(
-            "QWENPAW_CLAUDE_OAUTH_KEEPALIVE_S",
-            KEEPALIVE_INTERVAL_S,
-        ),
+    interval = (
+        interval_s
+        if interval_s is not None
+        else int(
+            os.environ.get(
+                "QWENPAW_CLAUDE_OAUTH_KEEPALIVE_S",
+                KEEPALIVE_INTERVAL_S,
+            ),
+        )
     )
     if interval <= 0:
         logger.info("[ClaudeAuth] keepalive disabled (interval=%s)", interval)

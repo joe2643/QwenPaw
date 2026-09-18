@@ -224,7 +224,9 @@ def _is_probably_ephemeral_media_url(url: str) -> bool:
         parsed = urlparse(url)
     except Exception:
         return False
-    if parsed.hostname in _EPHEMERAL_MEDIA_HOSTS and parsed.path.startswith("/media"):
+    if parsed.hostname in _EPHEMERAL_MEDIA_HOSTS and parsed.path.startswith(
+        "/media"
+    ):
         return True
     # Extra conservative signature: our media-server links carry both
     # exp and sig query params even when served through a different host.
@@ -256,7 +258,11 @@ def _strip_probably_unfetchable_images_from_body(body: dict) -> int:
             ):
                 image_items.append((content, idx, c["image_url"]))
 
-    targets = [item for item in image_items if _is_probably_ephemeral_media_url(item[2])]
+    targets = [
+        item
+        for item in image_items
+        if _is_probably_ephemeral_media_url(item[2])
+    ]
     if not targets and len(image_items) == 1:
         targets = image_items
 
@@ -321,7 +327,12 @@ class CodexOAuthChatModel(OpenAIChatModel):
             model=model_name,
             parameters=OpenAIChatModel.Parameters(**params_kwargs),
             stream=stream,
-            client_kwargs=ck,
+            # agentscope >= 2.0.7 passes ``api_key`` / ``base_url`` from the
+            # credential to its own client ctor; repeating them here is a
+            # duplicate-keyword TypeError.
+            client_kwargs={
+                k: v for k, v in ck.items() if k not in ("api_key", "base_url")
+            },
         )
         self._auth = auth
         self._stream_tool_parsing = stream_tool_parsing
@@ -507,9 +518,12 @@ class CodexOAuthChatModel(OpenAIChatModel):
                             bad_url = _extract_unfetchable_url(err_body)
                             stripped_download_images = 0
                             if attempts_left > 0:
-                                if bad_url and _strip_unfetchable_image_from_body(
-                                    responses_body,
-                                    bad_url,
+                                if (
+                                    bad_url
+                                    and _strip_unfetchable_image_from_body(
+                                        responses_body,
+                                        bad_url,
+                                    )
                                 ):
                                     stripped_download_images = 1
                                     logger.warning(
@@ -518,10 +532,8 @@ class CodexOAuthChatModel(OpenAIChatModel):
                                         bad_url,
                                     )
                                 elif _is_url_less_download_failure(err_body):
-                                    stripped_download_images = (
-                                        _strip_probably_unfetchable_images_from_body(
-                                            responses_body,
-                                        )
+                                    stripped_download_images = _strip_probably_unfetchable_images_from_body(
+                                        responses_body,
                                     )
                                     if stripped_download_images:
                                         logger.warning(

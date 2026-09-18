@@ -11,8 +11,56 @@ from agentscope.model import ChatModelBase
 from agentscope.model._model_response import ChatResponse
 from agentscope.model._model_usage import ChatUsage
 
+from ..utils.model_response import safe_attr
 from .buffer import _UsageEvent
-from .manager import get_token_usage_manager
+from .manager import _usage_agent_id, get_token_usage_manager
+
+# AgentScope does not expose provider cache semantics through a public
+# capability API. These prefixes therefore depend on its concrete adapter MRO
+# module paths. Unknown or renamed paths intentionally fail closed so cache
+# metrics disappear instead of being reported with an invalid denominator.
+_CACHE_USAGE_MODEL_MODULES = (
+    "agentscope.model._anthropic",
+    "agentscope.model._dashscope",
+    "agentscope.model._deepseek",
+    "agentscope.model._gemini",
+    "agentscope.model._moonshot",
+    "agentscope.model._openai_chat",
+    "agentscope.model._openai_response",
+    "agentscope.model._xai",
+)
+
+
+def _cache_usage_metrics(
+    model: Any,
+    prompt_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+) -> tuple[bool, int]:
+    """Return whether cache usage is supported and its input denominator."""
+    modules = {
+        cls.__module__
+        for cls in type(model).__mro__
+        if isinstance(getattr(cls, "__module__", None), str)
+    }
+    observed = any(
+        module.startswith(prefix)
+        for module in modules
+        for prefix in _CACHE_USAGE_MODEL_MODULES
+    )
+    if not observed:
+        return False, 0
+    if any(
+        module.startswith("agentscope.model._anthropic") for module in modules
+    ):
+        return (
+            True,
+            prompt_tokens + cache_read_tokens + cache_write_tokens,
+        )
+    if cache_read_tokens + cache_write_tokens > prompt_tokens:
+        return False, 0
+    return True, prompt_tokens
+
 
 logger = logging.getLogger(__name__)
 
@@ -145,7 +193,9 @@ def _dump_wire_shape(
             os.makedirs(dump_dir, exist_ok=True)
             ts = time.strftime("%Y%m%d-%H%M%S")
             slug = uuid.uuid4().hex[:8]
-            path = f"{dump_dir}/{ts}-{provider_id.replace('/', '_')}-{slug}.json"
+            path = (
+                f"{dump_dir}/{ts}-{provider_id.replace('/', '_')}-{slug}.json"
+            )
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(
                     {
@@ -158,7 +208,9 @@ def _dump_wire_shape(
                     ensure_ascii=False,
                     indent=2,
                 )
-            logger.info("wire-dump-full[%s/%s] → %s", provider_id, model_name, path)
+            logger.info(
+                "wire-dump-full[%s/%s] → %s", provider_id, model_name, path
+            )
         except Exception as e:  # pragma: no cover
             logger.debug("wire-dump-full failed: %s", e)
 
@@ -219,6 +271,13 @@ class TokenRecordingModelWrapper(ChatModelBase):
             context_size=getattr(model, "context_size", 32768),
         )
         self._model = model
+        # AgentScope 2.0.6 consults ``agent.model.formatter`` before the
+        # model call to validate incoming media blocks.  ChatModelBase does
+        # not define that attribute itself, so transparent wrappers must
+        # preserve the concrete provider model's formatter explicitly.
+        formatter = getattr(model, "formatter", None)
+        if formatter is not None:
+            self.formatter = formatter
         self._provider_id = provider_id
         # Auto-compaction threshold (fraction of the window) for the UI, or
         # None when compaction is disabled/unknown.
@@ -236,19 +295,66 @@ class TokenRecordingModelWrapper(ChatModelBase):
         """
         return self.model
 
+    @property
+    def formatter(self) -> Any:
+        """Expose the wrapped model's formatter to AgentScope."""
+        return self._model.formatter
+
+    @formatter.setter
+    def formatter(self, value: Any) -> None:
+        """Keep formatter updates synchronized with the wrapped model."""
+        self._model.formatter = value
+
     def _record_usage(self, usage: ChatUsage | None) -> None:
         """Enqueue a usage event synchronously — never blocks the caller."""
         if usage is None:
             return
-        pt = getattr(usage, "input_tokens", 0) or 0
-        ct = getattr(usage, "output_tokens", 0) or 0
-        # Cache token counts arrive on ``usage.metadata`` in two shapes:
-        # the Anthropic dict written by ``ClaudeOAuthChatModel``, or the
-        # OpenAI ``CompletionUsage`` object that agentscope's OpenAI
-        # parser stashes there for codex-oauth / openai-compat providers.
-        cct, crt = _extract_cache_tokens(getattr(usage, "metadata", None))
-        if pt <= 0 and ct <= 0 and cct <= 0 and crt <= 0:
+        pt = max(int(getattr(usage, "input_tokens", 0) or 0), 0)
+        ct = max(int(getattr(usage, "output_tokens", 0) or 0), 0)
+        cache_read = max(
+            int(getattr(usage, "cache_input_tokens", 0) or 0),
+            0,
+        )
+        cache_write = max(
+            int(
+                getattr(usage, "cache_creation_input_tokens", 0) or 0,
+            ),
+            0,
+        )
+        # Fork models report cache counts on ``usage.metadata`` instead of
+        # the ChatUsage attributes: the Anthropic dict written by
+        # ``ClaudeOAuthChatModel``, or the OpenAI ``CompletionUsage``
+        # object agentscope's parser stashes there for codex-oauth /
+        # openai-compat providers.  Use it when the attributes are empty.
+        metadata = getattr(usage, "metadata", None)
+        from_metadata = False
+        if cache_read <= 0 and cache_write <= 0:
+            meta_write, meta_read = _extract_cache_tokens(metadata)
+            if meta_read > 0 or meta_write > 0:
+                cache_read, cache_write = meta_read, meta_write
+                from_metadata = True
+        if pt <= 0 and ct <= 0 and cache_read <= 0 and cache_write <= 0:
             return
+        cache_observed, cache_eligible = _cache_usage_metrics(
+            self._model,
+            pt,
+            cache_read,
+            cache_write,
+        )
+        if from_metadata and not cache_observed:
+            # The adapter demonstrably reports cache usage even though its
+            # class is not on upstream's allow-list.  Anthropic-shaped
+            # metadata excludes cached input from ``input_tokens``; the
+            # OpenAI shape includes it.
+            cache_observed = True
+            cache_eligible = (
+                pt + cache_read + cache_write
+                if isinstance(metadata, dict)
+                else max(pt, cache_read)
+            )
+        if not cache_observed:
+            cache_read = 0
+            cache_write = 0
 
         event = _UsageEvent(
             provider_id=self._provider_id,
@@ -259,8 +365,11 @@ class TokenRecordingModelWrapper(ChatModelBase):
             now_iso=datetime.now(tz=timezone.utc).isoformat(
                 timespec="seconds",
             ),
-            cache_creation_tokens=cct,
-            cache_read_tokens=crt,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cache_eligible_input_tokens=cache_eligible,
+            cache_observed=cache_observed,
+            agent_id=_usage_agent_id(),
         )
         # Fire-and-forget: synchronous put_nowait, ~100 ns, no await needed.
         get_token_usage_manager().enqueue(event)
@@ -270,9 +379,16 @@ class TokenRecordingModelWrapper(ChatModelBase):
             "model_name": self.model,
             "prompt_tokens": pt,
             "completion_tokens": ct,
-            "cache_creation_tokens": cct,
-            "cache_read_tokens": crt,
             "total_tokens": pt + ct,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "cache_eligible_input_tokens": cache_eligible,
+            "cache_observed": cache_observed,
+            "cache_hit_rate": (
+                cache_read / cache_eligible * 100
+                if cache_eligible > 0
+                else None
+            ),
             # Context window of the wrapped model, so the UI can show how full
             # the *current* context is (prompt_tokens / context_size), distinct
             # from the cumulative session totals. 0 = unknown.
@@ -292,6 +408,37 @@ class TokenRecordingModelWrapper(ChatModelBase):
 
         session_id = get_current_session_id()
         if session_id and usage:
+            previous = TokenRecordingModelWrapper._usage_by_session.get(
+                session_id,
+            )
+            if previous is None:
+                TokenRecordingModelWrapper._usage_by_session[session_id] = (
+                    usage
+                )
+                return
+            for key in (
+                "prompt_tokens",
+                "completion_tokens",
+                "cache_read_tokens",
+                "cache_write_tokens",
+                "cache_eligible_input_tokens",
+            ):
+                usage[key] = int(previous.get(key, 0) or 0) + int(
+                    usage.get(key, 0) or 0,
+                )
+            usage["total_tokens"] = (
+                usage["prompt_tokens"] + usage["completion_tokens"]
+            )
+            usage["cache_observed"] = bool(
+                previous.get("cache_observed", False)
+                or usage.get("cache_observed", False),
+            )
+            cache_eligible = usage["cache_eligible_input_tokens"]
+            usage["cache_hit_rate"] = (
+                usage["cache_read_tokens"] / cache_eligible * 100
+                if cache_eligible > 0
+                else None
+            )
             TokenRecordingModelWrapper._usage_by_session[session_id] = usage
 
     async def generate_structured_output(
@@ -300,7 +447,7 @@ class TokenRecordingModelWrapper(ChatModelBase):
         **kwargs: Any,
     ) -> Any:
         result = await self._model.generate_structured_output(*args, **kwargs)
-        self._record_usage(getattr(result, "usage", None))
+        self._record_usage(safe_attr(result, "usage"))
         return result
 
     async def __call__(
@@ -341,7 +488,7 @@ class TokenRecordingModelWrapper(ChatModelBase):
 
         if isinstance(result, AsyncGenerator):
             return self._wrap_stream(result)
-        self._record_usage(getattr(result, "usage", None))
+        self._record_usage(safe_attr(result, "usage"))
         return result
 
     async def _wrap_stream(
@@ -349,8 +496,12 @@ class TokenRecordingModelWrapper(ChatModelBase):
         stream: AsyncGenerator[ChatResponse, None],
     ) -> AsyncGenerator[ChatResponse, None]:
         last_usage: ChatUsage | None = None
-        async for chunk in stream:
-            if getattr(chunk, "usage", None) is not None:
-                last_usage = chunk.usage
-            yield chunk
-        self._record_usage(last_usage)
+        try:
+            async for chunk in stream:
+                usage = safe_attr(chunk, "usage")
+                if usage is not None:
+                    last_usage = usage
+                yield chunk
+        finally:
+            await stream.aclose()
+            self._record_usage(last_usage)
