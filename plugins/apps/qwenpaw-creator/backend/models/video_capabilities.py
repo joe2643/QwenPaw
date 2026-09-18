@@ -35,6 +35,10 @@ HAPPYHORSE_VIDEO_EDIT_MIN_INPUT_SECONDS = 3
 HAPPYHORSE_VIDEO_EDIT_MAX_INPUT_SECONDS = 60
 HAPPYHORSE_VIDEO_EDIT_KEPT_SECONDS = 15
 HAPPYHORSE_VIDEO_EDIT_MAX_REFERENCE_IMAGES = 5
+GROK_IMAGINE_VIDEO_PREFIX = "grok-imagine-video"
+GROK_IMAGINE_VIDEO_EDIT_MODEL = "grok-imagine-video"
+GROK_IMAGINE_MAX_REFERENCE_IMAGES = 7
+GROK_IMAGINE_R2V_MAX_DURATION_SECONDS = 15
 
 # Generation modes exposed on the r2v_generation tool. ``r2v`` keeps the
 # historical behaviour; the others map onto the upstream model families
@@ -48,6 +52,7 @@ VIDEO_MODE_MATRIX: dict[str, frozenset[str]] = {
     "happyhorse": frozenset({"r2v", "t2v", "i2v", "video_edit"}),
     "wan": frozenset({"r2v", "t2v", "i2v"}),
     "seedance2": frozenset({"r2v"}),
+    "grok_imagine": frozenset({"r2v", "t2v", "i2v", "video_edit"}),
 }
 
 _MODE_SUFFIXES = {
@@ -66,9 +71,24 @@ def is_happyhorse_model(model_name: str) -> bool:
     return model_name.strip().casefold().startswith(HAPPYHORSE_MODEL_PREFIX)
 
 
+def is_grok_imagine_video_model(model_name: str) -> bool:
+    """True when the configured video model is an xAI Grok Imagine model."""
+
+    return model_name.strip().casefold().startswith(GROK_IMAGINE_VIDEO_PREFIX)
+
+
 def video_backend_key(model_name: str, protocol_backend: str = "") -> str:
     """Map a configured model (+ optional protocol backend) to a matrix key."""
 
+    if protocol_backend.strip().casefold() in {
+        "grok",
+        "xai",
+        "grok_imagine",
+        "xai_grok",
+    }:
+        return "grok_imagine"
+    if is_grok_imagine_video_model(model_name):
+        return "grok_imagine"
     if is_happyhorse_model(model_name):
         return "happyhorse"
     if (
@@ -192,9 +212,13 @@ def effective_video_model_name(
     """
 
     configured = model_name.strip()
+    normalized_mode = (mode or "r2v").strip().casefold() or "r2v"
+    if backend_key == "grok_imagine":
+        if normalized_mode == "video_edit":
+            return GROK_IMAGINE_VIDEO_EDIT_MODEL
+        return configured
     if backend_key == "seedance2":
         return configured
-    normalized_mode = (mode or "r2v").strip().casefold() or "r2v"
     if backend_key == "happyhorse" or normalized_mode != "r2v":
         return derive_video_model_name(configured, normalized_mode)
     encoded = configured_mode_segment(configured)
@@ -203,10 +227,10 @@ def effective_video_model_name(
     return configured
 
 
-def _mode_guidance(model_name: str) -> str:
+def _mode_guidance(model_name: str, protocol_backend: str = "") -> str:
     """One prompt block describing the mode matrix for the active model."""
 
-    backend = video_backend_key(model_name)
+    backend = video_backend_key(model_name, protocol_backend)
     supported = sorted(
         VIDEO_MODE_MATRIX.get(backend, frozenset({"r2v"})),
         key=VIDEO_MODES.index,
@@ -236,7 +260,10 @@ def _mode_guidance(model_name: str) -> str:
     return "\n".join(lines)
 
 
-def video_model_prompt_guidance(model_name: str) -> str:
+def video_model_prompt_guidance(
+    model_name: str,
+    protocol_backend: str = "",
+) -> str:
     """Model-specific prompt-writing rules injected into the R2V director.
 
     The baseline reference-order contract lives in the static prompt; this
@@ -245,7 +272,16 @@ def video_model_prompt_guidance(model_name: str) -> str:
     """
 
     normalized = model_name.strip() or "未配置"
-    if is_happyhorse_model(normalized):
+    backend = video_backend_key(normalized, protocol_backend)
+    if backend == "grok_imagine":
+        return (
+            f"当前视频生成模型是 `{normalized}`（Grok Imagine / xAI）。"
+            "video prompt 用自然语言描述主体、动作、镜头和节奏；"
+            "reference-to-video 最多 7 张参考图，最高 720p，最长 15 秒；"
+            "video_edit 只接受一个 .mp4 videoRef，不接受额外参考图。\n"
+            + _mode_guidance(normalized, protocol_backend)
+        )
+    if backend == "happyhorse":
         return (
             f"当前视频生成模型是 `{normalized}`（HappyHorse 参考生视频），"
             "video prompt 必须遵守其参考指代协议：\n"
@@ -254,14 +290,23 @@ def video_model_prompt_guidance(model_name: str) -> str:
             "- 每次指代都要说明该参考图中的具体对象，例如“[Image 1] 分镜图中的角色”。\n"
             "- 参考素材仅支持 1–9 张图片，不支持参考视频。\n"
             "- 视频时长必须是 3–15 秒的整数；分辨率仅支持 720P 或 1080P。\n"
-            + _mode_guidance(normalized)
+            + _mode_guidance(normalized, protocol_backend)
         )
     return (
         f"当前视频生成模型是 `{normalized}`。video prompt 用自然语言直接描述"
         "参考素材中的主体、场景与动作；参考素材顺序与 Element creation 的"
         " exact reference version 列表一致，storyboard 是第一参考。\n"
-        + _mode_guidance(normalized)
+        + _mode_guidance(normalized, protocol_backend)
     )
+
+
+def video_model_delegator_guidance(
+    model_name: str,
+    protocol_backend: str = "",
+) -> str:
+    """Creator-agent prompt compatibility wrapper for model guidance."""
+
+    return video_model_prompt_guidance(model_name, protocol_backend)
 
 
 __all__ = [
@@ -275,13 +320,19 @@ __all__ = [
     "HAPPYHORSE_VIDEO_EDIT_MAX_INPUT_SECONDS",
     "HAPPYHORSE_VIDEO_EDIT_MAX_REFERENCE_IMAGES",
     "HAPPYHORSE_VIDEO_EDIT_MIN_INPUT_SECONDS",
+    "GROK_IMAGINE_MAX_REFERENCE_IMAGES",
+    "GROK_IMAGINE_R2V_MAX_DURATION_SECONDS",
+    "GROK_IMAGINE_VIDEO_EDIT_MODEL",
+    "GROK_IMAGINE_VIDEO_PREFIX",
     "VIDEO_MODES",
     "VIDEO_MODE_MATRIX",
     "configured_mode_segment",
     "derive_video_model_name",
     "effective_video_model_name",
+    "is_grok_imagine_video_model",
     "is_happyhorse_model",
     "validate_video_mode",
     "video_backend_key",
+    "video_model_delegator_guidance",
     "video_model_prompt_guidance",
 ]

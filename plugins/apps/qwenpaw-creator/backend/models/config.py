@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from services.runtime_files.locking import CrossProcessFileLock
 
@@ -38,6 +39,7 @@ CREATOR_TTS_CONFIG_TOOL = "creator_tts_model"
 CREATOR_S2V_CONFIG_TOOL = "creator_s2v_model"
 CREATOR_EMBEDDING_CONFIG_TOOL = "creator_embedding_model"
 CREATOR_OSS_CONFIG_TOOL = "creator_media_oss"
+CREATOR_LIVE_OPERATION_CONFIG_TOOL = "creator_live_operation"
 EXECUTION_AUTHORIZATION_REQUIRED = "required"
 EXECUTION_AUTHORIZATION_ALLOW_ALL = "allow_all"
 CREATION_CHECKPOINT_REQUIRED = "required"
@@ -65,6 +67,7 @@ CREATOR_CONFIG_TOOLS = (
     CREATOR_S2V_CONFIG_TOOL,
     CREATOR_EMBEDDING_CONFIG_TOOL,
     CREATOR_OSS_CONFIG_TOOL,
+    CREATOR_LIVE_OPERATION_CONFIG_TOOL,
 )
 
 _REQUEST_TOOL_CONFIGS: ContextVar[dict[str, dict[str, Any]]] = ContextVar(
@@ -479,6 +482,7 @@ def _map_tool_to_section(tool_name: str) -> str:
         CREATOR_EMBEDDING_CONFIG_TOOL: "embedding",
         CREATOR_IMAGE_CONFIG_TOOL: "image",
         CREATOR_VIDEO_CONFIG_TOOL: "video",
+        CREATOR_LIVE_OPERATION_CONFIG_TOOL: "live_operation",
     }.get(tool_name, "")
 
 
@@ -510,6 +514,7 @@ TEXT_BASE_URL = os.environ.get(
 )
 TEXT_API_KEY = os.environ.get("TEXT_API_KEY", "")
 TEXT_MODEL_NAME = os.environ.get("TEXT_MODEL_NAME", "qwen3.7-plus")
+TEXT_PROTOCOL = os.environ.get("TEXT_PROTOCOL", "OpenAI-Compatible")
 TEXT_CONCURRENCY = _positive_int_env("TEXT_CONCURRENCY", 20)
 
 
@@ -523,6 +528,7 @@ VLM_BASE_URL = os.environ.get(
 )
 VLM_API_KEY = os.environ.get("VLM_API_KEY", "")
 VLM_MODEL_NAME = os.environ.get("VLM_MODEL_NAME", "qwen3.7-plus")
+VLM_PROTOCOL = os.environ.get("VLM_PROTOCOL", "")
 VLM_CONCURRENCY = _positive_int_env("VLM_CONCURRENCY", 3)
 VLM_TIMEOUT_SECONDS = _positive_int_env("VLM_TIMEOUT_SECONDS", 180)
 VLM_MAX_INLINE_BYTES = _positive_int_env(
@@ -647,6 +653,18 @@ def get_text_model_name() -> str:
     )
 
 
+def get_text_protocol() -> str:
+    return (
+        _configured_value(
+            CREATOR_TEXT_CONFIG_TOOL,
+            "protocol",
+            "TEXT_PROTOCOL",
+            TEXT_PROTOCOL,
+        ).strip()
+        or "OpenAI-Compatible"
+    )
+
+
 def _vlm_use_llm() -> bool:
     """Return True when the persisted VLM section reuses the text model.
 
@@ -694,6 +712,61 @@ def get_vlm_model_name() -> str:
             ("VLM_MODEL_NAME",),
         )
         or get_text_model_name()
+    )
+
+
+def get_vlm_protocol() -> str:
+    if _vlm_use_llm():
+        return get_text_protocol()
+    return (
+        _explicit_configured_value(
+            CREATOR_VLM_CONFIG_TOOL,
+            "protocol",
+            ("VLM_PROTOCOL",),
+        ).strip()
+        or get_text_protocol()
+    )
+
+
+def _normalized_protocol(protocol: str) -> str:
+    return (
+        protocol.strip()
+        .casefold()
+        .replace("-", "")
+        .replace("_", "")
+        .replace(" ", "")
+    )
+
+
+def is_anthropic_protocol(protocol: str) -> bool:
+    normalized = _normalized_protocol(protocol)
+    return any(
+        marker in normalized
+        for marker in ("anthropic", "claude", "minimax", "hailuo")
+    )
+
+
+def is_gemini_protocol(protocol: str) -> bool:
+    normalized = _normalized_protocol(protocol)
+    return "gemini" in normalized or normalized.startswith("google")
+
+
+def protocol_requires_api_key(protocol: str) -> bool:
+    return is_anthropic_protocol(protocol) or is_gemini_protocol(protocol)
+
+
+def chat_url_for(base_url: str, protocol: str, model_name: str) -> str:
+    base = base_url.rstrip("/")
+    if is_anthropic_protocol(protocol):
+        return base if base.endswith("/v1/messages") else f"{base}/v1/messages"
+    if is_gemini_protocol(protocol):
+        if base.endswith(":generateContent"):
+            return base
+        return f"{base}/v1beta/models/{model_name}:generateContent"
+    return (
+        base
+        if base.endswith("/chat/completions")
+        else f"{base}/chat/completions"
     )
 
 
@@ -1292,11 +1365,66 @@ def is_s2v_configured() -> bool:
     return bool(get_s2v_api_key())
 
 
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    raw = str(value).strip().casefold()
+    if not raw:
+        return default
+    if raw in _TRUE_VALUES:
+        return True
+    if raw in _FALSE_VALUES:
+        return False
+    return default
+
+
+def _live_operation_bool(
+    field: str,
+    env_names: tuple[str, ...],
+    default: bool = False,
+) -> bool:
+    tool_config = get_request_tool_config(CREATOR_LIVE_OPERATION_CONFIG_TOOL)
+    if field in tool_config:
+        return _coerce_bool(tool_config.get(field), default)
+    section = _get_user_config().get("live_operation")
+    if isinstance(section, dict) and field in section:
+        return _coerce_bool(section.get(field), default)
+    for env_name in env_names:
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            return _coerce_bool(raw, default)
+    return default
+
+
+def get_live_operation_enabled() -> bool:
+    """Whether Creator may expose browser live-operation guidance/tools."""
+
+    return _live_operation_bool(
+        "enabled",
+        ("CREATOR_LIVE_OPERATION_ENABLED", "LIVE_OPERATION_ENABLED"),
+    )
+
+
+def get_computer_use_enabled() -> bool:
+    """Whether Creator may expose desktop live-operation guidance/tools."""
+
+    return _live_operation_bool(
+        "computer_use_enabled",
+        ("CREATOR_COMPUTER_USE_ENABLED", "COMPUTER_USE_ENABLED"),
+    )
+
+
 def _bool_env(name: str, default: bool) -> bool:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
-    return raw.casefold() in {"1", "true", "yes", "on"}
+    return raw.casefold() in _TRUE_VALUES
 
 
 # Review tiers resolve at decision time through the ``is_*_review_enabled()``
@@ -1421,16 +1549,17 @@ def get_video_api_key() -> str:
     key is reused — mirroring the tts/s2v sections.
     """
 
-    configured = _configured_value(
+    configured = _explicit_configured_value(
         CREATOR_VIDEO_CONFIG_TOOL,
         "api_key",
-        "VIDEO_API_KEY",
-        VIDEO_API_KEY,
+        ("VIDEO_API_KEY",),
     )
     if configured:
         return configured
+    if get_video_backend() == "grok_imagine":
+        return _first_env("XAI_VIDEO_API_KEY", "XAI_API_KEY")
     # Reuse only applies to the DashScope (wan/happyhorse) backend: a
-    # Volcano Engine deployment has its own credential namespace.
+    # Volcano Engine and xAI deployments have their own credential namespace.
     if get_video_backend() != "wan":
         return ""
     section = _get_user_config().get("video", {})
@@ -1442,12 +1571,24 @@ def get_video_api_key() -> str:
 
 
 def get_video_base_url() -> str:
-    return _configured_value(
+    configured = _explicit_configured_value(
         CREATOR_VIDEO_CONFIG_TOOL,
         ("base_url", "endpoint"),
-        "VIDEO_BASE_URL",
-        VIDEO_BASE_URL,
+        ("VIDEO_BASE_URL",),
     )
+    if configured:
+        return configured
+    model_name = _configured_value(
+        CREATOR_VIDEO_CONFIG_TOOL,
+        "model",
+        "VIDEO_MODEL_NAME",
+        VIDEO_MODEL_NAME,
+    )
+    if model_name.strip().casefold().startswith("grok-imagine-video"):
+        return _first_env("XAI_VIDEO_BASE_URL", "XAI_BASE_URL") or (
+            "https://api.x.ai/v1"
+        )
+    return VIDEO_BASE_URL
 
 
 def get_video_model_name() -> str:
@@ -1581,6 +1722,26 @@ def get_oss_public_base_url() -> str:
     return _first_env("OSS_PUBLIC_BASE_URL", "ALIYUN_OSS_PUBLIC_BASE_URL")
 
 
+def get_creator_public_media_base_url() -> str:
+    """Public base URL for the Creator ``/generated`` media route."""
+    tool_config = get_request_tool_config(CREATOR_OSS_CONFIG_TOOL)
+    for field in ("public_media_base_url", "media_base_url"):
+        value = tool_config.get(field)
+        if value not in (None, ""):
+            return str(value)
+    persisted = _oss_persisted("public_media_base_url")
+    if persisted:
+        return persisted
+    persisted = _oss_persisted("media_base_url")
+    if persisted:
+        return persisted
+    return _first_env(
+        "CREATOR_PUBLIC_MEDIA_BASE_URL",
+        "QWENPAW_CREATOR_PUBLIC_MEDIA_BASE_URL",
+        "CREATOR_MEDIA_BASE_URL",
+    )
+
+
 def get_video_backend() -> str:
     """Return the configured video backend protocol name.
     Priority: request-scoped _video_backend (set by protocol) > heuristic.
@@ -1589,7 +1750,22 @@ def get_video_backend() -> str:
     backend = tool_cfg.get("_video_backend")
     if backend:
         return backend.strip().lower()
+    protocol = str(tool_cfg.get("protocol") or "")
+    tool_model = str(
+        tool_cfg.get("model") or tool_cfg.get("model_name") or "",
+    )
+    tool_base = str(
+        tool_cfg.get("base_url") or tool_cfg.get("endpoint") or "",
+    )
+    if _looks_like_grok_imagine_video(
+        protocol=protocol,
+        model_name=tool_model,
+        base_url=tool_base,
+    ):
+        return "grok_imagine"
     model_name = get_video_model_name().lower()
+    if model_name.startswith("grok-imagine-video"):
+        return "grok_imagine"
     if "seedance" in model_name:
         return "seedance2"
     # Bailian HappyHorse (e.g. happyhorse-1.1-r2v) shares the Wan DashScope
@@ -1604,6 +1780,30 @@ def get_video_backend() -> str:
     return "wan"
 
 
+def _looks_like_grok_imagine_video(
+    *,
+    protocol: str,
+    model_name: str,
+    base_url: str,
+) -> bool:
+    protocol_lower = protocol.casefold()
+    model_lower = model_name.casefold()
+    base_lower = base_url.casefold()
+    host = ""
+    if base_url:
+        try:
+            host = (urlparse(base_url).hostname or "").casefold()
+        except ValueError:
+            host = ""
+    return (
+        ("grok" in protocol_lower and ("imagine" in protocol_lower or "xai" in protocol_lower))
+        or model_lower.startswith("grok-imagine-video")
+        or host == "api.x.ai"
+        or host.endswith(".x.ai")
+        or "api.x.ai" in base_lower
+    )
+
+
 def _validate_video_backend_url(backend: str, base: str) -> None:
     base_lower = base.lower()
     if backend == "seedance2" and "volcengine" not in base_lower:
@@ -1616,6 +1816,21 @@ def _validate_video_backend_url(backend: str, base: str) -> None:
         )
 
 
+def _normalize_dashscope_native_base_url(base_url: str) -> str:
+    base = str(base_url or "").strip().rstrip("/")
+    for scheme in ("https://", "http://"):
+        marker = base.find(scheme, len(scheme))
+        if marker > 0:
+            base = base[:marker].rstrip("/")
+            break
+    for suffix in ("/compatible-mode/v1", "/compatible-mode"):
+        if base.endswith(suffix):
+            return f"{base[: -len(suffix)]}/api/v1"
+    if "/compatible-mode/v1/" in base:
+        return f"{base.split('/compatible-mode/v1/', 1)[0]}/api/v1"
+    return base
+
+
 def get_image_generations_url() -> str:
     return _image_provider().generation_url
 
@@ -1624,8 +1839,13 @@ def get_video_submit_url() -> str:
     base = get_video_base_url().rstrip("/")
     backend = get_video_backend()
     _validate_video_backend_url(backend, base)
+    if backend == "grok_imagine":
+        if base.endswith("/v1"):
+            return f"{base}/videos/generations"
+        return f"{base}/v1/videos/generations"
     if backend == "seedance2":
         return f"{base}/api/v3/contents/generations/tasks"
+    base = _normalize_dashscope_native_base_url(base)
     suffix = "/services/aigc/video-generation/video-synthesis"
     return base if base.endswith(suffix) else f"{base}{suffix}"
 
@@ -1635,9 +1855,14 @@ def get_video_task_url(task_id: str) -> str:
     base = get_video_base_url().rstrip("/")
     backend = get_video_backend()
     _validate_video_backend_url(backend, base)
+    if backend == "grok_imagine":
+        if base.endswith("/v1"):
+            return f"{base}/videos/{task_id}"
+        return f"{base}/v1/videos/{task_id}"
     if backend == "seedance2":
         return f"{base}/api/v3/contents/generations/tasks/{task_id}"
     suffix = "/services/aigc/video-generation/video-synthesis"
+    base = _normalize_dashscope_native_base_url(base)
     api_root = base[: -len(suffix)] if base.endswith(suffix) else base
     return f"{api_root}/tasks/{task_id}"
 

@@ -101,6 +101,14 @@ def is_rate_limit_error_text(exc_text: str) -> bool:
     )
 
 
+def is_temperature_one_required_error_text(exc_text: str) -> bool:
+    lowered = exc_text.lower()
+    return (
+        "invalid temperature" in lowered
+        and "only 1 is allowed" in lowered
+    )
+
+
 def _rate_limit_retry_delay(attempt: int) -> float:
     # 2s, 4s, 8s, 16s, 30s for attempts 0..4.
     return float(min(2 * (2**attempt), 30))
@@ -561,7 +569,7 @@ class AgentScopeAgentChatClient:
         # ``None`` omits the parameter entirely so the provider/model keeps
         # control over its own output budget.
         max_tokens: int | None = None,
-        temperature: float = 0.2,
+        temperature: float | None = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self.max_tokens = max_tokens
@@ -613,6 +621,21 @@ class AgentScopeAgentChatClient:
             self._configuration = configuration
         return self.model
 
+    def _force_temperature_one_for_retry(self) -> float | None:
+        previous = self.temperature
+        self.temperature = 1.0
+        if self._injected:
+            parameters = getattr(self.model, "parameters", None)
+            if parameters is not None:
+                try:
+                    setattr(parameters, "temperature", 1.0)
+                except Exception:
+                    pass
+        else:
+            self.model = None
+            self._configuration = None
+        return previous
+
     async def complete(
         self,
         *,
@@ -626,6 +649,7 @@ class AgentScopeAgentChatClient:
         _rate_limit_retries_remaining: int = MAX_RATE_LIMIT_RETRIES,
         _transient_retries_remaining: int = 2,
         _markup_retries_remaining: int = 4,
+        _temperature_one_retries_remaining: int = 1,
     ) -> AgentModelTurn:
         native_messages = records_to_agentscope_messages(messages)
         allowed_names = {
@@ -755,6 +779,9 @@ class AgentScopeAgentChatClient:
                         _transient_retries_remaining
                     ),
                     _markup_retries_remaining=_markup_retries_remaining - 1,
+                    _temperature_one_retries_remaining=(
+                        _temperature_one_retries_remaining
+                    ),
                 )
             raise AgentModelError(
                 "Creator Agent returned textual tool-call markup instead of "
@@ -774,6 +801,41 @@ class AgentScopeAgentChatClient:
             raise
         except Exception as exc:
             exc_text = str(exc)
+            if (
+                is_temperature_one_required_error_text(exc_text)
+                and _temperature_one_retries_remaining > 0
+            ):
+                model_name = (
+                    getattr(self.model, "model", "")
+                    or model_config.get_text_model_name()
+                )
+                previous_temperature = (
+                    self._force_temperature_one_for_retry()
+                )
+                logger.warning(
+                    "Model rejected temperature=%r [model=%s], retrying "
+                    "with temperature=1: %s",
+                    previous_temperature,
+                    model_name,
+                    exc_text,
+                )
+                return await self.complete(
+                    messages=messages,
+                    tools=tools,
+                    on_text_delta=on_text_delta,
+                    on_thinking_delta=on_thinking_delta,
+                    on_tool_call_delta=on_tool_call_delta,
+                    on_rate_limit_retry=on_rate_limit_retry,
+                    _empty_retries_remaining=_empty_retries_remaining,
+                    _rate_limit_retries_remaining=(
+                        _rate_limit_retries_remaining
+                    ),
+                    _transient_retries_remaining=(
+                        _transient_retries_remaining
+                    ),
+                    _markup_retries_remaining=_markup_retries_remaining,
+                    _temperature_one_retries_remaining=0,
+                )
             is_rate_limit = is_rate_limit_error_text(exc_text)
             if is_rate_limit and _rate_limit_retries_remaining > 0:
                 attempt = (
@@ -812,6 +874,13 @@ class AgentScopeAgentChatClient:
                     _empty_retries_remaining=_empty_retries_remaining,
                     _rate_limit_retries_remaining=(
                         _rate_limit_retries_remaining - 1
+                    ),
+                    _transient_retries_remaining=(
+                        _transient_retries_remaining
+                    ),
+                    _markup_retries_remaining=_markup_retries_remaining,
+                    _temperature_one_retries_remaining=(
+                        _temperature_one_retries_remaining
                     ),
                 )
             if is_rate_limit:
@@ -864,6 +933,10 @@ class AgentScopeAgentChatClient:
                     _rate_limit_retries_remaining=_rate_limit_retries_remaining,
                     _transient_retries_remaining=(
                         _transient_retries_remaining - 1
+                    ),
+                    _markup_retries_remaining=_markup_retries_remaining,
+                    _temperature_one_retries_remaining=(
+                        _temperature_one_retries_remaining
                     ),
                 )
             logger.error(
@@ -951,6 +1024,9 @@ class AgentScopeAgentChatClient:
                         _transient_retries_remaining
                     ),
                     _markup_retries_remaining=_markup_retries_remaining - 1,
+                    _temperature_one_retries_remaining=(
+                        _temperature_one_retries_remaining
+                    ),
                 )
             raise AgentModelError(
                 "Creator Agent returned textual tool-call markup instead of an "
@@ -966,6 +1042,16 @@ class AgentScopeAgentChatClient:
                     on_tool_call_delta=on_tool_call_delta,
                     on_rate_limit_retry=on_rate_limit_retry,
                     _empty_retries_remaining=_empty_retries_remaining - 1,
+                    _rate_limit_retries_remaining=(
+                        _rate_limit_retries_remaining
+                    ),
+                    _transient_retries_remaining=(
+                        _transient_retries_remaining
+                    ),
+                    _markup_retries_remaining=_markup_retries_remaining,
+                    _temperature_one_retries_remaining=(
+                        _temperature_one_retries_remaining
+                    ),
                 )
             raise AgentModelError(
                 "Creator AgentScope model returned empty text and no ToolCallBlock",

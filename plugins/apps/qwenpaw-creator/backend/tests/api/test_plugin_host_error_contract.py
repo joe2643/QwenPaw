@@ -159,6 +159,7 @@ def test_plugin_manifest_declares_every_creator_config_tool(
         "endpoint",
         "bucket",
         "public_base_url",
+        "public_media_base_url",
     } == set(oss_fields)
     assert oss_fields["access_key_secret"]["type"] == "password"
     grounding_fields = {

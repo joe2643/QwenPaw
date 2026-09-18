@@ -1182,13 +1182,16 @@ async def spawn_subagent(  # pylint: disable=too-many-return-statements
     }
 
     if background:
+        # ``timeout`` is the *foreground wait* only. Passing it here
+        # installs console._timeout_guard, which cancels the worker
+        # with ``Task cancelled`` after N seconds (default 600).
         result = await asyncio.to_thread(
             submit_agent_chat_task,
             None,
             request_payload,
             current_agent_id,
             int(DEFAULT_AGENT_API_TIMEOUT),
-            float(timeout),
+            None,
         )
         return _tool_text_response(
             format_background_submission_text(
@@ -1334,7 +1337,10 @@ async def _spawn_batch(
                 payload,
                 current_agent_id,
                 int(DEFAULT_AGENT_API_TIMEOUT),
-                float(spec_timeout),
+                # Batch items always run in the background; per-item
+                # ``timeout`` is a leftover foreground-wait field and
+                # must not arm console._timeout_guard.
+                None,
             )
             return format_background_submission_text(result, session_id)
 
@@ -1494,8 +1500,9 @@ async def _spawn_forked_subagent(
             request_payload,
             current_agent_id,
             int(DEFAULT_AGENT_API_TIMEOUT),
-            # Align console cancel with spawn timeout / fork watchdog.
-            float(timeout),
+            # Background workers must outlive the foreground wait
+            # default (600s). Console ``timeout`` would cancel them.
+            None,
         )
         task_id = result.get("task_id") if isinstance(result, dict) else None
         if worktree_path and task_id:
@@ -1514,7 +1521,6 @@ async def _spawn_forked_subagent(
                     str(task_id),
                     worktree_path,
                     worktree_branch,
-                    timeout=timeout,
                     expected_scope=fork_scope_id or None,
                 ),
             )
@@ -1593,17 +1599,21 @@ async def _watch_background_fork_finalize(
     worktree_path: str,
     worktree_branch: str,
     *,
-    timeout: int = 600,
     expected_scope: str | None = None,
 ) -> None:
-    """Poll until the background task finishes or *timeout* elapses."""
+    """Poll until the background task finishes or a safety cap elapses.
+
+    Do not treat spawn ``timeout`` (foreground wait) as a fail deadline
+    while the console task is still running.
+    """
     from ..fork_project import (
         finalize_fork_worktree_or_fail,
         mark_fork_failed,
     )
 
-    # Align with worker timeout (default 600s); console hook remains primary.
-    deadline = time.time() + max(30, int(timeout) + 30)
+    # Console completion hook remains primary. Keep a long cap so a
+    # lost task_id cannot leak this watcher forever.
+    deadline = time.time() + 6 * 3600
     delay = 2.0
     while time.time() < deadline:
         await asyncio.sleep(delay)

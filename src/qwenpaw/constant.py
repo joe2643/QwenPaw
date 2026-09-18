@@ -319,9 +319,12 @@ UPLOAD_MAX_SIZE_MB: int | None = (
 )
 
 # LLM API retry configuration
+# Floor 5 (admin 2026-09-02): xAI image_download_interrupted 400s were
+# exhausting after 1 attempt because the classifier treated them as
+# permanent BadRequest. Default retries must be at least 5.
 LLM_MAX_RETRIES = EnvVarLoader.get_int(
     "QWENPAW_LLM_MAX_RETRIES",
-    3,
+    5,
     min_value=0,
 )
 

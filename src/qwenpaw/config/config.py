@@ -1849,9 +1849,12 @@ class AgentsRunningConfig(BaseModel):
     )
 
     llm_max_retries: int = Field(
-        default=max(LLM_MAX_RETRIES, 1),
+        default=max(LLM_MAX_RETRIES, 5),
         ge=1,
-        description="Maximum retry attempts for transient LLM API errors",
+        description=(
+            "Maximum retry attempts for transient LLM API errors. "
+            "Default is at least 5 (admin 2026-09-02 floor)."
+        ),
     )
 
     llm_backoff_base: float = Field(

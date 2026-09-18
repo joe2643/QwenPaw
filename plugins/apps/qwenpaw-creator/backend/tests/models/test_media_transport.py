@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import sys
+import types
 
 import httpx
 import pytest
@@ -306,6 +308,87 @@ def test_creator_oss_readiness_has_explicit_three_states(
     readiness = media_transport.creator_oss_readiness()
 
     assert readiness["status"] == expected_status
+
+
+def test_creator_oss_local_reference_upload_streams_file_handle(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    video = tmp_path / "large-local-video.mp4"
+    with video.open("wb") as stream:
+        stream.seek(64 * 1024 * 1024 - 1)
+        stream.write(b"\0")
+    observed = {}
+
+    class FakeAuth:
+        def __init__(self, access_key_id, access_key_secret):
+            observed["auth"] = (access_key_id, access_key_secret)
+
+    class FakeBucket:
+        def __init__(self, auth, endpoint, bucket_name):
+            del auth
+            observed["bucket"] = (endpoint, bucket_name)
+
+        def put_object(self, key, file_source, headers=None):
+            observed["upload"] = {
+                "key": key,
+                "is_bytes": isinstance(file_source, (bytes, bytearray)),
+                "first_byte": file_source.read(1),
+                "headers": dict(headers or {}),
+            }
+
+    monkeypatch.setitem(
+        sys.modules,
+        "oss2",
+        types.SimpleNamespace(Auth=FakeAuth, Bucket=FakeBucket),
+    )
+    monkeypatch.setattr(
+        media_transport.model_config,
+        "get_oss_access_key_id",
+        lambda: "oss-access",
+    )
+    monkeypatch.setattr(
+        media_transport.model_config,
+        "get_oss_access_key_secret",
+        lambda: "oss-secret",
+    )
+    monkeypatch.setattr(
+        media_transport.model_config,
+        "get_oss_endpoint",
+        lambda: "https://oss-ap-southeast-1.aliyuncs.com",
+    )
+    monkeypatch.setattr(
+        media_transport.model_config,
+        "get_oss_bucket",
+        lambda default: "creator-store",
+    )
+    monkeypatch.setattr(
+        media_transport.model_config,
+        "get_oss_public_base_url",
+        lambda: "https://media.example.test",
+    )
+
+    url = asyncio.run(
+        media_transport.upload_local_reference_media_to_creator_oss(
+            video,
+            "source video.mp4",
+            "wan",
+        ),
+    )
+
+    assert url.startswith("https://media.example.test/wan_media/")
+    assert url.endswith("-source-video.mp4")
+    assert observed["auth"] == ("oss-access", "oss-secret")
+    assert observed["bucket"] == (
+        "https://oss-ap-southeast-1.aliyuncs.com",
+        "creator-store",
+    )
+    assert observed["upload"]["is_bytes"] is False
+    assert observed["upload"]["first_byte"] == b"\0"
+    assert observed["upload"]["headers"] == {
+        "Content-Type": "video/mp4",
+        "x-oss-object-acl": "public-read",
+    }
 
 
 def test_uguu_upload_retries_429_and_parses_temporary_url(monkeypatch) -> None:

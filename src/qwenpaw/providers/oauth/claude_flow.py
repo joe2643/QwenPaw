@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Claude Code OAuth flow: authorize in a browser -> paste code -> chain.
+"""Claude Code OAuth flow: authorize in a browser -> paste code -> token.
 
 Unlike the other provider flows this one cannot use a redirect back to
 copaw.  copaw authenticates with the *official Claude Code CLI's* public
@@ -9,9 +9,12 @@ authorizes in a browser, Anthropic shows them a ``<code>#<state>``
 string, and they paste it into the console — exactly what ``claude``
 does at ``/login``.
 
+What it mints is what ``claude setup-token`` mints: an inference-only
+access token valid for a year, with no refresh chain to expire under it.
+
 The credentials this yields are written by
 :func:`qwenpaw.providers.claude_auth.save_login`, not into provider
-config: the Anthropic provider reads its OAuth chain from the
+config: the Anthropic provider reads its OAuth credentials from the
 credentials *file* so that copaw and the CLI can share a format.
 """
 
@@ -33,19 +36,30 @@ from .base import (
     generate_state,
 )
 
+# Values below mirror what Claude Code (2.1.270) itself sends; the CLI's
+# own constants are the only spec for this private OAuth client.
+
 # Anthropic's code-display page.  The only redirect_uri the Claude Code
-# client_id accepts for this flow; copaw's own console URL is rejected.
-ANTHROPIC_CODE_CALLBACK = "https://console.anthropic.com/oauth/code/callback"
+# client_id accepts for a manual (paste-the-code) flow.
+ANTHROPIC_CODE_CALLBACK = "https://platform.claude.com/oauth/code/callback"
 
-DEFAULT_AUTHORIZE_ENDPOINT = "https://claude.ai/oauth/authorize"
+DEFAULT_AUTHORIZE_ENDPOINT = "https://claude.com/cai/oauth/authorize"
 
-# Mirrors the scope set observed on a working Claude Code login.  Kept as
-# a constant (env-overridable) because it is the one part of this flow
-# that cannot be verified without a real browser round-trip.
-CLAUDE_OAUTH_SCOPES = (
-    "user:inference user:profile user:sessions:claude_code "
-    "user:mcp_servers user:file_upload"
-)
+# Claude Code exchanges codes here.  It sits behind a Cloudflare challenge
+# that blocks some headless egress IPs, so fall back to the claude.ai host
+# copaw's refreshes already reach (``claude_auth.DEFAULT_TOKEN_ENDPOINT``).
+PRIMARY_TOKEN_ENDPOINT = "https://platform.claude.com/v1/oauth/token"
+
+# ``claude setup-token`` asks for an inference-only token with a one-year
+# lifetime and gets no refresh chain back.  That is exactly what copaw
+# needs: its chain-based login hard-expires every few weeks regardless of
+# keepalive, which surfaced as "Internal error" agent replies.
+CLAUDE_OAUTH_SCOPES = "user:inference"
+LONG_LIVED_EXPIRES_IN_S = 31536000
+
+
+class _WafBlocked(Exception):
+    """The token host answered with a non-JSON challenge page."""
 
 
 class ClaudeOAuthFlow(OAuthFlow):
@@ -94,54 +108,66 @@ class ClaudeOAuthFlow(OAuthFlow):
         code_verifier: str = "",
         callback_url: str = "",
     ) -> OAuthTokenResult:
-        """Trade the pasted code for an access + refresh token pair."""
+        """Trade the pasted code for a long-lived access token."""
         # Anthropic's page renders the code as ``<code>#<state>`` and
         # users paste it whole; the endpoint wants only the code.
         cleaned = code.strip().split("#", 1)[0]
-        endpoint = os.environ.get(
-            "QWENPAW_CLAUDE_OAUTH_TOKEN_URL",
-            DEFAULT_TOKEN_ENDPOINT,
+        body = {
+            "grant_type": "authorization_code",
+            "code": cleaned,
+            "redirect_uri": ANTHROPIC_CODE_CALLBACK,
+            "client_id": CLAUDE_OAUTH_CLIENT_ID,
+            "code_verifier": code_verifier,
+            "state": state,
+            "expires_in": LONG_LIVED_EXPIRES_IN_S,
+        }
+        override = os.environ.get("QWENPAW_CLAUDE_OAUTH_TOKEN_URL")
+        endpoints = (
+            [override]
+            if override
+            else [PRIMARY_TOKEN_ENDPOINT, DEFAULT_TOKEN_ENDPOINT]
         )
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                endpoint,
-                data={
-                    "grant_type": "authorization_code",
-                    "client_id": CLAUDE_OAUTH_CLIENT_ID,
-                    "code": cleaned,
-                    "redirect_uri": ANTHROPIC_CODE_CALLBACK,
-                    "code_verifier": code_verifier,
-                    "state": state,
-                },
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded",
-                },
-            )
-            resp.raise_for_status()
-            body = resp.json() or {}
 
-        access = body.get("access_token")
-        refresh = body.get("refresh_token")
+        payload: dict | None = None
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            for index, endpoint in enumerate(endpoints):
+                resp = await client.post(
+                    endpoint,
+                    json=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                try:
+                    payload = _json_or_waf(resp)
+                except _WafBlocked:
+                    if index + 1 < len(endpoints):
+                        continue
+                    resp.raise_for_status()
+                    raise
+                # A JSON error is Anthropic refusing the code itself;
+                # replaying a single-use code on another host won't help.
+                resp.raise_for_status()
+                break
+
+        payload = payload or {}
+        access = payload.get("access_token")
         if not access:
             raise ValueError(
                 "Claude OAuth exchange returned no access_token",
             )
-        if not refresh:
-            # Without a chain the login dies at the next 8h expiry and
-            # claude_auth._load() rejects the file outright.
-            raise ValueError(
-                "Claude OAuth exchange returned no refresh_token — the "
-                "resulting login would expire in hours and could not be "
-                "renewed",
-            )
+        refresh = payload.get("refresh_token")
+        expires_in = payload.get("expires_in")
         return OAuthTokenResult(
             access_token=str(access),
-            refresh_token=str(refresh),
-            expires_at=body.get("expires_in"),
+            refresh_token=str(refresh) if refresh else None,
+            expires_at=(
+                expires_in
+                if isinstance(expires_in, (int, float))
+                else LONG_LIVED_EXPIRES_IN_S
+            ),
         )
 
     async def persist(self, result: OAuthTokenResult) -> bool:
-        """Write the chain to copaw's credentials file.
+        """Write the token to copaw's credentials file.
 
         Goes to ``_resolve_credentials_path()`` (i.e. ``CLAUDE_CONFIG_DIR``)
         so a console login lands in copaw's *own* isolated dir rather than
@@ -154,11 +180,23 @@ class ClaudeOAuthFlow(OAuthFlow):
         claude_auth.save_login(
             claude_auth._resolve_credentials_path(),
             access_token=result.access_token or "",
-            refresh_token=result.refresh_token or "",
-            expires_in=result.expires_at or 28799,
+            refresh_token=result.refresh_token,
+            expires_in=result.expires_at or LONG_LIVED_EXPIRES_IN_S,
             scopes=os.environ.get(
                 "QWENPAW_CLAUDE_OAUTH_SCOPES",
                 CLAUDE_OAUTH_SCOPES,
             ).split(),
         )
         return True
+
+
+def _json_or_waf(resp: httpx.Response) -> dict:
+    """Decode a token-endpoint reply, telling a Cloudflare interstitial
+    (HTML, not JSON) apart from a real OAuth answer."""
+    try:
+        data = resp.json()
+    except (ValueError, TypeError) as exc:
+        raise _WafBlocked(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise _WafBlocked(f"unexpected token response: {data!r}")
+    return data

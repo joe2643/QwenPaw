@@ -88,6 +88,7 @@ def _config(model_name: str = "qwen-plus") -> dict:
             "endpoint": "oss-cn-hangzhou.aliyuncs.com",
             "bucket": "creator-media",
             "public_base_url": "https://media.example.test",
+            "public_media_base_url": "https://creator.example.test/api/qwenpaw-creator",
             "policy_api_key": "oss-policy-secret",
         },
         "executionAuthorization": {"mode": "required"},
@@ -708,6 +709,7 @@ def test_model_config_is_single_file_native_and_idempotent(
         "endpoint": "oss-cn-hangzhou.aliyuncs.com",
         "bucket": "creator-media",
         "public_base_url": "https://media.example.test",
+        "public_media_base_url": "https://creator.example.test/api/qwenpaw-creator",
         "policy_api_key": model_routes.SECRET_MASK,
     }
 
@@ -728,6 +730,7 @@ def test_model_config_is_single_file_native_and_idempotent(
         "endpoint": "oss-cn-hangzhou.aliyuncs.com",
         "policy_api_key": "oss-policy-secret",
         "public_base_url": "https://media.example.test",
+        "public_media_base_url": "https://creator.example.test/api/qwenpaw-creator",
     }
     assert config_path.stat().st_mode & 0o777 == 0o600
     assert not secrets_path.exists()

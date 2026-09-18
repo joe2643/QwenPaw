@@ -5,6 +5,7 @@ import type {
   CreatorEvent,
   CreatorMessage,
   CreatorSessionView,
+  MessagePage,
   SendCreatorMessageRequest,
 } from "@/contracts/creator";
 import {
@@ -33,6 +34,23 @@ async function createStableConversation(projectId: string) {
   const created = await createConversation(projectId, requestId);
   conversationRetryIds.delete(projectId);
   return created;
+}
+
+async function listAllConversationMessages(
+  projectId: string,
+  conversationId: string,
+  after = 0,
+): Promise<MessagePage> {
+  let cursor = Math.max(0, after);
+  let items: CreatorMessage[] = [];
+  while (true) {
+    const page = await listMessages(projectId, conversationId, cursor, 500);
+    items = mergeMessages(items, page.items);
+    const nextAfter = page.nextAfter ?? null;
+    if (nextAfter == null || nextAfter <= cursor)
+      return { items, nextAfter: null };
+    cursor = nextAfter;
+  }
 }
 
 interface QueuedUiMessage {
@@ -587,16 +605,6 @@ export const useCreatorSessionStore = create<CreatorSessionState>(
           )
             ? sessionResponse.session.lastEventSeq
             : initialResumeAfter;
-          console.log(
-            "[bootstrap] session status:",
-            sessionResponse.session.status,
-          );
-          console.log(
-            "[bootstrap] lastEventSeq:",
-            sessionResponse.session.lastEventSeq,
-          );
-          console.log("[bootstrap] initialResumeAfter:", initialResumeAfter);
-          console.log("[bootstrap] final resumeAfter:", resumeAfter);
           let conversations = conversationPage.items;
           let activeConversationId =
             preferredConversationId &&
@@ -622,11 +630,9 @@ export const useCreatorSessionStore = create<CreatorSessionState>(
               },
             ];
           }
-          const page = await listMessages(
+          const page = await listAllConversationMessages(
             projectId,
             activeConversationId,
-            0,
-            50,
           );
           if (
             bootstrapGeneration !== lifecycleGeneration ||
@@ -739,7 +745,10 @@ export const useCreatorSessionStore = create<CreatorSessionState>(
           loadingOlder: true,
         });
         try {
-          const page = await listMessages(projectId, conversationId, 0, 50);
+          const page = await listAllConversationMessages(
+            projectId,
+            conversationId,
+          );
           set((current) => {
             if (
               current.projectId !== projectId ||

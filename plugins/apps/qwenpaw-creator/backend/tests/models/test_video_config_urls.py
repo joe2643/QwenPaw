@@ -35,6 +35,25 @@ def test_wan_video_urls_accept_full_submit_endpoint_without_duplication(
     )
 
 
+def test_wan_video_urls_normalize_token_plan_compatible_mode_concat(
+    monkeypatch,
+) -> None:
+    endpoint = (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+        "compatible-mode/v1"
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1"
+    )
+    monkeypatch.setattr(config, "get_video_base_url", lambda: endpoint)
+    monkeypatch.setattr(config, "get_video_backend", lambda: "wan")
+    assert config.get_video_submit_url() == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1"
+        "/services/aigc/video-generation/video-synthesis"
+    )
+    assert config.get_video_task_url("task-3") == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1/tasks/task-3"
+    )
+
+
 def test_video_provider_poll_interval_is_request_configurable() -> None:
     token = config.set_request_tool_configs(
         {

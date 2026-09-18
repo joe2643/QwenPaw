@@ -460,7 +460,11 @@ def _public_url(endpoint: str, bucket: str, key: str) -> str:
     return f"https://{bucket}.{endpoint_host}/{quoted_key}"
 
 
-def _upload_with_oss2(file_content: bytes, filename: str, backend: str) -> str:
+def _upload_source_with_oss2(
+    file_source: object,
+    filename: str,
+    backend: str,
+) -> str:
     try:
         import oss2  # type: ignore
     except ModuleNotFoundError as exc:
@@ -486,8 +490,12 @@ def _upload_with_oss2(file_content: bytes, filename: str, backend: str) -> str:
         "Content-Type": content_type,
         "x-oss-object-acl": "public-read",
     }
-    bucket.put_object(key, file_content, headers=headers)
+    bucket.put_object(key, file_source, headers=headers)
     return _public_url(endpoint, bucket_name, key)
+
+
+def _upload_with_oss2(file_content: bytes, filename: str, backend: str) -> str:
+    return _upload_source_with_oss2(file_content, filename, backend)
 
 
 async def upload_reference_media_to_creator_oss(
@@ -503,6 +511,42 @@ async def upload_reference_media_to_creator_oss(
     return await asyncio.to_thread(
         _upload_with_oss2,
         file_content,
+        filename,
+        backend,
+    )
+
+
+def _upload_local_path_with_oss2(
+    path: Path,
+    filename: str,
+    backend: str,
+) -> str:
+    with path.open("rb") as file_handle:
+        return _upload_source_with_oss2(
+            file_handle,
+            filename or path.name,
+            backend,
+        )
+
+
+async def upload_local_reference_media_to_creator_oss(
+    path: Path,
+    filename: str,
+    backend: str,
+) -> str:
+    """Stream a local reference file to creator-media as public HTTPS."""
+    if backend not in {"wan", "seedance2"}:
+        raise ValueError(
+            f"Unsupported video backend for OSS upload: {backend}",
+        )
+    resolved = path.expanduser().resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(
+            f"selected local media does not exist: {resolved}",
+        )
+    return await asyncio.to_thread(
+        _upload_local_path_with_oss2,
+        resolved,
         filename,
         backend,
     )

@@ -253,6 +253,8 @@
       "deepseek": "DeepSeek",
       "googleGemini": "Google Gemini",
       "openai": "OpenAI Protocol",
+      "codexImage2": "Codex Image 2.0 (OAuth)",
+      "grokImagine": "Grok Imagine / xAI",
       "azureOpenai": "Azure OpenAI",
       "minimax": "MiniMax",
       "kimi": "Kimi (Moonshot AI)",
@@ -368,7 +370,7 @@
     "usageS2v": "Drives a portrait with audio to generate talking-head segments (S2V).",
     "needS2v": "Configure for talking-head scenarios; pair with TTS or uploaded audio as the driving source.",
     "videoFamilyCaps": "Family capabilities (auto-dispatched per storyboard)",
-    "videoFamilyNote": "Pick a family (e.g. wan2.7): at submission the backend derives the concrete model per element type (a t2v element submits as wan2.7-t2v) — no mode suffix needed.",
+    "videoFamilyNote": "Pick a family (e.g. wan2.7 or grok-imagine-video-1.5): at submission the backend derives the concrete model when that provider requires it.",
     "videoModeR2v": "r2v reference-to-video",
     "videoModeT2v": "t2v text-to-video",
     "videoModeI2v": "i2v image-to-video",
@@ -382,7 +384,7 @@
     "translateModelLabel": "Translation model (optional)",
     "translateCardNote": "image_generation mode=translate uses this model to translate in-image text while keeping the layout; empty means the default qwen-mt-image, sharing the image model's DashScope API Key (DashScope protocol only).",
     "imageEndpointNote": "Set Base URL to the API root (https://dashscope.aliyuncs.com/api/v1): every Bailian qwen-image / wan-image model shares the multimodal-generation service path, appended automatically by the backend; in-image translation uses the image2image path, appended the same way.",
-    "videoEndpointNote": "Set Base URL to the API root: the backend appends the DashScope video-generation/video-synthesis submit path automatically, and the ark v3 task path for Volcano Engine."
+    "videoEndpointNote": "Set Base URL to the API root: the backend appends the provider-specific DashScope, Volcano Engine, or xAI video task path automatically."
   },
   "modelBadges": {
     "textModel": "Text Model",
@@ -1162,9 +1164,9 @@
     "modelGuideAsrModels": "ASR",
     "modelGuideLlmProtocols": "OpenAI Protocol, DashScope, Anthropic Claude, DeepSeek, Google Gemini, Qianfan, Volcano Engine, Custom",
     "modelGuideImageGen": "Image Generation",
-    "modelGuideImageGenProtocols": "OpenAI Protocol, DashScope",
+    "modelGuideImageGenProtocols": "OpenAI Protocol, DashScope, Grok Imagine / xAI, Codex Image 2.0 (OAuth)",
     "modelGuideVideoGen": "Video Generation",
-    "modelGuideVideoGenProtocols": "DashScope (Bailian: wan2.7 / happyhorse-1.1 families, t2v/i2v/r2v derived per element), Volcano Engine (doubao-seedance-2.0, r2v only)",
+    "modelGuideVideoGenProtocols": "DashScope (Bailian: wan2.7 / happyhorse-1.1 families), Volcano Engine (doubao-seedance-2.0, r2v only), Grok Imagine / xAI (t2v/i2v/r2v/video_edit)",
     "modelGuideAsrTitle": "ASR Speech Recognition",
     "modelGuideAsrProtocols": "DashScope Fun-ASR, DashScope Qwen3-ASR, OpenAI Whisper",
     "modelGuideVoice": "Narration / talking-head",

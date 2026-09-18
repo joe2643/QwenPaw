@@ -14,6 +14,7 @@ export interface OssConfig {
   endpoint: string;
   bucket: string;
   public_base_url: string;
+  public_media_base_url?: string;
   policy_api_key: string;
 }
 

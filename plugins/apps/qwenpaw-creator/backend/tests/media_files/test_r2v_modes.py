@@ -77,18 +77,18 @@ class _CapturingR2VProvider:
         return await self.poll(provider_task_id)
 
 
-def _r2v_element() -> TimelineElement:
+def _r2v_element(*, duration_tick: int = 4_000) -> TimelineElement:
     shot = Shot(
         shot_id=f"{ELEMENT_ID}-shot",
         description="猫追逐老鼠",
         camera="→ 横摇右",
         framing="全景",
-        duration_seconds=4,
+        duration_seconds=duration_tick / 1000,
     )
     return TimelineElement(
         element_id=ELEMENT_ID,
         label="猫追老鼠",
-        span=TimelineSpan(start_tick=0, duration_tick=4_000),
+        span=TimelineSpan(start_tick=0, duration_tick=duration_tick),
         location=ElementLocation(),
         creation=R2VCreation(
             narrative="猫发现老鼠后追逐",
@@ -106,13 +106,14 @@ def _services(
     tmp_path,
     monkeypatch,
     extra_creation=None,
+    r2v_duration_tick: int = 4_000,
 ) -> CreatorFileServices:
     monkeypatch.setenv("CREATOR_DATA_ROOT", str(tmp_path.resolve()))
     services = CreatorFileServices.create(tmp_path.resolve())
     project = Project.new(project_id=PROJECT_ID, name="R2V Modes")
     project.timelines.items["timeline:main"].elements_by_id[
         ELEMENT_ID
-    ] = _r2v_element()
+    ] = _r2v_element(duration_tick=r2v_duration_tick)
     if extra_creation is not None:
         project.timelines.items["timeline:main"].elements_by_id[
             MODE_ELEMENT_ID
@@ -193,6 +194,58 @@ def _run_video(
         return task
 
     return asyncio.run(scenario())
+
+
+def test_r2v_dispatch_rounds_fractional_span_to_whole_seconds(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """A 4.8s timeline span must not block provider submission."""
+
+    services = _services(tmp_path, monkeypatch, r2v_duration_tick=4_800)
+    _generate_storyboard(services)
+    provider = _CapturingR2VProvider()
+    task = _run_video(
+        services,
+        provider,
+        arguments={},
+        idempotency_key="video-r2v-fractional-span",
+    )
+
+    assert task.status.value == "SUCCEEDED"
+    assert provider.submits[0]["duration_seconds"] == 5
+
+
+def test_cancel_project_stops_only_matching_r2v_supervisors(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    services = _services(tmp_path, monkeypatch)
+    worker = FileR2VExecutionService(
+        services,
+        provider=_CapturingR2VProvider(),
+    )
+
+    async def scenario() -> tuple[bool, bool]:
+        async def sleep_forever() -> None:
+            await asyncio.sleep(3600)
+
+        matching = asyncio.create_task(sleep_forever())
+        unrelated = asyncio.create_task(sleep_forever())
+        worker._jobs["task-matching"] = matching
+        worker._job_projects["task-matching"] = PROJECT_ID
+        worker._jobs["task-unrelated"] = unrelated
+        worker._job_projects["task-unrelated"] = "other-project"
+
+        worker.cancel_project(PROJECT_ID)
+        await asyncio.sleep(0)
+        matching_cancelled = matching.cancelled()
+        unrelated_cancelled = unrelated.cancelled()
+        unrelated.cancel()
+        await asyncio.gather(matching, unrelated, return_exceptions=True)
+        return matching_cancelled, unrelated_cancelled
+
+    assert asyncio.run(scenario()) == (True, False)
 
 
 def test_t2v_dispatch_skips_storyboard_and_passes_mode(

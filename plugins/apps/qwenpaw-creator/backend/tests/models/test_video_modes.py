@@ -22,6 +22,7 @@ from models.video_capabilities import (
     effective_video_model_name,
     validate_video_mode,
     video_backend_key,
+    video_model_delegator_guidance,
     video_model_prompt_guidance,
 )
 from utils.exceptions import ModelError
@@ -551,3 +552,15 @@ def test_guidance_describes_the_mode_matrix() -> None:
 
     seedance = video_model_prompt_guidance("doubao-seedance-2.0-pro")
     assert "不支持的 mode（t2v, i2v, video_edit）" in seedance
+
+
+def test_delegator_guidance_uses_protocol_backend_for_grok_imagine() -> None:
+    """The creator prompt path imports this compatibility function directly."""
+
+    guidance = video_model_delegator_guidance(
+        "custom-routing-name",
+        "xai",
+    )
+
+    assert "Grok Imagine" in guidance
+    assert "video_edit" in guidance

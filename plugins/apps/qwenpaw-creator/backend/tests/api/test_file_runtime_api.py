@@ -10,7 +10,7 @@ from fastapi import FastAPI
 from api.dependencies import creator_error_handler, project_file_services
 from api.file_execution_routes import router as execution_router
 from api.file_session_routes import router as session_router
-from domain.enums import SpecialistRole, TaskKind, TaskStatus
+from domain.enums import CreatorGoalStatus, SpecialistRole, TaskKind, TaskStatus
 from domain.errors import CreatorError
 from services.project_files.facade import CreatorFileServices
 from services.project_files.models import Project
@@ -93,6 +93,69 @@ def test_file_session_message_is_idempotent_and_visible(tmp_path) -> None:
     refreshed = runtime.get_project_session("project-1")
     assert refreshed.active_goal_id is not None
     assert refreshed.last_event_seq == 1
+
+
+def test_file_session_message_after_completed_goal_opens_new_goal(
+    tmp_path,
+) -> None:
+    app, services, _snapshot, _bootstrap = _app(tmp_path)
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://test",
+        ) as client:
+            first = await client.post(
+                "/projects/project-1/messages",
+                headers={"Idempotency-Key": "message-1"},
+                json={
+                    "clientMessageId": "message-1",
+                    "conversationId": "conversation-1",
+                    "message": "完成第一個任務",
+                },
+            )
+            runtime = ProjectRuntimeSessionStore(services.root)
+            session_after_first = runtime.get_project_session("project-1")
+            old_goal_id = session_after_first.active_goal_id
+            assert old_goal_id is not None
+            runtime.mark_messages_consumed(
+                "project-1",
+                session_after_first.session_id,
+                through_seq=first.json()["messageSeq"],
+                goal_id=old_goal_id,
+            )
+            runtime.set_goal_status(
+                "project-1",
+                old_goal_id,
+                CreatorGoalStatus.COMPLETED,
+            )
+
+            second = await client.post(
+                "/projects/project-1/messages",
+                headers={"Idempotency-Key": "message-2"},
+                json={
+                    "clientMessageId": "message-2",
+                    "conversationId": "conversation-1",
+                    "message": "再試一次",
+                },
+            )
+        return first, second, old_goal_id
+
+    first, second, old_goal_id = _run(scenario())
+    assert first.status_code == 202
+    assert second.status_code == 202
+
+    runtime = ProjectRuntimeSessionStore(services.root)
+    refreshed = runtime.get_project_session("project-1")
+    assert refreshed.active_goal_id is not None
+    assert refreshed.active_goal_id != old_goal_id
+
+    new_goal = runtime.get_goal("project-1", refreshed.active_goal_id)
+    assert new_goal.status is CreatorGoalStatus.ACTIVE
+    assert new_goal.root_message_seq == second.json()["messageSeq"]
+    assert new_goal.intent == "再試一次"
+    assert new_goal.metadata == {"source": "agentdock"}
 
 
 def test_interrupt_is_persisted_before_process_local_cancellation(

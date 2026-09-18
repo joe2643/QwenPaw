@@ -114,6 +114,11 @@ from services.external_skills import (
     render_external_skills_context,
     view_skill as view_external_skill,
 )
+from services.external_workspace import (
+    EXTERNAL_WORKSPACE_TOOL_NAMES,
+    external_workspace_tool_manifests,
+    invoke_external_workspace_tool,
+)
 from services.observability import trace_event, traced_async
 from services.source_analysis import SourceAgentToolContext
 from services.specialist_tools import (
@@ -613,6 +618,7 @@ def _creator_agent_tool_manifest(
     manifest.append(_object_grounding_tool_manifest())
     if external_skills:
         manifest.extend(external_skill_tool_manifests(external_skills))
+    manifest.extend(external_workspace_tool_manifests())
     manifest.append(delegate_tool_manifest())
     return manifest
 
@@ -2182,10 +2188,6 @@ class FileCreatorAgentRuntime:
             )
             await tool_progress.finish(turn.tool_calls)
             self._assert_epoch(project_id, run_id, epoch)
-            if len(turn.tool_calls) > 1:
-                raise AgentModelError(
-                    "Creator Agent returned more than one tool call in one turn",
-                )
             if not turn.tool_calls and turn.content is None:
                 raise AgentModelError(
                     "Creator Agent returned no final content or tool calls",
@@ -2314,6 +2316,7 @@ class FileCreatorAgentRuntime:
                     if (
                         call.name != DELEGATE_TOOL_NAME
                         and call.name not in EXTERNAL_SKILL_TOOL_NAMES
+                        and call.name not in EXTERNAL_WORKSPACE_TOOL_NAMES
                         and call.arguments.get("projectId") != project_id
                     ):
                         raise FileAgentRuntimeError(
@@ -2342,6 +2345,14 @@ class FileCreatorAgentRuntime:
                         )
                     elif call.name in EXTERNAL_SKILL_TOOL_NAMES:
                         result = await self._run_external_skill_tool(
+                            name=call.name,
+                            arguments=call.arguments,
+                        )
+                    elif call.name in EXTERNAL_WORKSPACE_TOOL_NAMES:
+                        result = await asyncio.to_thread(
+                            invoke_external_workspace_tool,
+                            self.services,
+                            project_id=project_id,
                             name=call.name,
                             arguments=call.arguments,
                         )
@@ -4939,20 +4950,26 @@ class FileCreatorAgentRuntime:
             "providerFinishReason": turn.finish_reason,
             "providerUsage": turn.usage,
         }
-        open_action_ids: list[str] = []
+        open_action_ids = [call.call_id for call in turn.tool_calls]
         if turn.tool_calls:
             call = turn.tool_calls[0]
-            open_action_ids.append(call.call_id)
+            tool_calls = [
+                {
+                    "id": item.call_id,
+                    "name": item.name,
+                    "arguments": dict(item.arguments),
+                    "transport": _tool_call_transport_metadata(item),
+                }
+                for item in turn.tool_calls
+            ]
             metadata.update(
                 {
                     "actionId": call.call_id,
+                    "actionIds": open_action_ids,
+                    "openActionIds": open_action_ids,
                     "actionDispatchStatus": "OPEN_ACTION",
-                    "toolCall": {
-                        "id": call.call_id,
-                        "name": call.name,
-                        "arguments": dict(call.arguments),
-                        "transport": _tool_call_transport_metadata(call),
-                    },
+                    "toolCall": tool_calls[0],
+                    "toolCalls": tool_calls,
                 },
             )
         appended = await asyncio.to_thread(

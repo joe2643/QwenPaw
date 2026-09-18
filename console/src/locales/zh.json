@@ -38,11 +38,12 @@
     "no": "否"
   },
   "claudeAuth": {
+    "expiringTitle": "Claude 登录将在 {{days}} 天后过期",
     "borrowedTitle": "Claude 登录已过期 — 正在借用临时令牌运行",
     "expiredTitle": "Claude 登录已过期 — Claude 模型调用正在失败",
     "loginAgain": "重新登录",
     "loginTitle": "登录 Claude",
-    "loginStep1": "1. 打开 Claude 登录页面并授权。",
+    "loginStep1": "1. 打开 Claude 登录页面并授权。将签发有效期一年的令牌。",
     "openLoginPage": "打开 Claude 登录页面",
     "loginStep2": "2. 复制 Anthropic 显示的授权码,粘贴到下方。",
     "codePlaceholder": "在此粘贴授权码",

@@ -65,6 +65,28 @@ def _write_creds(
     return path
 
 
+DAY_MS = 24 * HOUR_MS
+
+
+def _write_long_lived(path: Path, *, access: str, expires_in_days: float):
+    """What a console login now writes: a ``claude setup-token``-style
+    token — one-year lifetime, no refresh chain."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "accessToken": access,
+                    "expiresAt": int(time.time() * 1000)
+                    + int(expires_in_days * DAY_MS),
+                    "scopes": ["user:inference"],
+                },
+            },
+        ),
+    )
+    return path
+
+
 @pytest.fixture(autouse=True)
 def _clean_module_state(monkeypatch):
     """``_DEAD_REFRESH_TOKENS`` and the warn throttle are module-level
@@ -673,6 +695,234 @@ class TestLoginStatusBannerState:
 
         assert left is not None and left > 0
         assert auth._creds is before
+
+
+class TestLongLivedToken:
+    """A ``setup-token``-style login has no refresh chain.  That is the
+    point — the chain is what hard-expires every few weeks — so the loader
+    must accept it, and nothing may try to refresh it."""
+
+    def test_loads_a_token_that_has_no_refresh_token(self, tmp_path):
+        path = _write_long_lived(
+            tmp_path / "copaw" / ".credentials.json",
+            access="sk-ant-oat01-YEAR",
+            expires_in_days=300,
+        )
+
+        creds = ClaudeAuth(path)._creds
+
+        assert creds is not None
+        assert creds.access_token == "sk-ant-oat01-YEAR"
+        assert creds.is_long_lived is True
+
+    @pytest.mark.asyncio
+    async def test_a_valid_one_is_served_without_the_token_endpoint(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        calls = _patch_token_endpoint(monkeypatch, [])
+        path = _write_long_lived(
+            tmp_path / "copaw" / ".credentials.json",
+            access="sk-ant-oat01-YEAR",
+            expires_in_days=300,
+        )
+
+        creds = await ClaudeAuth(path).ensure_fresh()
+
+        assert creds.access_token == "sk-ant-oat01-YEAR"
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_an_expired_one_falls_back_instead_of_refreshing(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        calls = _patch_token_endpoint(monkeypatch, [])
+        _write_long_lived(
+            dirs["own"],
+            access="sk-ant-oat01-YEAR-OLD",
+            expires_in_days=-1,
+        )
+
+        creds = await ClaudeAuth(dirs["own"]).ensure_fresh()
+
+        assert creds.is_borrowed is True
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_an_expired_one_with_nothing_to_borrow_says_relogin(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        calls = _patch_token_endpoint(monkeypatch, [])
+        _write_long_lived(
+            dirs["own"],
+            access="sk-ant-oat01-YEAR-OLD",
+            expires_in_days=-1,
+        )
+        _write_creds(
+            dirs["cli"],
+            access="sk-ant-oat01-cli-STALE",
+            refresh="sk-ant-ort01-cli-PRECIOUS",
+            expires_in_h=-1,
+        )
+
+        with pytest.raises(ClaudeOAuthChainExpired, match="Re-login"):
+            await ClaudeAuth(dirs["own"]).ensure_fresh()
+
+        assert calls == []
+
+    def test_a_new_refresh_token_drops_the_old_ones_expiry(self, tmp_path):
+        """``refreshTokenExpiresAt`` described the superseded token.  Left
+        behind, it dates a live chain as long dead — which misdirects the
+        next person reading the file to diagnose an outage."""
+        path = _write_creds(
+            tmp_path / "copaw" / ".credentials.json",
+            access="sk-ant-oat01-OLD",
+            refresh="sk-ant-ort01-OLD",
+            expires_in_h=-1,
+        )
+        raw = json.loads(path.read_text())
+        raw["claudeAiOauth"]["refreshTokenExpiresAt"] = 1
+        path.write_text(json.dumps(raw))
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-YEAR",
+            refresh_token="sk-ant-ort01-NEW",
+            expires_in=31536000,
+        )
+
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        assert oauth["refreshToken"] == "sk-ant-ort01-NEW"
+        assert "refreshTokenExpiresAt" not in oauth
+
+    def test_saving_one_drops_the_dead_chain_it_replaces(self, tmp_path):
+        """A leftover refreshToken would make the loader treat the new
+        token as a refreshable chain — and the old token is dead, so it
+        would drop straight back into the borrow path."""
+        path = _write_creds(
+            tmp_path / "copaw" / ".credentials.json",
+            access="sk-ant-oat01-OLD",
+            refresh="sk-ant-ort01-OLD-DEAD",
+            expires_in_h=-1,
+        )
+        raw = json.loads(path.read_text())
+        raw["claudeAiOauth"]["refreshTokenExpiresAt"] = 1
+        path.write_text(json.dumps(raw))
+
+        claude_auth.save_login(
+            path,
+            access_token="sk-ant-oat01-YEAR",
+            refresh_token=None,
+            expires_in=31536000,
+        )
+
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        assert "refreshToken" not in oauth
+        assert "refreshTokenExpiresAt" not in oauth
+        assert ClaudeAuth(path)._creds.is_long_lived is True
+
+
+class TestLongLivedLoginStatus:
+    """Without a chain there is nothing to keep alive, so the only thing
+    worth warning about is the calendar."""
+
+    @staticmethod
+    def _point_at(monkeypatch, path):
+        monkeypatch.setattr(
+            claude_auth,
+            "_resolve_credentials_path",
+            lambda: path,
+        )
+
+    @pytest.mark.asyncio
+    async def test_far_from_expiry_is_ok(self, dirs, monkeypatch):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_long_lived(dirs["own"], access="a", expires_in_days=300)
+        self._point_at(monkeypatch, dirs["own"])
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "ok"
+        assert status.logged_in is True
+
+    @pytest.mark.asyncio
+    async def test_within_two_weeks_is_expiring(self, dirs, monkeypatch):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_long_lived(dirs["own"], access="a", expires_in_days=10)
+        self._point_at(monkeypatch, dirs["own"])
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "expiring"
+        assert status.logged_in is True
+        assert 9 * 86400 < status.expires_in_s <= 10 * 86400
+
+    @pytest.mark.asyncio
+    async def test_a_year_token_that_also_got_a_refresh_token_still_warns(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        """Anthropic answered the first real console login with a one-year
+        access token *and* a refresh token.  The warning has to key off the
+        remaining lifetime, not off the refresh token being absent."""
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_creds(
+            dirs["own"],
+            access="sk-ant-oat01-YEAR",
+            refresh="sk-ant-ort01-ALSO-ISSUED",
+            expires_in_h=10 * 24,
+        )
+        self._point_at(monkeypatch, dirs["own"])
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "expiring"
+
+    @pytest.mark.asyncio
+    async def test_past_expiry_with_a_fresh_lender_is_borrowed(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_long_lived(dirs["own"], access="a", expires_in_days=-1)
+        self._point_at(monkeypatch, dirs["own"])
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "borrowed"
+
+    @pytest.mark.asyncio
+    async def test_past_expiry_with_a_stale_lender_is_expired(
+        self,
+        dirs,
+        monkeypatch,
+    ):
+        from qwenpaw.app.routers.providers import claude_oauth_login_status
+
+        _write_long_lived(dirs["own"], access="a", expires_in_days=-1)
+        _write_creds(
+            dirs["cli"],
+            access="sk-ant-oat01-cli-STALE",
+            refresh="sk-ant-ort01-cli-PRECIOUS",
+            expires_in_h=-1,
+        )
+        self._point_at(monkeypatch, dirs["own"])
+
+        status = await claude_oauth_login_status()
+
+        assert status.state == "expired"
+        assert "Refresh token" not in (status.error or "")
 
 
 class TestKeepalive:

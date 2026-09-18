@@ -12,7 +12,8 @@ interface ClaudeLoginModalProps {
 }
 
 /**
- * Console-side equivalent of ``claude /login``.
+ * Console-side equivalent of ``claude setup-token``: yields a one-year,
+ * inference-only token, so this is needed about once a year.
  *
  * copaw authenticates with Claude Code's public OAuth client, which only
  * redirects to Anthropic's own code-display page — so instead of waiting
@@ -82,7 +83,7 @@ export function ClaudeLoginModal({
         <Typography.Paragraph style={{ marginBottom: 0 }}>
           {t(
             "claudeAuth.loginStep1",
-            "1. Open the Claude login page and approve access.",
+            "1. Open the Claude login page and approve access. This issues a token valid for one year.",
           )}
         </Typography.Paragraph>
         <Button type="primary" loading={busy && !state} onClick={openLoginPage}>

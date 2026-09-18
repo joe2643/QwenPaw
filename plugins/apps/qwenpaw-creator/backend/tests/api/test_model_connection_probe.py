@@ -8,7 +8,11 @@ calls"; probes therefore use free read-only official APIs instead.
 """
 from __future__ import annotations
 
+import asyncio
+import os
+
 from api.model_routes import _probe_payload
+from api.model_routes import test_model_connection as run_model_connection_test
 from schemas.models import ModelConnectionTestRequest
 
 
@@ -66,6 +70,41 @@ def test_dashscope_video_probe_uses_upload_policy() -> None:
     assert payload["_get_probe"] is True
 
 
+def test_dashscope_happyhorse_base_video_probe_uses_concrete_t2v_model_name() -> None:
+    url, _headers, payload = _probe_payload(
+        _request(
+            type="video",
+            model_name="happyhorse-1.1",
+            protocol="DashScope（百炼）",
+            provider=None,
+        ),
+    )
+
+    assert url == "https://dashscope.aliyuncs.com/api/v1/uploads"
+    assert payload["model"] == "happyhorse-1.1-t2v"
+    assert payload["_get_probe"] is True
+
+
+def test_token_plan_happyhorse_video_probe_uses_model_listing() -> None:
+    url, _headers, payload = _probe_payload(
+        _request(
+            type="video",
+            base_url=(
+                "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1"
+            ),
+            model_name="happyhorse-1.1",
+            protocol="Aliyun Token Plan",
+            provider=None,
+        ),
+    )
+
+    assert url == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+        "compatible-mode/v1/models"
+    )
+    assert payload == {"_get_probe": True}
+
+
 def test_volcano_video_probe_lists_tasks_read_only() -> None:
     url, _headers, payload = _probe_payload(
         _request(
@@ -97,6 +136,27 @@ def test_dashscope_image_probe_uses_upload_policy() -> None:
     assert payload["model"] == "qwen-image-plus"
 
 
+def test_token_plan_qwen_image_probe_uses_model_listing() -> None:
+    url, _headers, payload = _probe_payload(
+        _request(
+            type="image",
+            base_url=(
+                "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+                "compatible-mode/v1"
+            ),
+            model_name="qwen-image-3.0-pro",
+            protocol="Aliyun Token Plan",
+            provider=None,
+        ),
+    )
+
+    assert url == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+        "compatible-mode/v1/models"
+    )
+    assert payload == {"_get_probe": True}
+
+
 def test_openai_image_probe_reads_model_metadata() -> None:
     url, _headers, payload = _probe_payload(
         _request(
@@ -110,6 +170,67 @@ def test_openai_image_probe_reads_model_metadata() -> None:
 
     assert url == "https://api.openai.com/v1/models/gpt-image-1"
     assert payload == {"_get_probe": True}
+
+
+def test_grok_image_probe_reads_model_metadata() -> None:
+    url, _headers, payload = _probe_payload(
+        _request(
+            type="image",
+            base_url="https://api.x.ai/v1",
+            model_name="grok-imagine-image-2.0",
+            protocol="Grok Imagine / xAI",
+            provider=None,
+        ),
+    )
+
+    assert url == "https://api.x.ai/v1/models/grok-imagine-image-2.0"
+    assert payload == {"_get_probe": True}
+
+
+def test_grok_video_probe_reads_model_metadata() -> None:
+    url, _headers, payload = _probe_payload(
+        _request(
+            type="video",
+            base_url="https://api.x.ai/v1",
+            model_name="grok-imagine-video-1.5",
+            protocol="Grok Imagine / xAI",
+            provider=None,
+        ),
+    )
+
+    assert url == "https://api.x.ai/v1/models/grok-imagine-video-1.5"
+    assert payload == {"_get_probe": True}
+
+
+def test_codex_image2_probe_does_not_require_http_credentials(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    script = tmp_path / "gen.sh"
+    script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    script.chmod(0o755)
+    codex = tmp_path / "codex"
+    codex.write_text("#!/usr/bin/env bash\necho codex-cli 0.151.0\n", encoding="utf-8")
+    codex.chmod(0o755)
+    monkeypatch.setenv("CREATOR_DATA_ROOT", str(tmp_path / "creator-data"))
+    monkeypatch.setenv("CODEX_IMAGE2_SCRIPT", str(script))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
+
+    response = asyncio.run(
+        run_model_connection_test(
+            _request(
+                type="image",
+                base_url="",
+                api_key="",
+                model_name="gpt-image-2",
+                protocol="Codex Image 2.0 (OAuth)",
+                provider=None,
+            ),
+        ),
+    )
+
+    assert response.ok is True
+    assert "Codex CLI" in (response.detail or "")
 
 
 def test_llm_probe_still_posts_a_chat_ping() -> None:

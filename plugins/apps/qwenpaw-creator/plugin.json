@@ -484,6 +484,14 @@
             "type": "text",
             "required": false,
             "placeholder": "https://cdn.example.com"
+          },
+          {
+            "name": "public_media_base_url",
+            "label": "Creator Public Media Base URL",
+            "type": "text",
+            "required": false,
+            "placeholder": "https://creator.example.com/api/qwenpaw-creator",
+            "help": "Public HTTPS base for the Creator /generated route. Used by video providers to fetch generated reference media without DashScope temporary uploads."
           }
         ]
       }

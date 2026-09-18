@@ -235,6 +235,7 @@ class OssConfig(_ConfigBase):
     endpoint: str = ""
     bucket: str = ""
     public_base_url: str = ""
+    public_media_base_url: str = ""
     policy_api_key: str = ""
 
 

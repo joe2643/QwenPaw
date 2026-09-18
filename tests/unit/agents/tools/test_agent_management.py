@@ -1129,6 +1129,81 @@ async def test_spawn_subagent_top_level_string_bools(monkeypatch):
     assert not collected
 
 
+async def test_spawn_subagent_background_does_not_arm_console_timeout(
+    monkeypatch,
+):
+    """Background spawn must not pass timeout to console._timeout_guard."""
+    submitted: list[dict] = []
+
+    def fake_submit(
+        _base,
+        payload,
+        agent_id,
+        _timeout,
+        task_timeout=None,
+    ):
+        submitted.append(
+            {
+                "agent_id": agent_id,
+                "payload": payload,
+                "task_timeout": task_timeout,
+            },
+        )
+        return {"task_id": "task-bg"}
+
+    async def fake_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    from qwenpaw.app import agent_context
+
+    monkeypatch.setattr(
+        agent_management,
+        "submit_agent_chat_task",
+        fake_submit,
+    )
+    monkeypatch.setattr(agent_management.asyncio, "to_thread", fake_to_thread)
+    monkeypatch.setattr(agent_context, "get_current_agent_id", lambda: "bot-a")
+    monkeypatch.setattr(
+        agent_context,
+        "get_current_approval_route",
+        lambda: None,
+    )
+    monkeypatch.setattr(agent_context, "get_current_session_id", lambda: "s1")
+    monkeypatch.setattr(agent_context, "get_current_user_id", lambda: "u1")
+    monkeypatch.setattr(
+        agent_context,
+        "get_current_channel",
+        lambda: "console",
+    )
+    monkeypatch.setattr(
+        agent_context,
+        "get_current_root_session_id",
+        lambda: "s1",
+    )
+
+    response = await agent_management.spawn_subagent(
+        task="do long work",
+        background=True,
+        timeout=600,
+    )
+    text = response.content[0].text
+    assert "ERROR" not in text
+    assert "[TASK_ID: task-bg]" in text
+    assert len(submitted) == 1
+    assert submitted[0]["task_timeout"] is None
+    assert "timeout" not in submitted[0]["payload"]
+
+    submitted.clear()
+    batch_response = await agent_management.spawn_subagent(
+        task="",
+        batch=[{"task": "a", "timeout": 300}, {"task": "b"}],
+    )
+    assert "[1/2]" in batch_response.content[0].text
+    assert len(submitted) == 2
+    assert all(item["task_timeout"] is None for item in submitted)
+    assert all("timeout" not in item["payload"] for item in submitted)
+
+
 async def test_spawn_subagent_batch_item_timeout_errors_before_dispatch(
     monkeypatch,
 ):

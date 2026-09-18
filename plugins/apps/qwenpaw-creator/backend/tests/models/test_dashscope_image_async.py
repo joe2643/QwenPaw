@@ -60,6 +60,25 @@ def test_task_root_follows_intl_and_proxy_hosts() -> None:
     assert intl.api_root == "https://dashscope-intl.aliyuncs.com/api/v1"
 
 
+def test_compatible_mode_base_url_is_normalized_to_dashscope_api_root() -> (
+    None
+):
+    model = _model(
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+        "compatible-mode/v1"
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/"
+        "compatible-mode/",
+    )
+
+    assert model.api_root == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1"
+    )
+    assert model.generation_url == (
+        "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1"
+        "/services/aigc/multimodal-generation/generation"
+    )
+
+
 # ── submit acknowledgement parsing ─────────────────────────────────────────
 
 

@@ -17,8 +17,9 @@ interface ClaudeAuthBannerProps {
  * App-wide warning for a dead Claude OAuth refresh chain.
  *
  * Hidden when healthy and when claude-oauth was never set up; a warning
- * while copaw limps along on the CLI's borrowed token; an error once
- * there is nothing left to borrow and agent replies are failing.
+ * when a one-year token is about to lapse or while copaw limps along on
+ * the CLI's borrowed token; an error once there is nothing left to borrow
+ * and agent replies are failing.
  */
 export default function ClaudeAuthBanner({
   pollMs = DEFAULT_POLL_MS,
@@ -43,7 +44,31 @@ export default function ClaudeAuthBanner({
 
   const state = status?.state;
   const visible =
-    state === "borrowed" || state === "expired" || state === "error";
+    state === "expiring" ||
+    state === "borrowed" ||
+    state === "expired" ||
+    state === "error";
+  const warningOnly = state === "expiring" || state === "borrowed";
+  const daysLeft = Math.max(1, Math.ceil((status?.expires_in_s ?? 0) / 86400));
+
+  let title: string;
+  if (state === "expiring") {
+    title = t(
+      "claudeAuth.expiringTitle",
+      "Claude login expires in {{days}} days",
+      { days: daysLeft },
+    );
+  } else if (state === "borrowed") {
+    title = t(
+      "claudeAuth.borrowedTitle",
+      "Claude login expired — running on a borrowed token",
+    );
+  } else {
+    title = t(
+      "claudeAuth.expiredTitle",
+      "Claude login expired — Claude model calls are failing",
+    );
+  }
 
   return (
     <>
@@ -51,18 +76,8 @@ export default function ClaudeAuthBanner({
         <Alert
           banner
           showIcon
-          type={state === "borrowed" ? "warning" : "error"}
-          message={
-            state === "borrowed"
-              ? t(
-                  "claudeAuth.borrowedTitle",
-                  "Claude login expired — running on a borrowed token",
-                )
-              : t(
-                  "claudeAuth.expiredTitle",
-                  "Claude login expired — Claude model calls are failing",
-                )
-          }
+          type={warningOnly ? "warning" : "error"}
+          message={title}
           description={status?.error ?? undefined}
           action={
             <Button size="small" type="primary" onClick={() => setLoginOpen(true)}>

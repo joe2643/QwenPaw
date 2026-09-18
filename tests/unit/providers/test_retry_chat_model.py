@@ -121,6 +121,26 @@ def test_is_retryable_non_retryable_code() -> None:
     assert _is_retryable(exc) is False
 
 
+def test_is_retryable_image_download_interrupted_400() -> None:
+    exc = Exception(
+        "Client specified an invalid argument. "
+        "[type=invalid-argument, code=400] "
+        "Failed to download image from https://media.example/media?path=x: "
+        "error while downloading, image_download_interrupted.",
+    )
+    exc.status_code = 400  # type: ignore[attr-defined]
+    assert _is_retryable(exc) is True
+
+
+def test_is_retryable_generic_invalid_argument_400_stays_closed() -> None:
+    exc = Exception(
+        "Client specified an invalid argument. "
+        "[type=invalid-argument, code=400] prompt too long",
+    )
+    exc.status_code = 400  # type: ignore[attr-defined]
+    assert _is_retryable(exc) is False
+
+
 def test_is_retryable_no_status_code() -> None:
     assert _is_retryable(Exception("plain")) is False
 
@@ -530,7 +550,7 @@ def test_normalize_retry_config_cap_at_least_base() -> None:
 def test_normalize_retry_config_min_retries() -> None:
     cfg = RetryConfig(max_retries=0)
     result = _normalize_retry_config(cfg)
-    assert result.max_retries >= 1
+    assert result.max_retries >= 5
 
 
 # ---------------------------------------------------------------------------

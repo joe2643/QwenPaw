@@ -96,10 +96,18 @@ export const ASR_PROTOCOLS = [
 export const TTS_PROTOCOLS = ["DashScope（百炼）"];
 export const S2V_PROTOCOLS = ["DashScope（百炼）"];
 export const EMBEDDING_PROTOCOLS = ["DashScope（百炼）"];
-export const IMAGE_PROTOCOLS = ["OpenAI 协议", "DashScope（百炼）"];
+export const CODEX_IMAGE2_PROTOCOL = "Codex Image 2.0 (OAuth)";
+export const GROK_IMAGINE_PROTOCOL = "Grok Imagine / xAI";
+export const IMAGE_PROTOCOLS = [
+  "OpenAI 协议",
+  "DashScope（百炼）",
+  GROK_IMAGINE_PROTOCOL,
+  CODEX_IMAGE2_PROTOCOL,
+];
 export const VIDEO_PROTOCOLS = [
   "DashScope（百炼）",
   "Volcano Engine（火山引擎）",
+  GROK_IMAGINE_PROTOCOL,
 ];
 
 // Display-only labels for the protocol dropdowns: the stored protocol
@@ -114,6 +122,8 @@ export const PROTOCOL_LABEL_KEYS: Record<string, string> = {
   DeepSeek: "modelConfig.protocols.deepseek",
   "Google Gemini": "modelConfig.protocols.googleGemini",
   "OpenAI 协议": "modelConfig.protocols.openai",
+  [CODEX_IMAGE2_PROTOCOL]: "modelConfig.protocols.codexImage2",
+  [GROK_IMAGINE_PROTOCOL]: "modelConfig.protocols.grokImagine",
   "Azure OpenAI": "modelConfig.protocols.azureOpenai",
   MiniMax: "modelConfig.protocols.minimax",
   "Kimi（月之暗面）": "modelConfig.protocols.kimi",
@@ -239,6 +249,14 @@ const IMAGE_PRESETS: Record<string, ProtocolPreset> = {
     base_url: "https://api.openai.com/v1",
     models: ["gpt-image-2"],
   },
+  [CODEX_IMAGE2_PROTOCOL]: {
+    base_url: "",
+    models: ["gpt-image-2"],
+  },
+  [GROK_IMAGINE_PROTOCOL]: {
+    base_url: "https://api.x.ai/v1",
+    models: ["grok-imagine-image-2.0"],
+  },
 };
 
 const VIDEO_PRESETS: Record<string, ProtocolPreset> = {
@@ -253,9 +271,13 @@ const VIDEO_PRESETS: Record<string, ProtocolPreset> = {
     base_url: "https://ark.cn-beijing.volces.com",
     models: ["doubao-seedance-2.0-pro", "doubao-seedance-2.0-lite"],
   },
+  [GROK_IMAGINE_PROTOCOL]: {
+    base_url: "https://api.x.ai/v1",
+    models: ["grok-imagine-video-1.5", "grok-imagine-video"],
+  },
 };
 
-type ModelType =
+export type ModelType =
   | "llm"
   | "vlm"
   | "asr"
@@ -382,6 +404,7 @@ const DEFAULT_CONFIG: ModelConfigData = {
     endpoint: "",
     bucket: "",
     public_base_url: "",
+    public_media_base_url: "",
     policy_api_key: "",
   },
   executionAuthorization: { mode: "required" },
@@ -479,6 +502,7 @@ const VIDEO_MODE_MATRIX: Record<string, string[]> = {
   happyhorse: ["r2v", "t2v", "i2v"],
   wan: ["r2v", "t2v", "i2v"],
   seedance2: ["r2v"],
+  grok_imagine: ["r2v", "t2v", "i2v", "video_edit"],
 };
 
 const VIDEO_MODE_LABEL_KEYS: Record<string, string> = {
@@ -490,6 +514,7 @@ const VIDEO_MODE_LABEL_KEYS: Record<string, string> = {
 
 export function videoBackendKey(modelName: string): string {
   const name = (modelName || "").toLocaleLowerCase();
+  if (name.includes("grok-imagine-video")) return "grok_imagine";
   if (name.includes("happyhorse")) return "happyhorse";
   if (name.includes("seedance")) return "seedance2";
   return "wan";
@@ -587,6 +612,22 @@ const REVIEW_TIER_ROUNDS = { sync: 2, media: 2, render: 3 } as const;
 
 function hasUsableApiKey(item: ModelConfigItem): boolean {
   return item.api_key !== undefined && item.api_key.length > 0;
+}
+
+function isCodexImage2Protocol(protocol: string): boolean {
+  const folded = protocol.toLocaleLowerCase();
+  return (
+    folded.includes("codex") &&
+    folded.includes("image") &&
+    folded.includes("oauth")
+  );
+}
+
+export function modelTypeRequiresHttpCredentials(
+  type: ModelType,
+  item: ModelConfigItem,
+): boolean {
+  return !(type === "image" && isCodexImage2Protocol(item.protocol));
 }
 
 function groundingValidationModel(config: ModelConfigData): ModelConfigItem {
@@ -1248,18 +1289,26 @@ export default function ModelConfigModal({ open, onClose }: Props) {
       if (type === "vlm" && config.vlm.use_llm) {
         item = config.llm;
       }
-      const hasKey =
-        (type === "asr" && config.asr.reuse_llm_key) ||
-        (type === "tts" && config.tts.reuse_llm_key) ||
-        (type === "s2v" && config.s2v.reuse_llm_key) ||
-        (type === "image" && config.image.reuse_llm_key) ||
-        (type === "video" && config.video.reuse_llm_key)
-          ? hasUsableApiKey(config.llm)
-          : type === "embedding" && config.embedding.reuse_vlm_key
-          ? hasUsableApiKey(config.vlm.use_llm ? config.llm : config.vlm) ||
-            hasUsableApiKey(config.llm)
-          : hasUsableApiKey(item);
-      if (!item.base_url || !hasKey || !item.model_name) {
+      const requiresHttpCredentials = modelTypeRequiresHttpCredentials(
+        type,
+        item,
+      );
+      const hasKey = !requiresHttpCredentials
+        ? true
+        : (type === "asr" && config.asr.reuse_llm_key) ||
+          (type === "tts" && config.tts.reuse_llm_key) ||
+          (type === "s2v" && config.s2v.reuse_llm_key) ||
+          (type === "image" && config.image.reuse_llm_key) ||
+          (type === "video" && config.video.reuse_llm_key)
+        ? hasUsableApiKey(config.llm)
+        : type === "embedding" && config.embedding.reuse_vlm_key
+        ? hasUsableApiKey(config.vlm.use_llm ? config.llm : config.vlm) ||
+          hasUsableApiKey(config.llm)
+        : hasUsableApiKey(item);
+      if (
+        (requiresHttpCredentials && (!item.base_url || !hasKey)) ||
+        !item.model_name
+      ) {
         message.warning(t("modelConfig.fillComplete"));
         return false;
       }
@@ -1268,7 +1317,9 @@ export default function ModelConfigModal({ open, onClose }: Props) {
       try {
         // Resolve the real API key (the frontend only stores the mask).
         let testApiKey: string;
-        if (
+        if (!requiresHttpCredentials) {
+          testApiKey = "";
+        } else if (
           (type === "asr" && config.asr.reuse_llm_key) ||
           (type === "tts" && config.tts.reuse_llm_key) ||
           (type === "s2v" && config.s2v.reuse_llm_key) ||
@@ -1664,7 +1715,11 @@ export default function ModelConfigModal({ open, onClose }: Props) {
         ? config.embedding.reuse_vlm_key
         : null;
     const reuseSourceLabel = type === "embedding" ? "VLM" : "LLM";
-    const reusingKey = reuseFlag === true;
+    const requiresHttpCredentials = modelTypeRequiresHttpCredentials(
+      type,
+      item,
+    );
+    const reusingKey = requiresHttpCredentials && reuseFlag === true;
 
     return (
       <>
@@ -1730,7 +1785,9 @@ export default function ModelConfigModal({ open, onClose }: Props) {
           </div>
           <div>
             <label className="field-label">API Key</label>
-            {reusingKey ? (
+            {!requiresHttpCredentials ? (
+              <Input disabled value="" placeholder="Codex CLI OAuth" />
+            ) : reusingKey ? (
               <Input
                 disabled
                 value=""
@@ -1750,7 +1807,9 @@ export default function ModelConfigModal({ open, onClose }: Props) {
           </div>
           <div>
             <label className="field-label">Base URL</label>
-            {hasBaseUrlOptions ? (
+            {!requiresHttpCredentials ? (
+              <Input disabled value="" placeholder="Local Codex CLI" />
+            ) : hasBaseUrlOptions ? (
               <AutoComplete
                 value={item.base_url}
                 onChange={(v) => updateItem(type, "base_url", v)}

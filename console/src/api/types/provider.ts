@@ -84,11 +84,13 @@ export interface BaseUrlOption {
 
 /* ---- OAuth provider status ---- */
 
-/** ``borrowed``: own refresh chain is dead and copaw is running on the
- *  Claude Code CLI's access token (degraded, will lapse).  ``expired``:
- *  dead with nothing to borrow — claude-oauth model calls are failing. */
+/** ``expiring``: a one-year token lapses within two weeks.  ``borrowed``:
+ *  own credentials are dead and copaw is running on the Claude Code CLI's
+ *  access token (degraded, will lapse).  ``expired``: dead with nothing to
+ *  borrow — claude-oauth model calls are failing. */
 export type ClaudeOAuthState =
   | "ok"
+  | "expiring"
   | "borrowed"
   | "expired"
   | "missing"

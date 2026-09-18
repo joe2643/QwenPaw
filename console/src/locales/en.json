@@ -38,11 +38,12 @@
     "no": "No"
   },
   "claudeAuth": {
+    "expiringTitle": "Claude login expires in {{days}} days",
     "borrowedTitle": "Claude login expired — running on a borrowed token",
     "expiredTitle": "Claude login expired — Claude model calls are failing",
     "loginAgain": "Log in again",
     "loginTitle": "Log in to Claude",
-    "loginStep1": "1. Open the Claude login page and approve access.",
+    "loginStep1": "1. Open the Claude login page and approve access. This issues a token valid for one year.",
     "openLoginPage": "Open Claude login page",
     "loginStep2": "2. Copy the code Anthropic shows you and paste it below.",
     "codePlaceholder": "Paste the code here",

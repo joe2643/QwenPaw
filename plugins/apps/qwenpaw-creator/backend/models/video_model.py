@@ -5,10 +5,10 @@
 """Video model wrapper for DashScope Bailian Wan2.7 video synthesis."""
 
 import asyncio
+import base64
 import json
 import mimetypes
 from pathlib import Path
-import tempfile
 from urllib.parse import urlparse
 import uuid
 import httpx
@@ -17,13 +17,16 @@ from models.concurrency import model_slot
 from models import config as model_config
 from models.provider_tasks import note_provider_task
 from models.media_transport import (
-    DASHSCOPE_TEMP_UPLOAD_MAX_BYTES,
     SEEDANCE_REFERENCE_IMAGE_MAX_BYTES,
+    creator_oss_readiness,
     read_reference_media,
     reference_media_data_url,
+    upload_local_reference_media_to_creator_oss,
     upload_local_file_to_dashscope_temp,
 )
 from models.video_capabilities import (
+    GROK_IMAGINE_MAX_REFERENCE_IMAGES,
+    GROK_IMAGINE_R2V_MAX_DURATION_SECONDS,
     HAPPYHORSE_MAX_DURATION_SECONDS,
     HAPPYHORSE_MAX_REFERENCE_IMAGES,
     HAPPYHORSE_MIN_DURATION_SECONDS,
@@ -34,8 +37,8 @@ from models.video_capabilities import (
     validate_video_mode,
     video_backend_key,
 )
-from services.runtime_files.safe_remote_download import safe_download_to_file
-from utils.paths import media_path_from_url
+from services.runtime_files.safe_remote_download import validate_public_remote_url
+from utils.paths import local_path_from_file_url, media_path_from_url
 from utils.logger import setup_logger
 from utils.exceptions import ModelError
 
@@ -55,6 +58,64 @@ def _reference_media_kind(filename: str) -> str:
 
 def _uses_seedance_protocol() -> bool:
     return model_config.get_video_backend() == "seedance2"
+
+
+def _uses_grok_protocol() -> bool:
+    return model_config.get_video_backend() == "grok_imagine"
+
+
+def _media_data_url(content: bytes, filename: str, kind: str) -> str:
+    media_type = mimetypes.guess_type(filename or "")[0]
+    if not media_type:
+        media_type = "video/mp4" if kind == "video" else "image/png"
+    encoded = base64.b64encode(content).decode("ascii")
+    return f"data:{media_type};base64,{encoded}"
+
+
+def _creator_public_media_candidate(url: str) -> str:
+    base_url = model_config.get_creator_public_media_base_url().strip()
+    if not base_url or not url.startswith("/generated/"):
+        return ""
+    base = base_url.rstrip("/")
+    path = url if url.startswith("/") else f"/{url}"
+    if base.endswith("/generated"):
+        path = path.removeprefix("/generated")
+    return f"{base}{path}"
+
+
+def _uses_token_plan_video_transport() -> bool:
+    api_key = model_config.get_video_api_key().strip().casefold()
+    if api_key.startswith("sk-sp"):
+        return True
+    try:
+        host = urlparse(model_config.get_video_base_url()).hostname or ""
+    except ValueError:
+        return False
+    host = host.casefold()
+    return host.startswith("token-plan.") and host.endswith(".maas.aliyuncs.com")
+
+
+def _token_plan_reference_transport_error(
+    readiness: dict,
+    *,
+    upload_error: Exception | None = None,
+) -> ModelError:
+    details = []
+    blockers = readiness.get("blockers")
+    if blockers:
+        details.extend(str(item) for item in blockers)
+    if upload_error is not None:
+        details.append(f"creator_media_oss upload failed: {upload_error}")
+    suffix = f" Details: {'; '.join(details)}" if details else ""
+    return ModelError(
+        "Token Plan video reference media requires provider-reachable public "
+        "media. Configure CREATOR_PUBLIC_MEDIA_BASE_URL / "
+        "oss.public_media_base_url for the Creator /generated route, or "
+        "configure creator_media_oss with access_key_id, access_key_secret, "
+        "endpoint, bucket and public_base_url. DashScope /uploads cannot be "
+        f"used with Token Plan credentials.{suffix}",
+        model_name=model_config.get_video_model_name(),
+    )
 
 
 async def _resolve_reference_media_url(
@@ -90,6 +151,13 @@ async def _resolve_reference_media_url(
             Path(urlparse(url).path).name
             or f"reference-{uuid.uuid4().hex}.bin"
         )
+    elif url.startswith("data:"):
+        media_header = url.split(";", 1)[0].casefold()
+        filename = (
+            f"reference-{uuid.uuid4().hex}.mp4"
+            if media_header.startswith("data:video/")
+            else f"reference-{uuid.uuid4().hex}.png"
+        )
     else:
         raise ModelError(
             f"Reference media must be /generated, file://, http://, or https:// before provider-bound transport: {url}",
@@ -106,46 +174,119 @@ async def _resolve_reference_media_url(
                 f"filename={filename}, kind={kind}",
             )
             return url, kind
+        if backend == "grok_imagine":
+            kind = _reference_media_kind(filename)
+            if url.startswith(("http://", "https://", "data:")):
+                logger.info(
+                    f"Passing Grok reference media through | filename={filename}, kind={kind}",
+                )
+                return url, kind
+            content, filename = await read_reference_media(url)
+            kind = _reference_media_kind(filename)
+            resolved_url = _media_data_url(content, filename, kind)
+            logger.info(
+                f"Inlined Grok reference media as data URL | filename={filename}, "
+                f"kind={kind}, bytes={len(content)}",
+            )
+            return resolved_url, kind
         kind = _reference_media_kind(filename)
         if backend == "wan":
             media_type = (
                 mimetypes.guess_type(filename)[0] or "application/octet-stream"
             )
             if url.startswith(("http://", "https://")):
-                with tempfile.TemporaryDirectory(
-                    prefix="creator-reference-",
-                ) as temporary_directory:
-                    media_path = Path(temporary_directory) / filename
-                    _, downloaded_type, _ = await asyncio.to_thread(
-                        safe_download_to_file,
-                        url,
-                        media_path,
-                        max_bytes=DASHSCOPE_TEMP_UPLOAD_MAX_BYTES,
-                        timeout=httpx.Timeout(
-                            connect=30.0,
-                            read=300.0,
-                            write=300.0,
-                            pool=30.0,
-                        ),
-                    )
-                    resolved_url = await upload_local_file_to_dashscope_temp(
-                        media_path,
-                        api_key=model_config.get_video_api_key(),
-                        model_name=model_name,
-                        media_type=downloaded_type or media_type,
-                    )
+                public_url = await asyncio.to_thread(
+                    validate_public_remote_url,
+                    url,
+                )
+                logger.info(
+                    f"Passing public Wan reference media through | filename={filename}, kind={kind}",
+                )
+                return public_url, kind
+            readiness = None
+            if url.startswith("/generated/"):
+                public_media_url = _creator_public_media_candidate(url)
+                if public_media_url:
+                    try:
+                        public_url = await asyncio.to_thread(
+                            validate_public_remote_url,
+                            public_media_url,
+                        )
+                        logger.info(
+                            f"Passing Creator public media URL through | filename={filename}, kind={kind}",
+                        )
+                        return public_url, kind
+                    except Exception as exc:
+                        logger.warning(
+                            "Creator public media URL is not provider-reachable; "
+                            "falling back to upload transport | filename=%s, "
+                            "error=%s",
+                            filename,
+                            exc,
+                        )
+                readiness = creator_oss_readiness()
+                if (
+                    _uses_token_plan_video_transport()
+                    and readiness.get("status") != "ready"
+                ):
+                    raise _token_plan_reference_transport_error(readiness)
+                media_path = media_path_from_url(url)
+            elif url.startswith("file://"):
+                media_path = local_path_from_file_url(url)
             else:
-                media_path = (
-                    media_path_from_url(url)
-                    if url.startswith("/generated/")
-                    else Path(urlparse(url).path)
-                )
-                resolved_url = await upload_local_file_to_dashscope_temp(
-                    media_path,
-                    api_key=model_config.get_video_api_key(),
+                raise ModelError(
+                    "Wan reference media must be /generated, file://, or public http(s) URL",
                     model_name=model_name,
-                    media_type=media_type,
                 )
+
+            if readiness is None:
+                readiness = creator_oss_readiness()
+            if readiness.get("status") == "ready":
+                try:
+                    resolved_url = await upload_local_reference_media_to_creator_oss(
+                        media_path,
+                        filename,
+                        backend,
+                    )
+                    public_url = await asyncio.to_thread(
+                        validate_public_remote_url,
+                        resolved_url,
+                    )
+                    logger.info(
+                        f"Uploaded reference media to Creator public OSS | backend={backend}, "
+                        f"filename={filename}, url={public_url[:100]}",
+                    )
+                    return public_url, kind
+                except Exception as exc:
+                    logger.warning(
+                        "Creator public OSS reference upload failed; falling "
+                        "back to DashScope temp upload | backend=%s, filename=%s, "
+                        "error=%s",
+                        backend,
+                        filename,
+                        exc,
+                    )
+                    if _uses_token_plan_video_transport():
+                        raise _token_plan_reference_transport_error(
+                            readiness,
+                            upload_error=exc,
+                        )
+            elif readiness.get("status") == "invalid":
+                logger.warning(
+                    "Creator public OSS is configured but invalid; falling "
+                    "back to DashScope temp upload | blockers=%s",
+                    readiness.get("blockers") or [],
+                )
+
+            if _uses_token_plan_video_transport():
+                raise _token_plan_reference_transport_error(readiness)
+
+            resolved_url = await upload_local_file_to_dashscope_temp(
+                media_path,
+                api_key=model_config.get_video_api_key(),
+                model_name=model_name,
+                media_type=media_type,
+            )
             logger.info(
                 f"Uploaded reference media to DashScope temp storage | backend={backend}, "
                 f"filename={filename}, url={resolved_url[:100]}",
@@ -301,6 +442,155 @@ def _validate_happyhorse_mode_parameters(
     return normalized_resolution
 
 
+GROK_IMAGINE_VIDEO_RESOLUTIONS = frozenset({"480p", "720p", "1080p"})
+GROK_IMAGINE_VIDEO_RATIOS = frozenset(
+    {"16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3"},
+)
+
+
+def _normalize_grok_resolution(
+    *,
+    mode: str,
+    resolution: str,
+    model_name: str,
+) -> str:
+    value = (resolution or "480p").lower()
+    if value not in GROK_IMAGINE_VIDEO_RESOLUTIONS:
+        raise ModelError(
+            f"Grok Imagine video resolution must be one of {sorted(GROK_IMAGINE_VIDEO_RESOLUTIONS)}",
+            model_name=model_name,
+        )
+    if mode == "r2v" and value == "1080p":
+        raise ModelError(
+            "Grok Imagine reference-to-video is capped at 720p; choose 720p or 480p",
+            model_name=model_name,
+        )
+    return value
+
+
+def _normalize_grok_ratio(ratio: str, model_name: str) -> str:
+    value = ratio or "16:9"
+    if value not in GROK_IMAGINE_VIDEO_RATIOS:
+        raise ModelError(
+            f"Grok Imagine video aspect_ratio must be one of {sorted(GROK_IMAGINE_VIDEO_RATIOS)}",
+            model_name=model_name,
+        )
+    return value
+
+
+def _validate_grok_request(
+    *,
+    mode: str,
+    reference_count: int,
+    resolution: str,
+    ratio: str,
+    duration: int,
+    model_name: str,
+) -> tuple[str, str]:
+    if mode == "r2v":
+        if reference_count < 1:
+            raise ModelError(
+                "Grok Imagine r2v requires at least 1 reference image",
+                model_name=model_name,
+            )
+        if reference_count > GROK_IMAGINE_MAX_REFERENCE_IMAGES:
+            raise ModelError(
+                f"Grok Imagine r2v accepts at most {GROK_IMAGINE_MAX_REFERENCE_IMAGES} reference images, got {reference_count}",
+                model_name=model_name,
+            )
+        if duration > GROK_IMAGINE_R2V_MAX_DURATION_SECONDS:
+            raise ModelError(
+                f"Grok Imagine r2v duration must be at most {GROK_IMAGINE_R2V_MAX_DURATION_SECONDS} seconds",
+                model_name=model_name,
+            )
+    if duration <= 0 and mode != "video_edit":
+        raise ModelError(
+            "Grok Imagine video duration must be a positive integer",
+            model_name=model_name,
+        )
+    if mode == "video_edit":
+        return "", ""
+    return (
+        _normalize_grok_resolution(
+            mode=mode,
+            resolution=resolution,
+            model_name=model_name,
+        ),
+        _normalize_grok_ratio(ratio, model_name),
+    )
+
+
+def _xai_video_url(base_url: str, resource: str) -> str:
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        return f"{base}/{resource}"
+    return f"{base}/v1/{resource}"
+
+
+def _grok_video_submit_url(mode: str) -> str:
+    resource = "videos/edits" if mode == "video_edit" else "videos/generations"
+    return _xai_video_url(model_config.get_video_base_url(), resource)
+
+
+def _grok_video_body(
+    *,
+    prompt: str,
+    mode: str,
+    model_name: str,
+    media: list[dict],
+    ratio: str,
+    duration: int,
+    resolution: str,
+    generate_audio: bool,
+) -> dict:
+    if mode == "video_edit":
+        video_ref = next((item for item in media if item["type"] == "video"), None)
+        return {
+            "model": model_name,
+            "prompt": prompt,
+            "video": {"url": video_ref["url"] if video_ref else ""},
+        }
+    body = {
+        "model": model_name,
+        "prompt": prompt,
+        "duration": duration,
+        "aspect_ratio": ratio,
+        "resolution": resolution,
+        "generate_audio": bool(generate_audio),
+    }
+    if mode == "i2v":
+        first_frame = next(
+            (item for item in media if item["type"] == "first_frame"),
+            None,
+        )
+        body["image"] = {"url": first_frame["url"] if first_frame else ""}
+    elif mode == "r2v":
+        body["reference_images"] = [
+            {"url": item["url"]}
+            for item in media
+            if item["type"] == "reference_image"
+        ]
+    return body
+
+
+def _grok_status_result(task_id: str, data: dict) -> dict:
+    status_raw = str(data.get("status") or "").casefold()
+    result = {"task_id": task_id, "status": status_raw.upper() or "UNKNOWN"}
+    if status_raw == "done":
+        video = data.get("video") if isinstance(data.get("video"), dict) else {}
+        result["status"] = "SUCCEEDED"
+        result["result_url"] = str(video.get("url") or "")
+        return result
+    if status_raw in {"failed", "expired"}:
+        error = data.get("error") or data.get("message") or status_raw
+        if isinstance(error, dict):
+            error = error.get("message") or error.get("code") or str(error)
+        return {"task_id": task_id, "status": "FAILED", "error": str(error)}
+    if status_raw in {"queued", "pending", "running", "in_progress", "processing"}:
+        result["status"] = "RUNNING"
+    return result
+
+
 async def submit_video_task(
     prompt: str,
     reference_image_url: Optional[str] = None,
@@ -329,10 +619,12 @@ async def submit_video_task(
             model_name=model_name,
         )
 
-    uses_seedance = _uses_seedance_protocol()
+    configured_backend = model_config.get_video_backend()
+    uses_seedance = configured_backend == "seedance2"
+    uses_grok = configured_backend == "grok_imagine"
     backend_key = video_backend_key(
         model_name,
-        "seedance2" if uses_seedance else "",
+        configured_backend,
     )
     try:
         normalized_mode = validate_video_mode(backend_key, model_name, mode)
@@ -345,13 +637,17 @@ async def submit_video_task(
         all_images.append(reference_image_url)
     if reference_image_url_list:
         all_images.extend(reference_image_url_list)
-    upload_backend = "seedance2" if uses_seedance else "wan"
+    upload_backend = (
+        "seedance2" if uses_seedance else "grok_imagine" if uses_grok else "wan"
+    )
     unique_references = [
         item.strip()
         for item in dict.fromkeys(all_images)
         if item and item.strip()
     ]
-    uses_happyhorse = not uses_seedance and backend_key == "happyhorse"
+    uses_happyhorse = (
+        not uses_seedance and not uses_grok and backend_key == "happyhorse"
+    )
 
     # Mode-specific input contract, checked before any provider-bound
     # upload so violations fail fast without wasting reference transport.
@@ -393,6 +689,18 @@ async def submit_video_task(
                 f"images, got {len(unique_references)}",
                 model_name=model_name,
             )
+        if uses_grok and unique_references:
+            raise ModelError(
+                "Grok Imagine video_edit does not accept reference images",
+                model_name=model_name,
+            )
+        if uses_grok and not str(video_url).casefold().split("?", 1)[0].endswith(
+            ".mp4",
+        ):
+            raise ModelError(
+                "Grok Imagine video_edit input must be an .mp4 video",
+                model_name=model_name,
+            )
     # HappyHorse names models per mode: derive from the configured base or
     # full name (decided upstream-compatible naming). Wan follows the same
     # rule for the new modes while r2v keeps the configured name untouched.
@@ -416,6 +724,17 @@ async def submit_video_task(
     elif uses_happyhorse:
         happyhorse_resolution = _validate_happyhorse_mode_parameters(
             mode=normalized_mode,
+            resolution=resolution,
+            ratio=ratio,
+            duration=duration,
+            model_name=effective_model,
+        )
+    grok_resolution = ""
+    grok_ratio = ""
+    if uses_grok:
+        grok_resolution, grok_ratio = _validate_grok_request(
+            mode=normalized_mode,
+            reference_count=len(unique_references),
             resolution=resolution,
             ratio=ratio,
             duration=duration,
@@ -462,6 +781,11 @@ async def submit_video_task(
                 img_url,
                 upload_backend,
             )
+            if uses_grok and media_kind != "image":
+                raise ModelError(
+                    "Grok Imagine r2v only accepts image references",
+                    model_name=effective_model,
+                )
             if uses_happyhorse and media_kind == "video":
                 raise ModelError(
                     "HappyHorse r2v only accepts image references; replace the "
@@ -480,9 +804,21 @@ async def submit_video_task(
                 },
             )
 
-    url = model_config.get_video_submit_url()
     submit_timeout = model_config.get_video_submit_timeout()
-    if uses_seedance:
+    if uses_grok:
+        url = _grok_video_submit_url(normalized_mode)
+        body = _grok_video_body(
+            prompt=prompt,
+            mode=normalized_mode,
+            model_name=effective_model,
+            media=media,
+            ratio=grok_ratio,
+            duration=duration,
+            resolution=grok_resolution,
+            generate_audio=generate_audio,
+        )
+    elif uses_seedance:
+        url = model_config.get_video_submit_url()
         seedance_duration = _normalize_seedance_duration(duration, model_name)
         content = [{"type": "text", "text": prompt}]
         content.extend(
@@ -515,6 +851,7 @@ async def submit_video_task(
             "audio": bool(generate_audio),
         }
     else:
+        url = model_config.get_video_submit_url()
         default_resolution = resolution.upper() if resolution else "720P"
         active_resolution = happyhorse_resolution or default_resolution
         if normalized_mode == "t2v":
@@ -585,7 +922,7 @@ async def submit_video_task(
     logger.info(
         f"Submitting video task | model={effective_model}, mode={normalized_mode}, "
         f"prompt_length={len(prompt)}, ratio={ratio}, duration={duration}s, "
-        f"media={len(media)}, protocol={'seedance' if uses_seedance else 'wan'}",
+        f"media={len(media)}, protocol={configured_backend}",
     )
 
     try:
@@ -593,20 +930,20 @@ async def submit_video_task(
             resp = None
             async with model_slot("video"):
                 for attempt in range(MAX_RETRIES):
+                    headers = {
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    }
+                    if not (uses_seedance or uses_grok):
+                        headers.update(
+                            {
+                                "X-DashScope-Async": "enable",
+                                "X-DashScope-OssResourceResolve": "enable",
+                            },
+                        )
                     resp = await client.post(
                         url,
-                        headers={
-                            "Content-Type": "application/json",
-                            "Authorization": f"Bearer {api_key}",
-                            **(
-                                {}
-                                if uses_seedance
-                                else {
-                                    "X-DashScope-Async": "enable",
-                                    "X-DashScope-OssResourceResolve": "enable",
-                                }
-                            ),
-                        },
+                        headers=headers,
                         json=body,
                     )
                     if resp.status_code == 429:
@@ -626,7 +963,7 @@ async def submit_video_task(
         task_id = (
             output.get("task_id") or data.get("task_id") or data.get("taskId")
         )
-        task_id = task_id or data.get("id")
+        task_id = task_id or data.get("request_id") or data.get("id")
         if not task_id:
             raise ModelError(
                 f"No task_id in response: {data}",
@@ -758,6 +1095,12 @@ async def check_task_status(task_id: str) -> dict:
             if isinstance(data.get("output"), dict)
             else data
         )
+        backend_key = video_backend_key(
+            model_name,
+            model_config.get_video_backend(),
+        )
+        if backend_key == "grok_imagine":
+            return _grok_status_result(task_id, payload)
         status_raw = str(
             payload.get("task_status") or payload.get("status") or "unknown",
         ).upper()

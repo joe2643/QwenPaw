@@ -77,7 +77,7 @@ def _make_reme_answer(results, link_expansion=None):
 def _make_link_expansion():
     """Build a realistic link_expansion metadata dict.
 
-    Uses ``edges`` (ReMe 0.4.1.5+ shape).
+    Uses ``anchors`` (ReMe 0.4.1.4+ shape).
     """
     return {
         "memory/0.md": {
@@ -85,7 +85,7 @@ def _make_link_expansion():
                 {
                     "path": "memory/other.md:5-8",
                     "meta": {"score": 0.8, "name": "Other doc"},
-                    "edges": [{"predicate": "related", "anchor": 123}],
+                    "anchors": [123],
                 },
             ],
             "inlinks": [],
@@ -96,7 +96,7 @@ def _make_link_expansion():
                 {
                     "path": "memory/third.md:10-12",
                     "meta": {"score": 0.7, "name": "Third doc"},
-                    "edges": [{"predicate": "related", "anchor": 456}],
+                    "anchors": [456],
                 },
             ],
         },

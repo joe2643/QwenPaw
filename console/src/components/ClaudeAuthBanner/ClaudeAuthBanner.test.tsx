@@ -20,20 +20,22 @@ vi.mock("@/api/modules/provider", () => ({
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (_key: string, fallback: string) => fallback,
+    t: (_key: string, fallback: string, opts?: Record<string, unknown>) =>
+      fallback.replace(/{{(\w+)}}/g, (_m, k: string) => String(opts?.[k])),
   }),
 }));
 
-function status(state: string) {
+function status(state: string, expiresInS = 0) {
   return {
-    logged_in: state === "ok",
+    logged_in: state === "ok" || state === "expiring",
     state,
     credentials_path: "/home/u/.claude-copaw/.credentials.json",
-    expires_in_s: 0,
+    expires_in_s: expiresInS,
     scopes: [],
     subscription: "max",
     borrowed_from: state === "borrowed" ? "/home/u/.claude/.credentials.json" : null,
-    error: state === "ok" ? null : "Refresh token expired",
+    error:
+      state === "ok" || state === "expiring" ? null : "Refresh token expired",
   };
 }
 
@@ -77,6 +79,22 @@ describe("ClaudeAuthBanner", () => {
     expect(alert.closest(".ant-alert")?.className).toContain(
       "ant-alert-warning",
     );
+  });
+
+  it("warns ahead of a long-lived token running out, with days left", async () => {
+    // A one-year token never refreshes; the calendar is the only warning.
+    mocks.getClaudeOAuthStatus.mockResolvedValue(
+      status("expiring", 10 * 86400 - 60),
+    );
+
+    renderWithProviders(<ClaudeAuthBanner />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.closest(".ant-alert")?.className).toContain(
+      "ant-alert-warning",
+    );
+    expect(alert.textContent).toContain("10 days");
+    expect(screen.getByRole("button", { name: "Log in again" })).toBeTruthy();
   });
 
   it("raises an error banner when there is nothing left to borrow", async () => {

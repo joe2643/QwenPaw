@@ -20,10 +20,25 @@ from urllib.parse import urlsplit
 from models.image.base import BaseImageModel
 from models.image.openai_provider import OpenAIImageModel
 from models.image.dashscope_provider import DashScopeImageModel
+from models.image.codex_image2_provider import (
+    CODEX_IMAGE2_PROTOCOL,
+    CodexImage2Model,
+    is_codex_image2_protocol,
+)
+from models.image.grok_imagine_provider import (
+    GROK_IMAGINE_PROTOCOL,
+    GrokImagineImageModel,
+    is_grok_imagine_image_model,
+    is_grok_imagine_protocol,
+)
 from models import config as model_config
 
 __all__ = [
     "BaseImageModel",
+    "CODEX_IMAGE2_PROTOCOL",
+    "CodexImage2Model",
+    "GROK_IMAGINE_PROTOCOL",
+    "GrokImagineImageModel",
     "OpenAIImageModel",
     "DashScopeImageModel",
     "get_image_backend",
@@ -36,7 +51,25 @@ __all__ = [
 _PROVIDERS: dict[str, type[BaseImageModel]] = {
     "OPENAI": OpenAIImageModel,
     "DASHSCOPE": DashScopeImageModel,
+    "CODEX_IMAGE2": CodexImage2Model,
+    "GROK_IMAGINE": GrokImagineImageModel,
 }
+
+_DASHSCOPE_IMAGE_MODEL_PREFIXES = (
+    "qwen-image",
+    "wan2.",
+    "wanx",
+    "z-image",
+)
+
+
+def _normalized_backend(value: str) -> str:
+    normalized = value.strip().upper().replace("-", "_")
+    if normalized in {"CODEX", "CODEX_IMAGE", "CODEX_IMAGE_2"}:
+        return "CODEX_IMAGE2"
+    if normalized in {"GROK", "XAI", "XAI_GROK", "GROK_IMAGINE"}:
+        return "GROK_IMAGINE"
+    return normalized
 
 
 def _is_maas_endpoint(base_url: str) -> bool:
@@ -56,6 +89,28 @@ def _is_maas_endpoint(base_url: str) -> bool:
     )
 
 
+def _is_dashscope_image_model(model_name: str) -> bool:
+    return model_name.casefold().startswith(_DASHSCOPE_IMAGE_MODEL_PREFIXES)
+
+
+def _looks_like_dashscope_image_config(
+    *,
+    protocol: str,
+    model_name: str,
+    base_url: str,
+) -> bool:
+    protocol_lower = protocol.casefold()
+    base_lower = base_url.casefold()
+    return (
+        "dashscope" in protocol_lower
+        or "百炼" in protocol
+        or _is_dashscope_image_model(model_name)
+        or "multimodal-generation" in base_lower
+        or "dashscope" in base_lower
+        or _is_maas_endpoint(base_url)
+    )
+
+
 def get_image_backend() -> str:
     """Return the active image provider switch (DASHSCOPE / OPENAI).
     Priority: request-scoped Tool Config > env var > persisted model_config.json > default.
@@ -70,36 +125,67 @@ def get_image_backend() -> str:
     )
     backend = tool_cfg.get("_image_backend")
     if backend:
-        return backend.strip().upper()
+        return _normalized_backend(backend)
+    if is_codex_image2_protocol(str(tool_cfg.get("protocol") or "")):
+        return "CODEX_IMAGE2"
+    if is_grok_imagine_protocol(str(tool_cfg.get("protocol") or "")):
+        return "GROK_IMAGINE"
     configured = os.environ.get("IMAGE_MODEL", "").strip().upper()
     if configured:
-        return configured
+        return _normalized_backend(configured)
+    tool_model_name = str(
+        tool_cfg.get("model") or tool_cfg.get("model_name") or "",
+    )
+    tool_base_url = str(
+        tool_cfg.get("base_url") or tool_cfg.get("endpoint") or "",
+    )
+    tool_protocol = str(tool_cfg.get("protocol") or "")
+    if is_grok_imagine_image_model(tool_model_name):
+        return "GROK_IMAGINE"
+    if _looks_like_dashscope_image_config(
+        protocol=tool_protocol,
+        model_name=tool_model_name,
+        base_url=tool_base_url,
+    ):
+        return "DASHSCOPE"
     # Persisted UI config: mirror request_tool_configs()'s protocol→backend rule
     # so background workers select the same provider an in-request call would.
     user_cfg = model_config._get_user_config().get("image", {})
     if isinstance(user_cfg, dict) and user_cfg.get("enabled"):
-        protocol = str(user_cfg.get("protocol") or "").casefold()
-        if "dashscope" in protocol or "百炼" in protocol:
+        raw_protocol = str(user_cfg.get("protocol") or "")
+        protocol = raw_protocol.casefold()
+        if is_codex_image2_protocol(raw_protocol):
+            return "CODEX_IMAGE2"
+        if is_grok_imagine_protocol(raw_protocol):
+            return "GROK_IMAGINE"
+        model_name = str(user_cfg.get("model_name") or "")
+        base_url = str(user_cfg.get("base_url") or "")
+        if is_grok_imagine_image_model(model_name):
+            return "GROK_IMAGINE"
+        if _looks_like_dashscope_image_config(
+            protocol=raw_protocol,
+            model_name=model_name,
+            base_url=base_url,
+        ):
             return "DASHSCOPE"
         if "openai" in protocol:
             return "OPENAI"
-        model_name = str(user_cfg.get("model_name") or "").casefold()
-        base_url = str(user_cfg.get("base_url") or "").casefold()
-        if (
-            model_name.startswith("qwen-image")
-            or "multimodal-generation" in base_url
-            or "dashscope" in base_url
-            or _is_maas_endpoint(base_url)
-        ):
-            return "DASHSCOPE"
     model_name = os.environ.get("IMAGE_MODEL_NAME", "").casefold()
-    base_url = os.environ.get("IMAGE_BASE_URL", "").casefold()
+    base_url = os.environ.get("IMAGE_BASE_URL", "")
+    if is_grok_imagine_image_model(model_name):
+        return "GROK_IMAGINE"
+    if os.environ.get("XAI_IMAGE_API_KEY") or os.environ.get("XAI_API_KEY"):
+        if "x.ai" in base_url.casefold() or is_grok_imagine_image_model(
+            os.environ.get("XAI_IMAGE_MODEL_NAME", ""),
+        ):
+            return "GROK_IMAGINE"
     if (
         os.environ.get("DASHSCOPE_IMAGE_API_KEY")
-        or model_name.startswith("qwen-image")
-        or "multimodal-generation" in base_url
-        or "dashscope" in base_url
-        or _is_maas_endpoint(base_url)
+        or _looks_like_dashscope_image_config(
+            protocol="",
+            model_name=model_name,
+            base_url=base_url,
+        )
     ):
         return "DASHSCOPE"
     return "OPENAI"

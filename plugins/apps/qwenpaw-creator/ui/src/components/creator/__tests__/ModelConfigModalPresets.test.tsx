@@ -1,6 +1,12 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import ModelConfigModal from "@/components/creator/ModelConfigModal";
+import ModelConfigModal, {
+  CODEX_IMAGE2_PROTOCOL,
+  IMAGE_PROTOCOLS,
+  VIDEO_PROTOCOLS,
+  videoBackendKey,
+  modelTypeRequiresHttpCredentials,
+} from "@/components/creator/ModelConfigModal";
 import { installMockFetch } from "@/test/mockFetch";
 import type { ModelConfigData } from "@/contracts/creator";
 
@@ -152,6 +158,22 @@ async function openVideoCard() {
 }
 
 describe("ModelConfigModal model presets", () => {
+  it("offers Codex Image 2 without requiring HTTP credentials", () => {
+    expect(IMAGE_PROTOCOLS).toContain(CODEX_IMAGE2_PROTOCOL);
+    expect(
+      modelTypeRequiresHttpCredentials("image", {
+        ...baseConfig.image,
+        protocol: CODEX_IMAGE2_PROTOCOL,
+      }),
+    ).toBe(false);
+  });
+
+  it("offers Grok Imagine image and video presets", () => {
+    expect(IMAGE_PROTOCOLS).toContain("Grok Imagine / xAI");
+    expect(VIDEO_PROTOCOLS).toContain("Grok Imagine / xAI");
+    expect(videoBackendKey("grok-imagine-video-1.5")).toBe("grok_imagine");
+  });
+
   it("realigns protocol and Base URL when a preset model of another provider is picked", async () => {
     mount();
     await openVideoCard();

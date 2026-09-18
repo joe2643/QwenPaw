@@ -253,6 +253,8 @@
       "deepseek": "DeepSeek",
       "googleGemini": "Google Gemini",
       "openai": "OpenAI 协议",
+      "codexImage2": "Codex Image 2.0（OAuth）",
+      "grokImagine": "Grok Imagine / xAI",
       "azureOpenai": "Azure OpenAI",
       "minimax": "MiniMax",
       "kimi": "Kimi（月之暗面）",
@@ -368,7 +370,7 @@
     "usageS2v": "用音频驱动人像生成口播视频段（S2V）。",
     "needS2v": "口播 / 数字人出镜场景配置，需搭配 TTS 或上传音频作为驱动源。",
     "videoFamilyCaps": "家族内能力（按分镜需求自动调度）",
-    "videoFamilyNote": "只需选择家族（如 wan2.7）：提交时后端按元素类型自动派生具体模型（t2v 元素以 wan2.7-t2v 提交），无需填写模式后缀。",
+    "videoFamilyNote": "只需选择家族（如 wan2.7 或 grok-imagine-video-1.5）：提交时后端会按供应商需要派生具体模型。",
     "videoModeR2v": "r2v 参考生视频",
     "videoModeT2v": "t2v 文生视频",
     "videoModeI2v": "i2v 图生视频",
@@ -382,7 +384,7 @@
     "translateModelLabel": "翻译模型（可选）",
     "translateCardNote": "image_generation 的 translate 模式用此模型翻译图内文字并保留排版；留空时使用默认的 qwen-mt-image，与图片生成模型共用同一个 DashScope API Key（仅 DashScope 协议可用）。",
     "imageEndpointNote": "Base URL 填 API 根（https://dashscope.aliyuncs.com/api/v1）即可：百炼 qwen-image / wan-image 全系共用 multimodal-generation 服务路径，由后端自动拼接；图内文字翻译走 image2image 路径，同样自动拼接。",
-    "videoEndpointNote": "Base URL 填 API 根即可：DashScope 由后端自动拼接 video-generation/video-synthesis 提交路径，火山引擎自动拼接 ark v3 任务路径。"
+    "videoEndpointNote": "Base URL 填 API 根即可：后端会自动拼接 DashScope、火山引擎或 xAI 对应的视频任务路径。"
   },
   "modelBadges": {
     "textModel": "文本模型",
@@ -1162,9 +1164,9 @@
     "modelGuideAsrModels": "ASR",
     "modelGuideLlmProtocols": "OpenAI 协议、DashScope（百炼）、Anthropic Claude、DeepSeek、Google Gemini、百度千帆、Volcano Engine（火山引擎）、自定义",
     "modelGuideImageGen": "图片生成",
-    "modelGuideImageGenProtocols": "OpenAI 协议、DashScope（百炼）",
+    "modelGuideImageGenProtocols": "OpenAI 协议、DashScope（百炼）、Grok Imagine / xAI、Codex Image 2.0（OAuth）",
     "modelGuideVideoGen": "视频生成",
-    "modelGuideVideoGenProtocols": "DashScope（百炼：wan2.7、happyhorse-1.1 家族，t2v/i2v/r2v 按元素类型自动派生）、Volcano Engine（火山引擎：doubao-seedance-2.0，仅 r2v）",
+    "modelGuideVideoGenProtocols": "DashScope（百炼：wan2.7、happyhorse-1.1 家族）、Volcano Engine（火山引擎：doubao-seedance-2.0，仅 r2v）、Grok Imagine / xAI（t2v/i2v/r2v/video_edit）",
     "modelGuideAsrTitle": "ASR 语音识别",
     "modelGuideAsrProtocols": "DashScope Fun-ASR、DashScope Qwen3-ASR、OpenAI Whisper",
     "modelGuideVoice": "旁白配音 / 数字人口播",

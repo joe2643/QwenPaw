@@ -23,7 +23,7 @@ from fastapi import (
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 
-from domain.enums import TaskKind, TaskStatus
+from domain.enums import CreatorGoalStatus, TaskKind, TaskStatus
 from domain.errors import (
     ConflictError,
     NotFoundError,
@@ -59,6 +59,7 @@ from services.runtime_files.session_store import (
     ProjectRuntimeSessionStore,
     RequestAdmissionConflict,
     RuntimeConversationNotFound,
+    RuntimeGoalNotFound,
     RuntimeSessionNotFound,
     SessionStateConflict,
     SessionStoreError,
@@ -73,6 +74,10 @@ from .dependencies import (
 from .file_execution_routes import _cancel_task_sync
 
 logger = logging.getLogger("qwenpaw.creator.api.file_session_routes")
+
+_GOAL_STATUSES_REQUIRING_FRESH_AGENTDOCK_GOAL = frozenset(
+    {CreatorGoalStatus.COMPLETED},
+)
 
 
 router = APIRouter(
@@ -179,6 +184,23 @@ def _message_parts(
         if part.get("type") == "text" and str(part.get("text") or "").strip()
     )
     return parts, intent or "请处理本消息所附素材。"
+
+
+def _needs_fresh_agentdock_goal(
+    store: ProjectRuntimeSessionStore,
+    project_id: str,
+    active_goal_id: str | None,
+) -> bool:
+    if active_goal_id is None:
+        return True
+    try:
+        active_goal = store.get_goal(project_id, active_goal_id)
+    except RuntimeGoalNotFound:
+        return True
+    return (
+        active_goal.status
+        in _GOAL_STATUSES_REQUIRING_FRESH_AGENTDOCK_GOAL
+    )
 
 
 def _event_payload(event: SessionEventRecord) -> dict[str, Any]:
@@ -443,7 +465,13 @@ async def post_message(
             store.get_project_session_snapshot,
             project_id,
         )
-        if refreshed.active_goal_id is None:
+        needs_goal = await asyncio.to_thread(
+            _needs_fresh_agentdock_goal,
+            store,
+            project_id,
+            refreshed.active_goal_id,
+        )
+        if needs_goal:
             await asyncio.to_thread(
                 store.create_goal,
                 project_id,

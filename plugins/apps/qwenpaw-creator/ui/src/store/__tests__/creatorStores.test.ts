@@ -338,6 +338,86 @@ describe("bounded frontend caches", () => {
     expect(useCreatorSessionStore.getState().lastEventSeq).toBe(9);
   });
 
+  it("bootstraps every durable message page for a terminal session", async () => {
+    const makeMessage = (seq: number) => ({
+      messageId: `m${seq}`,
+      messageSeq: seq,
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: `message ${seq}` }],
+      source: "creator_agent",
+      metadata: {},
+      createdAt: "now",
+    });
+    const firstPage = Array.from({ length: 50 }, (_, index) =>
+      makeMessage(index + 1),
+    );
+    const secondPage = Array.from({ length: 10 }, (_, index) =>
+      makeMessage(index + 51),
+    );
+    installMockFetch([
+      {
+        match: "/conversations/c1/messages?after=0",
+        response: { json: { items: firstPage, nextAfter: 50 } },
+      },
+      {
+        match: "/conversations/c1/messages?after=50",
+        response: { json: { items: secondPage, nextAfter: null } },
+      },
+      {
+        match: "/conversations",
+        response: {
+          json: {
+            items: [
+              {
+                conversationId: "c1",
+                title: "默认对话",
+                isDefault: true,
+                createdAt: "now",
+              },
+            ],
+          },
+        },
+      },
+      {
+        match: "/session",
+        response: {
+          json: {
+            session: {
+              id: "s1",
+              projectId: "p1",
+              status: "ERROR",
+              lastMessageSeq: 60,
+              lastConsumedMessageSeq: 60,
+              lastEventSeq: 12,
+            },
+            agentStatusBar: {
+              progress: {
+                phase: "idle",
+                label: "失败",
+                sourceEventSeq: 12,
+                updatedAt: "now",
+              },
+              badges: [],
+            },
+          },
+        },
+      },
+    ]);
+
+    await useCreatorSessionStore.getState().bootstrap("p1");
+
+    expect(useCreatorSessionStore.getState().messages).toHaveLength(60);
+    expect(useCreatorSessionStore.getState().messages.at(-1)).toMatchObject({
+      messageId: "m60",
+      messageSeq: 60,
+    });
+    expect(useCreatorSessionStore.getState().hasMoreMessages).toBe(false);
+    const sources = (
+      globalThis as unknown as { __testEventSources: Array<{ url: string }> }
+    ).__testEventSources;
+    expect(sources[0].url).toContain("events?after=12");
+  });
+
   it("resumes a same-project remount from its durable cursor without clearing visible messages", async () => {
     installMockFetch([
       {

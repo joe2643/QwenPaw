@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import logging
 
@@ -36,6 +37,22 @@ from services.runtime_files.models import (
 pytestmark = pytest.mark.unit
 
 _PNG = b"\x89PNG\r\n\x1a\n" + b"review-admission" * 16
+_REVIEW_ADMISSION_LOGGER = "services.media_files.review_admission"
+
+
+@contextmanager
+def _capture_review_admission_warnings(caplog):
+    target = logging.getLogger(_REVIEW_ADMISSION_LOGGER)
+    caplog.handler.setLevel(logging.WARNING)
+    target.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(
+            logging.WARNING,
+            logger=_REVIEW_ADMISSION_LOGGER,
+        ):
+            yield
+    finally:
+        target.removeHandler(caplog.handler)
 
 
 class _CountingImageProvider:
@@ -183,7 +200,7 @@ def test_missing_target_is_skipped_without_stringifying_none(caplog) -> None:
         },
     )
 
-    with caplog.at_level(logging.WARNING):
+    with _capture_review_admission_warnings(caplog):
         assert_media_review_admission(
             reviews=[_review(artifact=artifact)],
             command_type="GENERATE_ASSET",
@@ -202,7 +219,7 @@ def test_malformed_artifact_operation_is_observable(caplog) -> None:
     )
     review = review.model_copy(update={"operations": [malformed]})
 
-    with caplog.at_level(logging.WARNING):
+    with _capture_review_admission_warnings(caplog):
         assert_media_review_admission(
             reviews=[review],
             command_type="GENERATE_ASSET",

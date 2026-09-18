@@ -86,6 +86,17 @@ CLAUDE_BASE_BETAS = (
 # in-flight request never races the expiration edge.
 REFRESH_SAFETY_MARGIN_S = 5 * 60
 
+# A long-lived (``claude setup-token``-style) token has no chain to keep
+# alive, so the only failure left is the calendar: start warning this long
+# before it lapses.
+LONG_LIVED_WARN_S = 14 * 24 * 60 * 60
+
+# A refresh-chain access token never lives longer than this (observed 8h;
+# ``_refresh`` assumes 10h when the endpoint omits ``expires_in``).  More
+# time left than this means a long-lived token, even when Anthropic also
+# issued a refresh token alongside it.
+CHAIN_ACCESS_TOKEN_MAX_S = 12 * 60 * 60
+
 # How often the keepalive loop pokes ``ensure_fresh()``.  Rationale: the
 # access_token lives 8h (observed ``expires_in`` is always 28799s) while
 # the *refresh* token dies after some days of non-use — measured on this
@@ -268,6 +279,12 @@ class ClaudeCredential:
     def is_borrowed(self) -> bool:
         return self.borrowed_from is not None
 
+    @property
+    def is_long_lived(self) -> bool:
+        """No refresh chain: a ``setup-token``-style token that simply
+        runs until ``expires_at`` and is never refreshed."""
+        return not self.refresh_token
+
 
 class ClaudeAuth:
     """Stateful manager for ``~/.claude/.credentials.json``.
@@ -311,17 +328,14 @@ class ClaudeAuth:
         raw = json.loads(self._path.read_text())
         oauth = raw.get("claudeAiOauth") or {}
         access = oauth.get("accessToken")
-        refresh = oauth.get("refreshToken")
+        # Optional: a long-lived (setup-token-style) login has no chain.
+        refresh = oauth.get("refreshToken") or ""
         expires_at = oauth.get("expiresAt")
-        if (
-            not access
-            or not refresh
-            or not isinstance(expires_at, (int, float))
-        ):
+        if not access or not isinstance(expires_at, (int, float)):
             raise ValueError(
                 f"Claude Code credentials file {self._path} is missing "
-                "accessToken / refreshToken / expiresAt under "
-                "'claudeAiOauth' (re-run `claude login`?).",
+                "accessToken / expiresAt under 'claudeAiOauth' "
+                "(re-run `claude login`?).",
             )
 
         self._creds = ClaudeCredential(
@@ -418,11 +432,22 @@ class ClaudeAuth:
         return True
 
     def _fall_back_or_raise(self) -> None:
+        assert self._creds is not None
+        long_lived = self._creds.is_long_lived
         if self._borrow_cli_access_token():
             return
+        what = (
+            "long-lived OAuth token"
+            if long_lived
+            else "OAuth refresh token"
+        )
+        why = (
+            "it reached the end of its lifetime"
+            if long_lived
+            else "its hard expiry passed, or it sat idle too long"
+        )
         raise ClaudeOAuthChainExpired(
-            f"Claude OAuth refresh token in {self._path} has expired "
-            "(its hard expiry passed, or it sat idle too long) and no "
+            f"Claude {what} in {self._path} has expired ({why}) and no "
             f"usable token could be borrowed from {_cli_credentials_path()}. "
             f"Re-login with:  {_relogin_hint(self._path)}",
         )
@@ -565,12 +590,17 @@ class ClaudeAuth:
         # same event loop coalesce into one refresh round-trip.
         async with self._lock:
             if self._creds.needs_refresh:
-                if self._creds.refresh_token in _DEAD_REFRESH_TOKENS:
-                    # Condemned by an earlier attempt — possibly in another
-                    # ClaudeAuth instance, which is exactly why the set is
-                    # module-level (the provider builds one per model call).
-                    # Skip the doomed round-trip and re-read the lender's
-                    # file so we pick up whatever it last refreshed.
+                if (
+                    self._creds.is_long_lived
+                    or self._creds.refresh_token in _DEAD_REFRESH_TOKENS
+                ):
+                    # Nothing to refresh with.  A long-lived token has no
+                    # chain; a condemned one was refused by an earlier
+                    # attempt — possibly in another ClaudeAuth instance,
+                    # which is exactly why the set is module-level (the
+                    # provider builds one per model call).  Skip the doomed
+                    # round-trip and re-read the lender's file so we pick up
+                    # whatever it last refreshed.
                     self._fall_back_or_raise()
                 else:
                     await self._refresh()
@@ -625,7 +655,7 @@ def save_login(
     path: Path,
     *,
     access_token: str,
-    refresh_token: str,
+    refresh_token: str | None,
     expires_in: float,
     scopes: list[str] | None = None,
     subscription_type: str | None = None,
@@ -656,10 +686,19 @@ def save_login(
     oauth.update(
         {
             "accessToken": access_token,
-            "refreshToken": refresh_token,
             "expiresAt": int(time.time() * 1000) + int(expires_in * 1000),
         },
     )
+    if refresh_token:
+        oauth["refreshToken"] = refresh_token
+    else:
+        # A long-lived login replaces the chain outright.  A leftover dead
+        # refreshToken would make the loader treat the new token as a
+        # refreshable chain and route it straight into the borrow path.
+        oauth.pop("refreshToken", None)
+    # Whatever expiry is on disk described the superseded refresh token;
+    # kept, it would date the new login as long dead.
+    oauth.pop("refreshTokenExpiresAt", None)
     if scopes is not None:
         oauth["scopes"] = list(scopes)
     if subscription_type is not None:

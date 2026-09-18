@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import stat
@@ -460,6 +461,18 @@ def _duration(value: Any) -> int:
     return int(number)
 
 
+def _duration_from_span(value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValidationError("R2V durationSeconds 必须是整数")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValidationError("R2V durationSeconds 必须是整数") from error
+    if not math.isfinite(number) or number <= 0:
+        raise ValidationError("R2V durationSeconds 必须是 1 到 60 的整数")
+    return _duration(math.ceil(number))
+
+
 def _indexed_path(project_root: Path, indexed: IndexedFile) -> Path:
     return project_root.joinpath(*PurePosixPath(indexed.relative_uri).parts)
 
@@ -820,7 +833,7 @@ def _resolve_request(
         raise ValidationError(
             "R2V reference 只能来自 project.json 的 exact version 列表",
         )
-    duration_seconds = _duration(
+    duration_seconds = _duration_from_span(
         element.span.duration_tick / timeline.ticks_per_second,
     )
     ratio = str(
@@ -1120,6 +1133,7 @@ class FileR2VExecutionService:
         self.clock = clock or time.time
         self.owner_id = f"r2v-supervisor-{uuid4().hex}"
         self._jobs: dict[str, asyncio.Task[None]] = {}
+        self._job_projects: dict[str, str] = {}
         self._terminal_recovery_jobs: dict[
             tuple[str, str],
             asyncio.Task[None],
@@ -1858,10 +1872,12 @@ class FileR2VExecutionService:
             name=f"file-r2v:{task_id}",
         )
         self._jobs[task_id] = worker
+        self._job_projects[task_id] = project_id
 
         def discard(done: asyncio.Task[None]) -> None:
             if self._jobs.get(task_id) is done:
                 self._jobs.pop(task_id, None)
+                self._job_projects.pop(task_id, None)
             if not done.cancelled():
                 try:
                     done.exception()
@@ -1912,6 +1928,27 @@ class FileR2VExecutionService:
         ):
             return None
         return self._schedule_terminal_recovery(task.project_id, task.task_id)
+
+    def cancel_project(self, project_id: str) -> None:
+        """Signal every detached R2V supervisor for one Project."""
+
+        task_ids = [
+            task_id
+            for task_id, owner in self._job_projects.items()
+            if owner == project_id
+        ]
+        for task_id in task_ids:
+            job = self._jobs.pop(task_id, None)
+            self._job_projects.pop(task_id, None)
+            if job is not None:
+                job.cancel()
+        recovery_keys = [
+            key for key in self._terminal_recovery_jobs if key[0] == project_id
+        ]
+        for key in recovery_keys:
+            job = self._terminal_recovery_jobs.pop(key, None)
+            if job is not None:
+                job.cancel()
 
     @staticmethod
     def _terminal_barrier_expiry(state: R2VTaskState) -> float | None:
@@ -4462,6 +4499,7 @@ class FileR2VExecutionService:
             *self._terminal_recovery_jobs.values(),
         ]
         self._jobs.clear()
+        self._job_projects.clear()
         self._terminal_recovery_jobs.clear()
         for worker in workers:
             worker.cancel()

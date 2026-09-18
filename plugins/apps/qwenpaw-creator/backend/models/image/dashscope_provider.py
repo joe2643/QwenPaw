@@ -84,6 +84,29 @@ SUBMIT_REQUEST_TIMEOUT = 60
 _TASK_TERMINAL_FAILED = ("FAILED", "CANCELED", "UNKNOWN")
 
 
+def normalize_dashscope_image_base_url(base_url: str) -> str:
+    """Return the DashScope API root or generation endpoint for image calls.
+
+    Token Plan and workspace-specific UI entries often expose the OpenAI-
+    compatible ``/compatible-mode/v1`` URL. Qwen image generation uses the
+    DashScope HTTP surface under ``/api/v1`` instead, so normalize the host
+    while preserving the region/workspace domain.
+    """
+
+    base = str(base_url or "").strip().rstrip("/")
+    for scheme in ("https://", "http://"):
+        marker = base.find(scheme, len(scheme))
+        if marker > 0:
+            base = base[:marker].rstrip("/")
+            break
+    for suffix in ("/compatible-mode/v1", "/compatible-mode"):
+        if base.endswith(suffix):
+            return f"{base[: -len(suffix)]}/api/v1"
+    if "/compatible-mode/v1/" in base:
+        return f"{base.split('/compatible-mode/v1/', 1)[0]}/api/v1"
+    return base
+
+
 class DashScopeImageModel(BaseImageModel):
     """DashScope multimodal-generation format, used by qwen-image-2.0-pro."""
 
@@ -176,7 +199,7 @@ class DashScopeImageModel(BaseImageModel):
 
     @property
     def generation_url(self) -> str:
-        base = self.base_url.rstrip("/")
+        base = normalize_dashscope_image_base_url(self.base_url)
         suffix = "/services/aigc/multimodal-generation/generation"
         return base if base.endswith(suffix) else f"{base}{suffix}"
 
@@ -184,7 +207,7 @@ class DashScopeImageModel(BaseImageModel):
     def api_root(self) -> str:
         """The /api/v1 root shared by task submission and polling URLs."""
 
-        base = self.base_url.rstrip("/")
+        base = normalize_dashscope_image_base_url(self.base_url)
         if base.endswith(_GENERATION_SUFFIX):
             return base[: -len(_GENERATION_SUFFIX)]
         return base

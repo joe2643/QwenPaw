@@ -2208,6 +2208,21 @@ def _resolved_element_input(
             require_artifact=False,
         )
         return indexed, version, "asset-version"
+    if isinstance(
+        element.creation,
+        (R2VCreation, T2VCreation, I2VCreation, S2VCreation),
+    ):
+        for output_name in ("main", "storyboard"):
+            selected = selected_element_output(project, element, output_name)
+            if selected is None:
+                continue
+            _slot, version_id = selected
+            indexed, version = _indexed_version(
+                project,
+                version_id,
+                require_artifact=True,
+            )
+            return indexed, version, "artifact-version"
     raise ConflictError(f"Element {element.element_id} 尚无可渲染来源")
 
 

@@ -484,6 +484,115 @@ def test_default_client_does_not_constrain_max_tokens(
     assert configured.parameters.max_tokens is None
 
 
+def test_default_client_does_not_constrain_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_text_model(monkeypatch)
+    client = AgentScopeAgentChatClient()
+    assert client.temperature is None
+    configured = client._configured_model()
+    assert configured.parameters.temperature is None
+
+
+def test_default_vlm_client_does_not_constrain_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        model_client.model_config,
+        "get_vlm_api_key",
+        lambda: "vlm-key",
+    )
+    monkeypatch.setattr(
+        model_client.model_config,
+        "get_vlm_base_url",
+        lambda: "https://vlm.example/v1",
+    )
+    monkeypatch.setattr(
+        model_client.model_config,
+        "get_vlm_model_name",
+        lambda: "qwen3.7-plus",
+    )
+    monkeypatch.setattr(
+        model_client.model_config,
+        "get_vlm_timeout_seconds",
+        lambda: 180,
+    )
+
+    client = AgentScopeVlmChatClient()
+    assert client.temperature is None
+    configured = client._configured_model()
+    assert configured.parameters.temperature is None
+
+
+def test_agentscope_client_retries_temperature_one_only_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _configure_text_model(monkeypatch)
+    attempts: list[float | None] = []
+
+    class TemperatureOneOnlyModel:
+        class Parameters:
+            def __init__(
+                self,
+                *,
+                max_tokens=None,
+                temperature=None,
+                thinking_enable=True,
+                parallel_tool_calls=False,
+            ) -> None:
+                self.max_tokens = max_tokens
+                self.temperature = temperature
+                self.thinking_enable = thinking_enable
+                self.parallel_tool_calls = parallel_tool_calls
+
+        def __init__(
+            self,
+            *,
+            credential,
+            model,
+            parameters,
+            stream,
+            formatter,
+            client_kwargs,
+        ) -> None:
+            del credential, stream, formatter, client_kwargs
+            self.model = model
+            self.parameters = parameters
+
+        async def __call__(self, messages, *, tools=None):
+            del messages, tools
+            attempts.append(self.parameters.temperature)
+            if self.parameters.temperature != 1:
+                raise RuntimeError(
+                    "Error code: 400 - {'error': {'message': "
+                    "'invalid temperature: only 1 is allowed for this model', "
+                    "'type': 'invalid_request_error'}}",
+                )
+            return ChatResponse(
+                id="response-temperature-retry",
+                content=[TextBlock(text="温度已修正")],
+                is_last=True,
+            )
+
+    monkeypatch.setattr(
+        model_client,
+        "DashScopeChatModel",
+        TemperatureOneOnlyModel,
+    )
+
+    async def scenario() -> AgentModelTurn:
+        return await AgentScopeAgentChatClient().complete(
+            messages=[{"role": "user", "content": "开始"}],
+            tools=_tools(),
+        )
+
+    turn = asyncio.run(scenario())
+
+    assert attempts == [None, 1.0]
+    assert turn.content == "温度已修正"
+    assert turn.provider_message_id == "response-temperature-retry"
+
+
 def test_agentscope_client_preserves_stream_control_exceptions() -> None:
     class StreamingAgentScopeModel:
         model = "qwen3.7-plus"

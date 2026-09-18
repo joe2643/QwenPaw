@@ -261,13 +261,22 @@ class ClaudeOAuthStatus(BaseModel):
         None,
         description="Reason credentials " "could not be loaded, if any",
     )
-    state: Literal["ok", "borrowed", "expired", "missing", "error"] = Field(
+    state: Literal[
+        "ok",
+        "expiring",
+        "borrowed",
+        "expired",
+        "missing",
+        "error",
+    ] = Field(
         "ok",
         description=(
-            "ok: own chain healthy. borrowed: own chain dead, serving on "
-            "the Claude Code CLI's access token (degraded, will lapse). "
-            "expired: own chain dead and nothing to borrow — model calls "
-            "are failing. missing: never logged in. error: unreadable."
+            "ok: own credentials healthy. expiring: long-lived token "
+            "lapses within two weeks. borrowed: own credentials dead, "
+            "serving on the Claude Code CLI's access token (degraded, "
+            "will lapse). expired: own credentials dead and nothing to "
+            "borrow — model calls are failing. missing: never logged in. "
+            "error: unreadable."
         ),
     )
     borrowed_from: Optional[str] = Field(
@@ -462,6 +471,8 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
     """
     from ...providers.claude_auth import (
         _DEAD_REFRESH_TOKENS,
+        CHAIN_ACCESS_TOKEN_MAX_S,
+        LONG_LIVED_WARN_S,
         ClaudeAuth,
         _cli_credentials_path,
         _resolve_credentials_path,
@@ -480,11 +491,16 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
         # report it as logged-out, which also makes the panel surface the
         # login action.  Whether copaw can still limp along on the CLI's
         # token decides between a warning and an outage.
-        if creds.refresh_token in _DEAD_REFRESH_TOKENS:
+        long_lived_lapsed = creds.is_long_lived and creds.needs_refresh
+        if long_lived_lapsed or creds.refresh_token in _DEAD_REFRESH_TOKENS:
             dead = (
-                "Refresh token expired — it carries a hard expiry set at "
-                "login (about four weeks) that refreshing and keepalive "
-                "cannot extend."
+                "The one-year Claude login token has expired."
+                if long_lived_lapsed
+                else (
+                    "Refresh token expired — it carries a hard expiry set "
+                    "at login (about four weeks) that refreshing and "
+                    "keepalive cannot extend."
+                )
             )
             left = cli_borrow_seconds_left(creds.credentials_path)
             if left is not None:
@@ -515,8 +531,17 @@ async def claude_oauth_login_status() -> ClaudeOAuthStatus:
                     "model calls are failing. Re-login now."
                 ),
             )
+        # A chain renews itself; a long-lived token just runs out, so warn
+        # while there is still time to log in without an outage.  Judge
+        # "long-lived" by remaining lifetime too: a console login can come
+        # back with a year-long access token *and* a refresh token.
+        left = creds.seconds_until_expiry
+        expiring = left <= LONG_LIVED_WARN_S and (
+            creds.is_long_lived or left > CHAIN_ACCESS_TOKEN_MAX_S
+        )
         return ClaudeOAuthStatus(
             logged_in=True,
+            state="expiring" if expiring else "ok",
             credentials_path=str(creds.credentials_path),
             expires_in_s=creds.seconds_until_expiry,
             scopes=list(creds.scopes),

@@ -91,10 +91,10 @@ def _patch_exchange(monkeypatch) -> list[dict[str, Any]]:
         status_code = 200
 
         def json(self) -> Any:
+            # What a setup-token-style exchange returns: no chain.
             return {
                 "access_token": "sk-ant-oat01-FROM-CONSOLE",
-                "refresh_token": "sk-ant-ort01-FROM-CONSOLE",
-                "expires_in": 28799,
+                "expires_in": 31536000,
             }
 
         def raise_for_status(self) -> None:
@@ -108,7 +108,7 @@ def _patch_exchange(monkeypatch) -> list[dict[str, Any]]:
             return False
 
         async def post(self, url, data=None, headers=None, json=None):
-            calls.append(dict(data or {}))
+            calls.append(dict(json or data or {}))
             return _Resp()
 
     monkeypatch.setattr(
@@ -143,7 +143,10 @@ class TestClaudeConsoleLogin:
 
         oauth = json.loads(creds_path.read_text())["claudeAiOauth"]
         assert oauth["accessToken"] == "sk-ant-oat01-FROM-CONSOLE"
-        assert oauth["refreshToken"] == "sk-ant-ort01-FROM-CONSOLE"
+        assert "refreshToken" not in oauth
+        creds = claude_auth.ClaudeAuth(creds_path)._creds
+        assert creds.is_long_lived is True
+        assert creds.seconds_until_expiry > 364 * 86400
 
     @pytest.mark.asyncio
     async def test_exchange_uses_the_verifier_minted_at_start(
@@ -197,6 +200,22 @@ class TestClaudeConsoleLogin:
         )
 
         assert manager.updates == []
+
+    @pytest.mark.asyncio
+    async def test_persist_without_a_lifetime_assumes_a_year_not_8h(
+        self,
+        creds_path,
+    ):
+        """With no refresh chain, an 8-hour guess would declare a working
+        token dead by tonight and push copaw into the borrow path."""
+        from qwenpaw.providers.oauth import OAuthTokenResult
+
+        await claude_flow.ClaudeOAuthFlow().persist(
+            OAuthTokenResult(access_token="sk-ant-oat01-NO-EXPIRY"),
+        )
+
+        creds = claude_auth.ClaudeAuth(creds_path)._creds
+        assert creds.seconds_until_expiry > 364 * 86400
 
     @pytest.mark.asyncio
     async def test_an_unknown_state_is_refused(self, creds_path):

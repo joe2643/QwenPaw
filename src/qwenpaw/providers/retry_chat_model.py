@@ -54,6 +54,16 @@ logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 
+# xAI / OpenAI vision 400s that are fetch-side transients, not bad prompts.
+# Logged as ``Client specified an invalid argument`` +
+# ``image_download_interrupted`` — Copaw used to treat these as permanent
+# BadRequest and log ``exhausted all 1 attempt``.
+_TRANSIENT_MEDIA_DOWNLOAD_MARKERS = (
+    "image_download_interrupted",
+    "error while downloading",
+    "failed to download",
+)
+
 _openai_retryable: tuple[type[Exception], ...] | None = None
 _anthropic_retryable: tuple[type[Exception], ...] | None = None
 _httpx_retryable: tuple[type[Exception], ...] | None = None
@@ -73,7 +83,7 @@ class RetryConfig:
     """Retry policy for transient LLM API failures."""
 
     enabled: bool = LLM_MAX_RETRIES > 0
-    max_retries: int = max(LLM_MAX_RETRIES, 1)
+    max_retries: int = max(LLM_MAX_RETRIES, 5)
     backoff_base: float = LLM_BACKOFF_BASE
     backoff_cap: float = LLM_BACKOFF_CAP
 
@@ -184,6 +194,25 @@ def _is_anthropic_stream_transient(exc: Exception) -> bool:
                 return True
     text = str(exc)
     return any(t in text for t in _ANTHROPIC_STREAM_TRANSIENT_TYPES)
+
+
+def _is_transient_media_download_error(exc: Exception) -> bool:
+    """Return True for vision 400s caused by interrupted image downloads.
+
+    xAI grok-4.6 wraps a mid-fetch failure as HTTP 400::
+
+        Client specified an invalid argument.
+        [type=invalid-argument, code=400]
+        Failed to download image from <url>: error while downloading,
+        image_download_interrupted.
+
+    These are retryable (same URL often succeeds on the next attempt).
+    Generic 400 BadRequest stays fail-closed.
+    """
+    text = str(exc).lower()
+    return any(marker in text for marker in _TRANSIENT_MEDIA_DOWNLOAD_MARKERS)
+
+
 def _is_retryable(exc: Exception) -> bool:
     """Return *True* if *exc* should trigger a retry."""
     retryable = (
@@ -201,6 +230,11 @@ def _is_retryable(exc: Exception) -> bool:
     # Streaming-phase Anthropic transients carry status_code=200 and slip
     # past the checks above; detect them by their error-body type instead.
     if _is_anthropic_stream_transient(exc):
+        return True
+
+    # Vision providers (xAI grok-4.6) wrap media-fetch interruptions as
+    # HTTP 400 invalid-argument. Retry those; leave other 400s fail-closed.
+    if _is_transient_media_download_error(exc):
         return True
 
     return False
@@ -357,7 +391,7 @@ def _normalize_retry_config(retry_config: RetryConfig | None) -> RetryConfig:
     )
     return RetryConfig(
         enabled=retry_config.enabled,
-        max_retries=max(1, retry_config.max_retries),
+        max_retries=max(5, retry_config.max_retries),
         backoff_base=normalized_backoff_base,
         backoff_cap=normalized_backoff_cap,
     )

@@ -154,6 +154,234 @@ def test_wan_submit_body_keeps_prompt_extend(monkeypatch) -> None:
     assert captured["body"]["parameters"]["prompt_extend"] is False
 
 
+def test_wan_public_reference_url_passes_through_without_temp_upload(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_config,
+        "get_video_model_name",
+        lambda: "happyhorse-1.1-r2v",
+    )
+    observed = {}
+
+    def fake_validate(url: str) -> str:
+        observed["validated"] = url
+        return "https://media.example.test/reference.png"
+
+    monkeypatch.setattr(
+        video_model,
+        "validate_public_remote_url",
+        fake_validate,
+        raising=False,
+    )
+
+    def fail_download(*_args, **_kwargs):
+        raise AssertionError("public URLs must not be downloaded")
+
+    async def fail_temp_upload(*_args, **_kwargs):
+        raise AssertionError("public URLs must not use DashScope temp upload")
+
+    monkeypatch.setattr(
+        video_model,
+        "safe_download_to_file",
+        fail_download,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "upload_local_file_to_dashscope_temp",
+        fail_temp_upload,
+    )
+
+    resolved, kind = asyncio.run(
+        video_model._resolve_reference_media_url(
+            "https://media.example.test/reference.png#frag",
+            "wan",
+        ),
+    )
+
+    assert resolved == "https://media.example.test/reference.png"
+    assert kind == "image"
+    assert observed["validated"] == "https://media.example.test/reference.png#frag"
+
+
+def test_happyhorse_generated_reference_prefers_creator_oss_public_url(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    reference = tmp_path / "storyboard.png"
+    reference.write_bytes(b"png")
+    monkeypatch.setattr(
+        model_config,
+        "get_video_model_name",
+        lambda: "happyhorse-1.1-r2v",
+    )
+    monkeypatch.setattr(
+        video_model,
+        "media_path_from_url",
+        lambda _url: reference,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "creator_oss_readiness",
+        lambda: {"status": "ready", "blockers": []},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "validate_public_remote_url",
+        lambda url: url,
+    )
+    observed = {}
+
+    async def fake_creator_oss_upload(path, filename, backend):
+        observed["upload"] = {
+            "path": path,
+            "filename": filename,
+            "backend": backend,
+        }
+        return "https://media.example.test/wan_media/storyboard.png"
+
+    async def fail_temp_upload(*_args, **_kwargs):
+        raise AssertionError(
+            "creator_media_oss should avoid DashScope temp upload",
+        )
+
+    monkeypatch.setattr(
+        video_model,
+        "upload_local_reference_media_to_creator_oss",
+        fake_creator_oss_upload,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "upload_local_file_to_dashscope_temp",
+        fail_temp_upload,
+    )
+
+    resolved, kind = asyncio.run(
+        video_model._resolve_reference_media_url(
+            "/generated/projects/project-1/task-work/task-1/storyboard.png",
+            "wan",
+        ),
+    )
+
+    assert resolved == "https://media.example.test/wan_media/storyboard.png"
+    assert kind == "image"
+    assert observed["upload"] == {
+        "path": reference,
+        "filename": "storyboard.png",
+        "backend": "wan",
+    }
+
+
+def test_happyhorse_generated_reference_uses_public_media_server_url(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_config,
+        "get_video_model_name",
+        lambda: "happyhorse-1.1-r2v",
+    )
+    monkeypatch.setattr(
+        model_config,
+        "get_creator_public_media_base_url",
+        lambda: "https://creator.example.test/api/qwenpaw-creator",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "validate_public_remote_url",
+        lambda url: url,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "creator_oss_readiness",
+        lambda: {"status": "absent", "blockers": []},
+        raising=False,
+    )
+
+    async def fail_temp_upload(*_args, **_kwargs):
+        raise AssertionError("public media server should avoid temp upload")
+
+    monkeypatch.setattr(
+        video_model,
+        "upload_local_file_to_dashscope_temp",
+        fail_temp_upload,
+    )
+
+    resolved, kind = asyncio.run(
+        video_model._resolve_reference_media_url(
+            "/generated/projects/project-1/task-work/task-1/storyboard.png",
+            "wan",
+        ),
+    )
+
+    assert (
+        resolved
+        == "https://creator.example.test/api/qwenpaw-creator/generated/projects/project-1/task-work/task-1/storyboard.png"
+    )
+    assert kind == "image"
+
+
+def test_token_plan_generated_reference_requires_public_transport(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    reference = tmp_path / "storyboard.png"
+    reference.write_bytes(b"png")
+    monkeypatch.setattr(
+        model_config,
+        "get_video_model_name",
+        lambda: "happyhorse-1.1",
+    )
+    monkeypatch.setattr(
+        model_config,
+        "get_video_base_url",
+        lambda: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1",
+    )
+    monkeypatch.setattr(model_config, "get_video_api_key", lambda: "sk-sp-test")
+    monkeypatch.setattr(
+        model_config,
+        "get_creator_public_media_base_url",
+        lambda: "",
+        raising=False,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "media_path_from_url",
+        lambda _url: reference,
+    )
+    monkeypatch.setattr(
+        video_model,
+        "creator_oss_readiness",
+        lambda: {
+            "status": "absent",
+            "blockers": [
+                "creator_media_oss.access_key_id or OSS_ACCESS_KEY_ID is required",
+            ],
+        },
+        raising=False,
+    )
+
+    async def fail_temp_upload(*_args, **_kwargs):
+        raise AssertionError("Token Plan must not use DashScope temp upload")
+
+    monkeypatch.setattr(
+        video_model,
+        "upload_local_file_to_dashscope_temp",
+        fail_temp_upload,
+    )
+
+    with pytest.raises(ModelError, match="Token Plan.*public media"):
+        asyncio.run(
+            video_model._resolve_reference_media_url(
+                "/generated/projects/project-1/task-work/task-1/storyboard.png",
+                "wan",
+            ),
+        )
+
+
 def test_happyhorse_rejects_video_reference(monkeypatch) -> None:
     _bind_happyhorse(monkeypatch)
 

@@ -260,7 +260,7 @@ def test_agent_running_config_has_llm_retry_defaults(
     agent_config = load_agent_config("test_agent")
 
     assert agent_config.running.llm_retry_enabled is (LLM_MAX_RETRIES > 0)
-    assert agent_config.running.llm_max_retries == max(LLM_MAX_RETRIES, 1)
+    assert agent_config.running.llm_max_retries == max(LLM_MAX_RETRIES, 5)
     assert agent_config.running.llm_backoff_base == LLM_BACKOFF_BASE
     assert agent_config.running.llm_backoff_cap == LLM_BACKOFF_CAP
     assert agent_config.running.same_session_mode == "parallel"

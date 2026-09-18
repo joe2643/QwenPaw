@@ -767,13 +767,29 @@ def request_tool_configs() -> dict[str, dict[str, Any]]:
             )
         if section == "image" and "dashscope" in item.protocol.casefold():
             tool_config["_image_backend"] = "DASHSCOPE"
+        if section == "image":
+            from models.image.codex_image2_provider import (
+                is_codex_image2_protocol,
+            )
+            from models.image.grok_imagine_provider import (
+                is_grok_imagine_protocol,
+            )
+
+            if is_codex_image2_protocol(item.protocol):
+                tool_config["_image_backend"] = "CODEX_IMAGE2"
+            elif is_grok_imagine_protocol(item.protocol):
+                tool_config["_image_backend"] = "GROK_IMAGINE"
         if section == "image" and item.translate_model:
             tool_config["translate_model"] = item.translate_model
         if section == "video":
+            protocol_lower = item.protocol.casefold()
             tool_config["_video_backend"] = (
                 "seedance2"
-                if "volcano" in item.protocol.casefold()
+                if "volcano" in protocol_lower
                 or "火山" in item.protocol
+                else "grok_imagine"
+                if "grok" in protocol_lower
+                and ("imagine" in protocol_lower or "xai" in protocol_lower)
                 else "wan"
             )
         configs[tool_name] = tool_config
@@ -1420,6 +1436,8 @@ async def patch_model_config_section(
 def _dashscope_policy_probe(
     body: ModelConnectionTestRequest,
     headers: dict[str, str],
+    *,
+    model_name: str | None = None,
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
     """Zero-cost DashScope probe via the model-bound upload-policy API.
 
@@ -1432,8 +1450,25 @@ def _dashscope_policy_probe(
     return (
         f"{parsed.scheme}://{parsed.netloc}/api/v1/uploads",
         headers,
-        {"_get_probe": True, "action": "getPolicy", "model": body.model_name},
+        {
+            "_get_probe": True,
+            "action": "getPolicy",
+            "model": model_name or body.model_name,
+        },
     )
+
+
+def _dashscope_video_probe_model_name(model_name: str) -> str:
+    """Return a concrete DashScope video model for zero-cost policy probes."""
+    from models.video_capabilities import (
+        effective_video_model_name,
+        video_backend_key,
+    )
+
+    backend_key = video_backend_key(model_name)
+    if backend_key == "happyhorse":
+        return effective_video_model_name(model_name, "t2v", backend_key)
+    return model_name
 
 
 def _openai_model_probe(
@@ -1446,6 +1481,59 @@ def _openai_model_probe(
         f"{base}/models/{body.model_name}",
         headers,
         {"_get_probe": True},
+    )
+
+
+def _is_token_plan_media_probe(body: ModelConnectionTestRequest) -> bool:
+    if body.type not in {"image", "video"}:
+        return False
+    host = (urlparse(body.base_url).hostname or "").casefold()
+    return host.startswith("token-plan.") and host.endswith(".maas.aliyuncs.com")
+
+
+def _token_plan_model_listing_probe(
+    body: ModelConnectionTestRequest,
+    headers: dict[str, str],
+) -> tuple[str, dict[str, str], dict[str, Any]]:
+    """Read-only Token Plan credential probe.
+
+    QwenCloud media generation documents direct ``/api/v1/services/aigc/...``
+    task submission. Its Token Plan host does not expose DashScope's
+    ``/api/v1/uploads`` policy endpoint, so using uploads for a non-billable
+    connection test gives a false HTTP 404.
+    """
+    parsed = urlparse(body.base_url)
+    return (
+        f"{parsed.scheme}://{parsed.netloc}/compatible-mode/v1/models",
+        headers,
+        {"_get_probe": True},
+    )
+
+
+def _is_dashscope_image_probe(body: ModelConnectionTestRequest) -> bool:
+    protocol = body.protocol.casefold()
+    base = body.base_url.casefold()
+    model_name = body.model_name.casefold()
+    host = (urlparse(body.base_url).hostname or "").casefold()
+    return (
+        "dashscope" in protocol
+        or "百炼" in body.protocol
+        or model_name.startswith("qwen-image")
+        or "multimodal-generation" in base
+        or host == "maas.aliyuncs.com"
+        or host.endswith(".maas.aliyuncs.com")
+    )
+
+
+def _is_grok_video_probe(body: ModelConnectionTestRequest) -> bool:
+    protocol = body.protocol.casefold()
+    model_name = body.model_name.casefold()
+    host = (urlparse(body.base_url).hostname or "").casefold()
+    return (
+        ("grok" in protocol and ("imagine" in protocol or "xai" in protocol))
+        or model_name.startswith("grok-imagine-video")
+        or host == "api.x.ai"
+        or host.endswith(".x.ai")
     )
 
 
@@ -1540,9 +1628,13 @@ def _probe_payload(
                 "max_tokens": 8,
             },
         )
+    if _is_token_plan_media_probe(body):
+        return _token_plan_model_listing_probe(body, headers)
     if body.type == "image":
-        if "dashscope" in body.protocol.casefold() or "百炼" in body.protocol:
+        if _is_dashscope_image_probe(body):
             return _dashscope_policy_probe(body, headers)
+        return _openai_model_probe(body, headers)
+    if body.type == "video" and _is_grok_video_probe(body):
         return _openai_model_probe(body, headers)
     if "volcano" in body.protocol.casefold() or "火山" in body.protocol:
         # Zero-cost Ark probe: the task-list API is read-only and free,
@@ -1551,6 +1643,12 @@ def _probe_payload(
             f"{base}/api/v3/contents/generations/tasks",
             headers,
             {"_get_probe": True, "page_size": 1},
+        )
+    if body.type == "video":
+        return _dashscope_policy_probe(
+            body,
+            headers,
+            model_name=_dashscope_video_probe_model_name(body.model_name),
         )
     return _dashscope_policy_probe(body, headers)
 
@@ -1581,6 +1679,24 @@ async def test_model_connection(
             "voice": body.voice or getattr(item, "voice", ""),
         },
     )
+    start = time.monotonic()
+    if selected.type == "image":
+        from models.image.codex_image2_provider import (
+            is_codex_image2_protocol,
+            probe_codex_image2_environment,
+        )
+
+        if is_codex_image2_protocol(selected.protocol):
+            ok, detail = await asyncio.to_thread(
+                probe_codex_image2_environment,
+            )
+            elapsed = round((time.monotonic() - start) * 1000)
+            return ConnectionTestResponse(
+                ok=ok,
+                ms=elapsed,
+                detail=detail if ok else None,
+                error=None if ok else detail,
+            )
     if (
         not selected.base_url
         or not selected.api_key
@@ -1591,7 +1707,6 @@ async def test_model_connection(
             ms=0,
             error="配置不完整，请检查 Base URL、API Key 和模型名称",
         )
-    start = time.monotonic()
     try:
         url, headers, payload = _probe_payload(selected)
         async with httpx.AsyncClient(timeout=30) as client:
