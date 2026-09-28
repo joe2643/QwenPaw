@@ -61,10 +61,12 @@ CLAUDE_CODE_IDENTITY = (
     "You are Claude Code, Anthropic's official CLI for Claude."
 )
 
-# A recent Claude Code CLI version string; what matters is that it
-# parses as ``claude-cli/<semver>`` — upstream uses this for rough
-# client-version bucketing, not for gating.
-CLAUDE_CLI_VERSION = "2.1.258"
+# A recent Claude Code CLI version string, sent as ``claude-cli/<semver>``.
+# Upstream DOES gate on it per model: newer models reject older clients
+# with "Claude Code X does not support this model; version Y or newer is
+# required" (claude-opus-5-5 needs >= 2.1.280).  Keep it at or near the
+# current CLI release.
+CLAUDE_CLI_VERSION = "2.1.283"
 
 # Minimum required beta flags.  ``oauth-2025-04-20`` marks the request
 # as OAuth-authed, ``claude-code-20250219`` marks it as coming from the
