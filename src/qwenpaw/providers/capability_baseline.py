@@ -80,6 +80,18 @@ _FORK_CAPABILITIES: tuple[ExpectedCapability, ...] = (
         ),
         note="MiniMax-M3 via OpenAI API accepts image + video_url",
     ),
+    # Grok 4.7 Fast is the same model as grok-4.7: text + image in.
+    ExpectedCapability(
+        provider_id="xai-oauth",
+        model_id="grok-4.7-build-fast",
+        expected_image=True,
+        expected_video=False,
+        doc_url="https://docs.x.ai/developers/grok-4-7",
+        note=(
+            "OAuth-only fast tier. Public /v1/models omits it; "
+            "chat completions accept it with the OAuth bearer."
+        ),
+    ),
 )
 
 

@@ -59,6 +59,14 @@ from qwenpaw.providers.provider import ModelInfo, Provider
         ("MiniMax-M3", 1_000_000),
         ("MiniMax-M2.7", 204_800),
         ("MiniMax-M2.7-highspeed", 204_800),
+        # Grok 4.7 must beat the grok-4 256k catch-all, including the
+        # OAuth-only fast slug.  Older fast / 4.20 ids stay put.
+        ("grok-4.7", 500_000),
+        ("grok-4.7-build-fast", 500_000),
+        ("x-ai/grok-4.7-build-fast", 500_000),
+        ("grok-4", 256_000),
+        ("grok-4-fast", 2_000_000),
+        ("grok-4.20-0309-reasoning", 256_000),
     ],
 )
 def test_known_windows(model_id: str, expected: int):

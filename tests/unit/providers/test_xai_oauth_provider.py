@@ -16,8 +16,13 @@ from typing import Any
 import pytest
 
 import qwenpaw.providers.xai_oauth_provider as xai_provider_module
+from qwenpaw.providers.provider import ModelInfo
+from qwenpaw.providers.provider_catalog import PROVIDER_XAI_OAUTH
 from qwenpaw.providers.xai_oauth_model import XaiOAuthChatModel
-from qwenpaw.providers.xai_oauth_provider import XaiOAuthProvider
+from qwenpaw.providers.xai_oauth_provider import (
+    GROK_47_FAST_MODEL_ID,
+    XaiOAuthProvider,
+)
 
 
 # ---------------------------------------------------------------- #
@@ -43,6 +48,24 @@ class _FakeAuth:
         if self._ensure_fresh_exc is not None:
             raise self._ensure_fresh_exc
         return SimpleNamespace(access_token=self._access_token)
+
+
+def test_builtin_catalogue_includes_grok_47_fast() -> None:
+    """The Grok OAuth provider offers Grok 4.7 Fast before Discover."""
+    model = next(
+        (
+            item
+            for item in PROVIDER_XAI_OAUTH.models
+            if item.id == GROK_47_FAST_MODEL_ID
+        ),
+        None,
+    )
+    assert model is not None
+    assert model.name == "Grok 4.7 Fast"
+    assert model.supports_image is True
+    assert model.supports_video is False
+    assert model.max_input_length == 500_000
+    assert PROVIDER_XAI_OAUTH.get_context_size(model.id) == 500_000
 
 
 def _make_provider() -> XaiOAuthProvider:
@@ -193,6 +216,90 @@ class TestFetchModels:
 
         assert [m.id for m in models] == ["grok-4", "grok-4-fast"]
         assert [m.name for m in models] == ["Grok 4", "Grok 4 Fast"]
+
+    async def test_keeps_grok_47_fast_when_catalogue_omits_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Public ``/v1/models`` does not list Grok 4.7 Fast.
+
+        Discovery still has to offer it: the OAuth chat endpoint
+        accepts ``grok-4.7-build-fast`` even though the catalogue
+        hides the slug.
+        """
+        auth = _FakeAuth()
+        _patch_auth(monkeypatch, auth)
+
+        class _FakeModels:
+            async def list(self, timeout: float | None = None) -> Any:
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(id="grok-4.7", name="Grok 4.7"),
+                    ],
+                )
+
+        fake_client = SimpleNamespace(models=_FakeModels())
+        provider = _make_provider()
+        provider.models = [
+            ModelInfo(
+                id=GROK_47_FAST_MODEL_ID,
+                name="Grok 4.7 Fast",
+                max_input_length=500_000,
+                supports_image=True,
+            ),
+        ]
+        monkeypatch.setattr(
+            provider,
+            "_bearer_client",
+            lambda bearer, timeout: fake_client,
+        )
+
+        models = await provider.fetch_models(timeout=5)
+
+        assert [m.id for m in models] == [
+            GROK_47_FAST_MODEL_ID,
+            "grok-4.7",
+        ]
+        fast = models[0]
+        assert fast.name == "Grok 4.7 Fast"
+        assert fast.max_input_length == 500_000
+        assert fast.supports_image is True
+
+    async def test_does_not_duplicate_grok_47_fast_when_listed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        auth = _FakeAuth()
+        _patch_auth(monkeypatch, auth)
+
+        class _FakeModels:
+            async def list(self, timeout: float | None = None) -> Any:
+                return SimpleNamespace(
+                    data=[
+                        SimpleNamespace(
+                            id=GROK_47_FAST_MODEL_ID,
+                            name="Grok 4.7 Fast",
+                        ),
+                    ],
+                )
+
+        fake_client = SimpleNamespace(models=_FakeModels())
+        provider = _make_provider()
+        provider.models = [
+            ModelInfo(
+                id=GROK_47_FAST_MODEL_ID,
+                name="Grok 4.7 Fast",
+            ),
+        ]
+        monkeypatch.setattr(
+            provider,
+            "_bearer_client",
+            lambda bearer, timeout: fake_client,
+        )
+
+        models = await provider.fetch_models(timeout=5)
+
+        assert [m.id for m in models] == [GROK_47_FAST_MODEL_ID]
 
     async def test_returns_empty_list_on_failure(
         self,

@@ -21,7 +21,7 @@ from .openai_response_provider import OpenAIResponseProvider
 from .openrouter_provider import OpenRouterProvider
 from .provider import ModelInfo, Provider
 from .provider_discovery_policy import apply_discovery_policy
-from .xai_oauth_provider import XaiOAuthProvider
+from .xai_oauth_provider import GROK_47_FAST_MODEL_ID, XaiOAuthProvider
 
 # -------------------------------------------------------
 # Built-in provider definitions and their default models.
@@ -511,8 +511,22 @@ PROVIDER_CODEX_OAUTH = OpenAIProvider(
 # Standalone ``XaiOAuthProvider`` subclass owns all OAuth-specific
 # behaviour (bearer refresh, /v1/models discovery, chat instance
 # construction) — keeps openai_provider.py free of provider-specific
-# branches.  Discovery-driven model list pattern matches codex-oauth.
-XAI_OAUTH_MODELS: List[ModelInfo] = []
+# branches.  Live ``/v1/models`` fills the rest of the picker.
+# Grok 4.7 Fast is the exception: the public catalogue does not list
+# it, and an API key cannot call it.  The OAuth bearer can, on the
+# same chat-completions endpoint as the other Grok models, so it is
+# seeded here and re-attached when discovery omits the slug.
+XAI_OAUTH_MODELS: List[ModelInfo] = [
+    ModelInfo(
+        id=GROK_47_FAST_MODEL_ID,
+        name="Grok 4.7 Fast",
+        supports_image=True,
+        supports_video=False,
+        probe_source="documentation",
+        max_input_length=500_000,
+        is_recommended=True,
+    ),
+]
 
 PROVIDER_XAI_OAUTH = XaiOAuthProvider(
     id="xai-oauth",

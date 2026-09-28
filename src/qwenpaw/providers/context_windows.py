@@ -83,6 +83,10 @@ _KNOWN_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("glm-5.2", 1_000_000),
     ("glm-4.6", 200_000),
     ("grok-4-fast", 2_000_000),
+    # Grok 4.7 (and its OAuth-only fast slug ``grok-4.7-build-fast``)
+    # is 500k.  Must stay longer than the ``grok-4`` catch-all or the
+    # fast slug inherits the old 256k window.
+    ("grok-4.7", 500_000),
     ("grok-4", 256_000),
 )
 

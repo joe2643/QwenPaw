@@ -29,6 +29,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Grok 4.7 Fast.  The public ``GET /v1/models`` catalogue omits this
+# slug (it is not sold on API keys), but OAuth chat completions on
+# ``https://api.x.ai/v1`` accept it.  Same weights as ``grok-4.7``,
+# served faster, billed at twice the token rate.  500k context,
+# text + image in, reasoning low/medium/high/xhigh (server default
+# high).  Verified with a subscription bearer on 2026-09-22.
+GROK_47_FAST_MODEL_ID = "grok-4.7-build-fast"
+_OAUTH_ONLY_MODEL_IDS = frozenset({GROK_47_FAST_MODEL_ID})
+
 
 class XaiOAuthProvider(OpenAIProvider):
     """xAI OAuth provider.
@@ -113,19 +122,43 @@ class XaiOAuthProvider(OpenAIProvider):
         """Fetch the live ``/v1/models`` catalogue using the bearer.
 
         xAI's catalogue is the source of truth for what an account can
-        reach; we surface it verbatim so a freshly-shipped ``grok-*``
-        slug appears in the UI's Discover step without a release.
-        Discovery failures return an empty list so the UI falls back
-        to any models the user previously saved as extra_models.
+        reach; we surface it so a freshly-shipped ``grok-*`` slug
+        appears in the UI's Discover step without a release.  OAuth-only
+        slugs the catalogue hides (Grok 4.7 Fast) are kept from the
+        built-in list.  Discovery failures return an empty list so the
+        UI falls back to any models the user previously saved.
         """
         try:
             auth = self._get_auth()
             creds = await auth.ensure_fresh()
             client = self._bearer_client(creds.access_token, timeout)
             payload = await client.models.list(timeout=timeout)
-            return self._normalize_models_payload(payload)
+            return self._include_oauth_only_models(
+                self._normalize_models_payload(payload),
+            )
         except Exception:  # pylint: disable=broad-exception-caught
             return []
+
+    def _include_oauth_only_models(
+        self,
+        discovered: List[ModelInfo],
+    ) -> List[ModelInfo]:
+        """Keep OAuth-only slugs that ``/v1/models`` does not list.
+
+        The configured catalogue (see ``XAI_OAUTH_MODELS``) is the
+        source of the display name and context window.  A slug the
+        live catalogue already returned is left as the API sent it.
+        """
+        seen = {model.id for model in discovered}
+        missing: List[ModelInfo] = []
+        for model in self.models:
+            if model.id not in _OAUTH_ONLY_MODEL_IDS or model.id in seen:
+                continue
+            missing.append(model.model_copy(deep=True))
+            seen.add(model.id)
+        if not missing:
+            return discovered
+        return missing + discovered
 
     async def check_model_connection(
         self,
