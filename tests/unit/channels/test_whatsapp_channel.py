@@ -967,6 +967,199 @@ class TestCheckAccess:
 
 
 # ===================================================================
+# TestAccessControlWhitelist — upstream access_control_dm/_group flags
+# checked against the workspace access_control.json whitelist.
+# ===================================================================
+
+
+def _make_acl_channel(tmp_path, whitelist, **overrides):
+    from qwenpaw.app.channels.access_control import get_access_control_store
+
+    store = get_access_control_store(tmp_path)
+    for user_id in whitelist:
+        store.add_to_whitelist("whatsapp", user_id)
+    ch = _make_channel(**overrides)
+    ch.set_workspace(MagicMock(workspace_dir=str(tmp_path)))
+    ch._enqueue = MagicMock()
+    return ch
+
+
+async def _dispatch(ch, *, sender_str, is_group, body="hello", lid_phone=""):
+    client = MagicMock()
+    client.mark_read = AsyncMock()
+    client.get_pn_from_lid = AsyncMock(
+        return_value=MagicMock(User=lid_phone) if lid_phone else None,
+    )
+    chat_str = "newgroup@g.us" if is_group else sender_str
+    await ch._dispatch_inbound_message(
+        client=client,
+        message=MagicMock(),
+        msg=MagicMock(),
+        msg_id="MSG1",
+        sender_jid=MagicMock(),
+        chat_jid=MagicMock(),
+        is_group=is_group,
+        timestamp=0,
+        sender_str=sender_str,
+        chat_str=chat_str,
+        body=body,
+        content_parts=[TextContent(type=ContentType.TEXT, text=body)],
+        media_local_paths=[],
+        info=MagicMock(),
+    )
+    return chat_str
+
+
+class TestAccessControlWhitelist:
+    async def test_dm_from_whitelisted_phone_dispatched(self, tmp_path):
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_dm=True,
+        )
+        await _dispatch(
+            ch,
+            sender_str="85200000001@s.whatsapp.net",
+            is_group=False,
+        )
+        ch._enqueue.assert_called_once()
+
+    async def test_dm_from_lid_resolving_to_whitelisted_phone_dispatched(
+        self,
+        tmp_path,
+    ):
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_dm=True,
+        )
+        await _dispatch(
+            ch,
+            sender_str="100000000000003@lid",
+            is_group=False,
+            lid_phone="85200000001",
+        )
+        ch._enqueue.assert_called_once()
+
+    async def test_dm_from_stranger_dropped_silently(self, tmp_path):
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_dm=True,
+        )
+        ch.send_content_parts = AsyncMock()
+        await _dispatch(
+            ch,
+            sender_str="85200000003@s.whatsapp.net",
+            is_group=False,
+        )
+        ch._enqueue.assert_not_called()
+        ch.send_content_parts.assert_not_awaited()
+
+    async def test_dm_open_when_access_control_dm_off(self, tmp_path):
+        ch = _make_acl_channel(tmp_path, ["+85200000001"])
+        await _dispatch(
+            ch,
+            sender_str="85200000003@s.whatsapp.net",
+            is_group=False,
+        )
+        ch._enqueue.assert_called_once()
+
+    async def test_unlisted_group_whitelisted_sender_dispatched(
+        self,
+        tmp_path,
+    ):
+        """Any group is allowed; `groups` only applies to group_policy."""
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_group=True,
+            groups=["othergroup@g.us"],
+        )
+        await _dispatch(
+            ch,
+            sender_str="85200000001@s.whatsapp.net",
+            is_group=True,
+        )
+        ch._enqueue.assert_called_once()
+
+    async def test_group_stranger_recorded_as_history_not_dispatched(
+        self,
+        tmp_path,
+    ):
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_group=True,
+        )
+        chat_str = await _dispatch(
+            ch,
+            sender_str="85200000003@s.whatsapp.net",
+            is_group=True,
+            body="@bot hi",
+        )
+        ch._enqueue.assert_not_called()
+        assert [e["body"] for e in ch._group_history[chat_str]] == ["@bot hi"]
+
+    async def test_group_stranger_slash_command_not_dispatched(
+        self,
+        tmp_path,
+    ):
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_group=True,
+            require_mention=True,
+        )
+        await _dispatch(
+            ch,
+            sender_str="85200000003@s.whatsapp.net",
+            is_group=True,
+            body="/clear",
+        )
+        ch._enqueue.assert_not_called()
+
+    async def test_base_gate_defers_to_channel_checks(self):
+        """The base gate would reply with a pending/deny message keyed
+        on the unresolved sender; WhatsApp enforces access itself."""
+        ch = _make_channel(access_control_dm=True, access_control_group=True)
+        assert ch.access_control_enabled is True
+        payload = MagicMock(
+            acl_sender_id="",
+            user_id="group:newgroup@g.us",
+            channel_meta={"is_group": True},
+        )
+        assert await ch._access_control_gate(payload) is False
+
+    def test_from_config_reads_access_control_flags(self):
+        ch = WhatsAppChannel.from_config(
+            process=MagicMock(),
+            config={
+                "enabled": True,
+                "auth_dir": tempfile.mkdtemp(),
+                "access_control_dm": True,
+                "access_control_group": True,
+            },
+        )
+        assert ch.access_control_dm is True
+        assert ch.access_control_group is True
+
+    async def test_update_config_reads_access_control_flags(self):
+        auth_dir = tempfile.mkdtemp()
+        ch = _make_channel(auth_dir=auth_dir)
+        assert await ch.update_config(
+            {
+                "enabled": True,
+                "auth_dir": auth_dir,
+                "access_control_dm": True,
+                "access_control_group": True,
+            },
+        )
+        assert ch.access_control_dm is True
+        assert ch.access_control_group is True
+
+
+# ===================================================================
 # TestGroupHistory
 # ===================================================================
 

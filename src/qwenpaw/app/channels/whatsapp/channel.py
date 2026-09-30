@@ -404,6 +404,8 @@ class WhatsAppChannel(BaseChannel):
         allow_from: Optional[list] = None,
         deny_message: str = "",
         require_mention: bool = False,
+        access_control_dm: bool = False,
+        access_control_group: bool = False,
         send_read_receipts: bool = True,
         text_chunk_limit: int = WHATSAPP_MAX_TEXT_LENGTH,
         self_chat_mode: bool = False,
@@ -421,6 +423,8 @@ class WhatsAppChannel(BaseChannel):
             allow_from=allow_from,
             deny_message=deny_message,
             require_mention=require_mention,
+            access_control_dm=access_control_dm,
+            access_control_group=access_control_group,
         )
         self.enabled = enabled
         self._workspace_dir = (
@@ -601,6 +605,8 @@ class WhatsAppChannel(BaseChannel):
             allow_from=c.get("allow_from") or [],
             deny_message=c.get("deny_message") or "",
             require_mention=c.get("require_mention", False),
+            access_control_dm=bool(c.get("access_control_dm", False)),
+            access_control_group=bool(c.get("access_control_group", False)),
             send_read_receipts=c.get("send_read_receipts", True),
             text_chunk_limit=c.get(
                 "text_chunk_limit",
@@ -701,6 +707,8 @@ class WhatsAppChannel(BaseChannel):
         self.allow_from = set(c.get("allow_from") or [])
         self.deny_message = c.get("deny_message") or ""
         self.require_mention = c.get("require_mention", False)
+        self.access_control_dm = bool(c.get("access_control_dm", False))
+        self.access_control_group = bool(c.get("access_control_group", False))
         self._apply_render_flags(c)
 
         logger.info("whatsapp: config updated in-place (neonize preserved)")
@@ -1677,6 +1685,79 @@ class WhatsAppChannel(BaseChannel):
                     return False
         return True
 
+    async def _access_control_gate(self, payload: Any) -> bool:
+        """Access control is enforced in ``_dispatch_inbound_message``.
+
+        The base gate matches the raw request sender (``group:<jid>``
+        for groups, an unresolved ``@lid`` for many users) and answers
+        with a pending/deny message; WhatsApp needs LID→phone resolution
+        and drops blocked senders silently.
+        """
+        return False
+
+    async def _is_sender_whitelisted(
+        self,
+        client,
+        sender_str: str,
+        sender_jid,
+    ) -> bool:
+        """Check the sender against the workspace ACL whitelist.
+
+        Entries may be a full JID, a LID, or a phone number with or
+        without ``+``; LID senders are resolved to their phone first.
+        """
+        user = sender_str.split("@")[0]
+        candidates = {sender_str, user}
+        if sender_str.endswith("@lid"):
+            resolved = await self._resolve_lid(client, sender_str, sender_jid)
+            if resolved.get("phone"):
+                candidates.add(resolved["phone"])
+        candidates |= {f"+{c}" for c in candidates if "@" not in c}
+        store = self._get_acl_store()
+        return any(store.is_whitelisted(self.channel, c) for c in candidates)
+
+    async def _record_group_history(
+        self,
+        client,
+        chat_str: str,
+        sender_str: str,
+        sender_jid,
+        body: str,
+        content_parts: List[Any],
+        media_local_paths: List[str],
+        timestamp: Any,
+    ) -> None:
+        """Buffer a group message that won't be dispatched, for context
+        injection when the bot is next mentioned."""
+        if not (body or content_parts):
+            return
+        # Resolve LID to phone/name for readable history
+        if sender_str.endswith("@lid"):
+            await self._resolve_lid(client, sender_str, sender_jid)
+        display = self._format_sender(sender_str)
+        # Store the raw local paths (tracked by _extract_message_content)
+        # rather than peeking at content_parts' URL attributes — those may
+        # be resolved HTTPS URLs once resolve_media_url starts doing
+        # signed-URL substitution, and os.path.isfile would silently drop
+        # them otherwise. Keep only the paths that still exist on disk
+        # right now.
+        media_paths = [
+            p for p in media_local_paths if p and os.path.isfile(p)
+        ]
+        history = self._group_history.setdefault(chat_str, [])
+        history.append(
+            {
+                "sender": display,
+                "body": body or "[media]",
+                "ts": str(timestamp),
+                "media": media_paths,
+            },
+        )
+        if len(history) > self._group_history_limit:
+            self._group_history[chat_str] = history[
+                -self._group_history_limit :
+            ]
+
     async def _on_message(self, client, message) -> None:
         try:
             # Resolve bot's own LID on first message
@@ -1877,41 +1958,48 @@ class WhatsAppChannel(BaseChannel):
             if is_group and self.require_mention and not is_slash_command:
                 if not bot_mentioned_actual:
                     # Buffer for later context injection when bot IS mentioned
-                    if body or content_parts:
-                        # Resolve LID to phone/name for readable history
-                        if sender_str.endswith("@lid"):
-                            await self._resolve_lid(
-                                client,
-                                sender_str,
-                                sender_jid,
-                            )
-                        display = self._format_sender(sender_str)
-                        # Store the raw local paths (tracked by
-                        # _extract_message_content) rather than peeking at
-                        # content_parts' URL attributes — those may be
-                        # resolved HTTPS URLs once resolve_media_url starts
-                        # doing signed-URL substitution, and os.path.isfile
-                        # would silently drop them otherwise. Keep only the
-                        # paths that still exist on disk right now.
-                        media_paths = [
-                            p
-                            for p in media_local_paths
-                            if p and os.path.isfile(p)
-                        ]
-                        history = self._group_history.setdefault(chat_str, [])
-                        history.append(
-                            {
-                                "sender": display,
-                                "body": body or "[media]",
-                                "ts": str(timestamp),
-                                "media": media_paths,
-                            },
-                        )
-                        if len(history) > self._group_history_limit:
-                            self._group_history[chat_str] = history[
-                                -self._group_history_limit :
-                            ]
+                    await self._record_group_history(
+                        client,
+                        chat_str,
+                        sender_str,
+                        sender_jid,
+                        body,
+                        content_parts,
+                        media_local_paths,
+                        timestamp,
+                    )
                     return
+
+            # Access control whitelist (access_control.json). Groups are
+            # open; only whitelisted senders trigger the agent, others are
+            # kept as context. Blocked DMs are dropped silently.
+            acl_on = (
+                self.access_control_group
+                if is_group
+                else self.access_control_dm
+            )
+            if acl_on and not await self._is_sender_whitelisted(
+                client,
+                sender_str,
+                sender_jid,
+            ):
+                if is_group:
+                    await self._record_group_history(
+                        client,
+                        chat_str,
+                        sender_str,
+                        sender_jid,
+                        body,
+                        content_parts,
+                        media_local_paths,
+                        timestamp,
+                    )
+                logger.warning(
+                    "whatsapp: access control blocked - sender=%s%s",
+                    sender_str,
+                    f" (group {chat_str[:20]})" if is_group else "",
+                )
+                return
 
             # Async DM allowlist check (needs LID resolution)
             if not is_group:
