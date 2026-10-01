@@ -231,6 +231,8 @@ class SignalChannel(BaseChannel):
         allow_from: Optional[list] = None,
         deny_message: str = "",
         require_mention: bool = False,
+        access_control_dm: bool = False,
+        access_control_group: bool = False,
         send_read_receipts: bool = True,
         show_typing: Optional[bool] = True,
         text_chunk_limit: int = SIGNAL_MAX_TEXT_LENGTH,
@@ -249,6 +251,8 @@ class SignalChannel(BaseChannel):
             allow_from=allow_from,
             deny_message=deny_message,
             require_mention=require_mention,
+            access_control_dm=access_control_dm,
+            access_control_group=access_control_group,
         )
         self.enabled = enabled
         self._account = account
@@ -423,6 +427,8 @@ class SignalChannel(BaseChannel):
             allow_from=c.get("allow_from") or [],
             deny_message=c.get("deny_message") or "",
             require_mention=c.get("require_mention", False),
+            access_control_dm=bool(c.get("access_control_dm", False)),
+            access_control_group=bool(c.get("access_control_group", False)),
             send_read_receipts=c.get("send_read_receipts", True),
             show_typing=c.get("show_typing"),
             text_chunk_limit=c.get("text_chunk_limit", SIGNAL_MAX_TEXT_LENGTH),
@@ -540,6 +546,8 @@ class SignalChannel(BaseChannel):
         self.allow_from = list(c.get("allow_from") or [])
         self.deny_message = c.get("deny_message") or ""
         self.require_mention = c.get("require_mention", False)
+        self.access_control_dm = bool(c.get("access_control_dm", False))
+        self.access_control_group = bool(c.get("access_control_group", False))
 
         logger.info(
             "signal: config patched in-place (signal-cli daemon preserved)",
@@ -739,29 +747,40 @@ class SignalChannel(BaseChannel):
                             body[:80],
                             mention_summary,
                         )
-                        if body or downloaded_media:
-                            media_paths = [m["path"] for m in downloaded_media]
-                            sender_label = self._format_sender_display(
-                                source,
-                                source_uuid,
-                            )
-                            history = self._group_history.setdefault(
-                                group_id,
-                                [],
-                            )
-                            history.append(
-                                {
-                                    "sender": sender_label,
-                                    "body": body or "[media]",
-                                    "ts": timestamp,
-                                    "media": media_paths,
-                                },
-                            )
-                            if len(history) > self._group_history_limit:
-                                self._group_history[group_id] = history[
-                                    -self._group_history_limit :
-                                ]
+                        self._record_group_history(
+                            group_id,
+                            source,
+                            source_uuid,
+                            body,
+                            downloaded_media,
+                            timestamp,
+                        )
                         return
+
+                # Access control whitelist (access_control.json).
+                # Groups listed in `groups` answer everyone; in any
+                # other group only whitelisted senders trigger the
+                # agent, others are kept as context.
+                if (
+                    self.access_control_group
+                    and group_id not in self._groups
+                    and not self._is_sender_whitelisted(source, source_uuid)
+                ):
+                    self._record_group_history(
+                        group_id,
+                        source,
+                        source_uuid,
+                        body,
+                        downloaded_media,
+                        timestamp,
+                    )
+                    logger.info(
+                        "signal: access control blocked sender %s in "
+                        "group %s",
+                        source or source_uuid,
+                        group_id[:20],
+                    )
+                    return
             else:
                 # DM: implicitly addressed to the bot.
                 bot_mentioned_actual = True
@@ -783,6 +802,15 @@ class SignalChannel(BaseChannel):
                             len(self.allow_from or []),
                         )
                         return
+                if self.access_control_dm and not self._is_sender_whitelisted(
+                    source,
+                    source_uuid,
+                ):
+                    logger.info(
+                        "signal: access control blocked DM from %s",
+                        source or source_uuid,
+                    )
+                    return
                 # Cache media now — DM passed allowlist (or none was
                 # configured).  Symmetric with the group branch.
                 if downloaded_media and timestamp:
@@ -1152,6 +1180,58 @@ class SignalChannel(BaseChannel):
         ):
             return True
         return False
+
+    async def _access_control_gate(self, payload: Any) -> bool:
+        """Access control is enforced in ``_on_notification``.
+
+        The base gate matches the request sender (``group:<id>`` for
+        groups) and answers with a pending/deny message; Signal drops
+        blocked senders silently and answers everyone in listed groups.
+        """
+        return False
+
+    def _is_sender_whitelisted(self, source: str, source_uuid: str) -> bool:
+        """Check the sender against the workspace ACL whitelist.
+
+        Entries may be a ``+`` phone number, a bare UUID or
+        ``uuid:<uuid>`` (number-privacy senders only carry the UUID).
+        """
+        candidates = [source, source_uuid]
+        if source_uuid:
+            candidates.append(f"uuid:{source_uuid}")
+        store = self._get_acl_store()
+        return any(
+            store.is_whitelisted(self.channel, c) for c in candidates if c
+        )
+
+    def _record_group_history(
+        self,
+        group_id: str,
+        source: str,
+        source_uuid: str,
+        body: str,
+        downloaded_media: List[Dict[str, str]],
+        timestamp: Any,
+    ) -> None:
+        """Buffer a group message that won't be dispatched, for context
+        injection when the bot is next mentioned."""
+        if not (body or downloaded_media):
+            return
+        media_paths = [m["path"] for m in downloaded_media]
+        sender_label = self._format_sender_display(source, source_uuid)
+        history = self._group_history.setdefault(group_id, [])
+        history.append(
+            {
+                "sender": sender_label,
+                "body": body or "[media]",
+                "ts": timestamp,
+                "media": media_paths,
+            },
+        )
+        if len(history) > self._group_history_limit:
+            self._group_history[group_id] = history[
+                -self._group_history_limit :
+            ]
 
     def _is_source_allowed(self, source: str, source_uuid: str) -> bool:
         for entry in self.allow_from:

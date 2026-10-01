@@ -2275,3 +2275,176 @@ async def test_outbound_image_then_inbound_quote_resolves_local_path(
     text = next(p.text for p in parts if hasattr(p, "text")).lower()
     assert "image:" in text
     assert "sig_dm__85298765432_" in text
+
+
+# ───────────────────── access control whitelist ──────────────────────
+# Upstream access_control_dm/_group flags checked against the workspace
+# access_control.json whitelist. Groups listed in `groups` answer
+# everyone; other groups only whitelisted senders.
+
+
+def _make_acl_channel(tmp_path, whitelist, **overrides):
+    from unittest.mock import MagicMock
+
+    from qwenpaw.app.channels.access_control import get_access_control_store
+
+    store = get_access_control_store(tmp_path)
+    for user_id in whitelist:
+        store.add_to_whitelist("signal", user_id)
+    ch = _make_channel(**overrides)
+    ch.set_workspace(MagicMock(workspace_dir=str(tmp_path)))
+    enqueue_calls: List[Any] = []
+    ch._enqueue = enqueue_calls.append
+    ch.client.connected = True
+    return ch, enqueue_calls
+
+
+def _acl_notification(number, uuid, group_id=""):
+    data: Dict[str, Any] = {"message": "hi bot"}
+    if group_id:
+        data = {
+            "message": "@+85200000001 hi bot",
+            "mentions": [{"number": "+85200000001", "start": 0, "length": 1}],
+            "groupInfo": {"groupId": group_id},
+        }
+    return {
+        "envelope": {
+            "sourceNumber": number,
+            "sourceUuid": uuid,
+            "sourceName": "Someone",
+            "timestamp": 1_700_000_000,
+            "dataMessage": data,
+        },
+    }
+
+
+_STRANGER_UUID = "ffffffff-0000-0000-0000-000000000000"
+_FRIEND_UUID = "abcd1234-0000-0000-0000-000000000000"
+
+
+async def test_acl_dm_from_whitelisted_phone_enqueued(tmp_path) -> None:
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        ["+85298765432"],
+        access_control_dm=True,
+    )
+    await ch._on_notification(
+        _acl_notification("+85298765432", _FRIEND_UUID),
+    )
+    assert len(calls) == 1
+
+
+async def test_acl_dm_from_whitelisted_uuid_enqueued(tmp_path) -> None:
+    """Number-privacy senders arrive without sourceNumber."""
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        [f"uuid:{_FRIEND_UUID}"],
+        access_control_dm=True,
+    )
+    await ch._on_notification(_acl_notification(None, _FRIEND_UUID))
+    assert len(calls) == 1
+
+
+async def test_acl_dm_from_stranger_dropped_silently(tmp_path) -> None:
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        ["+85298765432"],
+        access_control_dm=True,
+    )
+    await ch._on_notification(
+        _acl_notification("+85299999999", _STRANGER_UUID),
+    )
+    assert calls == []
+    assert ch.client.sent == []
+
+
+async def test_acl_allowed_group_stranger_enqueued(tmp_path) -> None:
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        ["+85298765432"],
+        access_control_group=True,
+        require_mention=True,
+        groups=["GID=="],
+    )
+    await ch._on_notification(
+        _acl_notification("+85299999999", _STRANGER_UUID, group_id="GID=="),
+    )
+    assert len(calls) == 1
+
+
+async def test_acl_unlisted_group_whitelisted_sender_enqueued(
+    tmp_path,
+) -> None:
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        ["+85298765432"],
+        access_control_group=True,
+        require_mention=True,
+        groups=["OTHER=="],
+    )
+    await ch._on_notification(
+        _acl_notification("+85298765432", _FRIEND_UUID, group_id="GID=="),
+    )
+    assert len(calls) == 1
+
+
+async def test_acl_unlisted_group_stranger_kept_as_history(tmp_path) -> None:
+    ch, calls = _make_acl_channel(
+        tmp_path,
+        ["+85298765432"],
+        access_control_group=True,
+        require_mention=True,
+    )
+    await ch._on_notification(
+        _acl_notification("+85299999999", _STRANGER_UUID, group_id="GID=="),
+    )
+    assert calls == []
+    history = ch._group_history["GID=="]
+    assert len(history) == 1
+    assert history[0]["body"].endswith("hi bot")
+
+
+async def test_acl_base_gate_defers_to_channel_checks() -> None:
+    """The base gate would reply with a pending/deny message keyed on
+    the request sender; Signal enforces access itself."""
+    ch = _make_channel(access_control_dm=True, access_control_group=True)
+    assert ch.access_control_enabled is True
+    payload = {
+        "sender_id": "group:GID==",
+        "meta": {"is_group": True},
+    }
+    assert await ch._access_control_gate(payload) is False
+
+
+def test_acl_from_config_reads_flags() -> None:
+    async def _noop_process(_request):
+        if False:
+            yield None  # pragma: no cover
+
+    ch = SignalChannel.from_config(
+        process=_noop_process,
+        config={
+            "enabled": True,
+            "account": "+85200000001",
+            "access_control_dm": True,
+            "access_control_group": True,
+        },
+    )
+    assert ch.access_control_dm is True
+    assert ch.access_control_group is True
+
+
+async def test_acl_update_config_reads_flags() -> None:
+    ch = _make_channel()
+    ch.client.connected = True
+    assert await ch.update_config(
+        {
+            "enabled": True,
+            "account": "+85200000001",
+            "signal_cli_path": "signal-cli",
+            "access_control_dm": True,
+            "access_control_group": True,
+        },
+    )
+    assert ch.access_control_dm is True
+    assert ch.access_control_group is True

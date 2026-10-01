@@ -1970,11 +1970,12 @@ class WhatsAppChannel(BaseChannel):
                     )
                     return
 
-            # Access control whitelist (access_control.json). Groups are
-            # open; only whitelisted senders trigger the agent, others are
-            # kept as context. Blocked DMs are dropped silently.
+            # Access control whitelist (access_control.json). Groups listed
+            # in `groups` answer everyone; in any other group only
+            # whitelisted senders trigger the agent, others are kept as
+            # context. Blocked DMs are dropped silently.
             acl_on = (
-                self.access_control_group
+                self.access_control_group and chat_str not in self._groups
                 if is_group
                 else self.access_control_dm
             )

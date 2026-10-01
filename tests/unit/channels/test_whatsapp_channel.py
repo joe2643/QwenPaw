@@ -1083,6 +1083,23 @@ class TestAccessControlWhitelist:
         )
         ch._enqueue.assert_called_once()
 
+    async def test_allowed_group_stranger_dispatched(self, tmp_path):
+        """Groups listed in `groups` answer everyone who mentions the bot."""
+        ch = _make_acl_channel(
+            tmp_path,
+            ["+85200000001"],
+            access_control_group=True,
+            groups=["newgroup@g.us"],
+        )
+        await _dispatch(
+            ch,
+            sender_str="100000000000002@lid",
+            is_group=True,
+            body="@bot hi",
+            lid_phone="85200000004",
+        )
+        ch._enqueue.assert_called_once()
+
     async def test_group_stranger_recorded_as_history_not_dispatched(
         self,
         tmp_path,
