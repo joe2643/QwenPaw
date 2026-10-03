@@ -224,6 +224,21 @@ def test_model_key_delegates_to_primary() -> None:
     assert model.model_key == "claude-oauth:claude-fable-5"
 
 
+def test_formatter_delegates_to_primary() -> None:
+    """AgentScope 2.0.6+ reads ``agent.model.formatter`` while normalizing
+    incoming messages; without it every claude-fable turn raised
+    AttributeError and the channel replied "Internal error"."""
+    primary = _FakeModel()
+    primary.formatter = object()  # type: ignore[attr-defined]
+    model, _ = _wrap(primary, None)
+
+    assert model.formatter is primary.formatter
+
+    replacement = object()
+    model.formatter = replacement
+    assert primary.formatter is replacement
+
+
 # ---------------------------------------------------------------- #
 # Notice embedding                                                  #
 # ---------------------------------------------------------------- #

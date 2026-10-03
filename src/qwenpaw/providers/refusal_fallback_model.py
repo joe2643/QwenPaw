@@ -120,6 +120,21 @@ class RefusalFallbackChatModel(ChatModelBase):
         """Real model class — delegate for formatter mapping."""
         return getattr(self._inner, "inner_class", self._inner.__class__)
 
+    @property
+    def formatter(self) -> Any:
+        """Expose the primary's formatter to AgentScope.
+
+        AgentScope 2.0.6+ reads ``agent.model.formatter`` from the
+        outermost wrapper while normalizing incoming messages, so this
+        layer must stay transparent like ``RetryChatModel``.
+        """
+        return self._inner.formatter
+
+    @formatter.setter
+    def formatter(self, value: Any) -> None:
+        """Keep formatter updates synchronized with the primary."""
+        self._inner.formatter = value
+
     def _strip_notice_from_history(self, args: tuple, kwargs: dict) -> None:
         """Remove embedded notices from the outbound message payload.
 
