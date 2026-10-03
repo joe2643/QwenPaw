@@ -160,6 +160,36 @@ class TestExtractMessageContent:
         assert len(img_parts) == 1
         client.download_any.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("mimetype", "suffix"),
+        [
+            ("image/png", ".png"),
+            ("image/webp", ".webp"),
+            ("image/jpeg", ".jpg"),
+            ("", ".jpg"),
+        ],
+    )
+    async def test_image_saved_with_suffix_of_its_mimetype(
+        self,
+        mimetype,
+        suffix,
+    ):
+        """WhatsApp Web/Desktop send PNGs untouched.  Saved as ``.jpg``
+        they were served as ``image/jpeg``, and Anthropic 400s an image
+        whose declared type disagrees with its bytes."""
+        ch = _make_channel()
+        img_msg = MagicMock()
+        img_msg.caption = ""
+        img_msg.mimetype = mimetype
+        client = MagicMock()
+        client.download_any = AsyncMock()
+        msg = _make_proto_message(imageMessage=img_msg)
+
+        await ch._extract_message_content(client, msg, "id_mime")
+
+        saved = client.download_any.call_args.kwargs["path"]
+        assert saved.endswith(f"wa_img_id_mime{suffix}")
+
     async def test_audio_ptt(self):
         ch = _make_channel()
         audio = MagicMock()
@@ -474,6 +504,36 @@ class TestExtractQuoteContent:
         combined = " ".join(p.text for p in text_parts)
         assert "UNTRUSTED reply-to" in combined
         assert "image" in combined.lower()
+
+    async def test_quoted_png_downloads_with_png_suffix(self):
+        ch = _make_channel()
+        ctx = MagicMock()
+        ctx.HasField = lambda name: name == "quotedMessage"
+        ctx.participant = "sender@s.whatsapp.net"
+        ctx.stanzaId = "stanza_png"
+
+        img = MagicMock()
+        img.caption = ""
+        img.mimetype = "image/png"
+
+        quoted = MagicMock()
+        quoted.conversation = ""
+        quoted.HasField = lambda name: name == "imageMessage"
+        quoted.imageMessage = img
+        ctx.quotedMessage = quoted
+
+        etm = MagicMock()
+        etm.text = "this one"
+        etm.contextInfo = ctx
+        msg = _make_proto_message(extendedTextMessage=etm)
+
+        client = MagicMock()
+        client.download_any = AsyncMock(side_effect=Exception("no media key"))
+
+        await ch._extract_quote_content(client, msg)
+
+        saved = client.download_any.call_args.kwargs["path"]
+        assert saved.endswith("wa_quote_stanza_png.png")
 
     async def test_quote_to_static_location(self):
         # Replying to a static pin: WhatsApp embeds the locationMessage

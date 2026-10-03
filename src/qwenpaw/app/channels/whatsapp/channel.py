@@ -229,6 +229,26 @@ def _has_image_magic(path: Path) -> bool:
     )
 
 
+_IMAGE_MIMETYPE_SUFFIXES = {
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+
+
+def _image_suffix(image_message: Any) -> str:
+    """File suffix for an inbound ``imageMessage``.
+
+    WhatsApp Web/Desktop send PNGs untouched; saving them as ``.jpg``
+    gets them served as ``image/jpeg`` and rejected by providers that
+    check the bytes.  Phones recompress to JPEG, the default.
+    """
+    mimetype = getattr(image_message, "mimetype", "")
+    if not isinstance(mimetype, str):
+        return "jpg"
+    return _IMAGE_MIMETYPE_SUFFIXES.get(mimetype.lower(), "jpg")
+
+
 def _prepare_inline_image_for_whatsapp_send(
     raw_path: str,
     media_dir: Path,
@@ -1085,7 +1105,10 @@ class WhatsAppChannel(BaseChannel):
                 )
             try:
                 self._media_dir.mkdir(parents=True, exist_ok=True)
-                path = self._media_dir / f"wa_img_{msg_id}.jpg"
+                path = (
+                    self._media_dir
+                    / f"wa_img_{msg_id}.{_image_suffix(img_msg)}"
+                )
                 await client.download_any(msg, path=str(path))
                 media_local_paths.append(str(path))
                 media_url = await resolve_media_url(str(path))
@@ -1406,7 +1429,7 @@ class WhatsAppChannel(BaseChannel):
                 quote_body = caption
             img_path = _cached_quote_path(
                 {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"},
-            ) or await _try_download("jpg")
+            ) or await _try_download(_image_suffix(quoted_msg.imageMessage))
             if img_path:
                 media_types.append(f"image: {img_path}")
                 extra_parts.append(
