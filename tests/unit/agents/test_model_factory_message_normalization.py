@@ -1978,3 +1978,70 @@ async def test_openai_formatter_promotes_prepared_tool_video(
     assert video_items[0]["video_url"]["url"].startswith(
         "data:video/mp4;base64,",
     )
+
+
+def _distinct_small_pngs(count: int) -> list:
+    # Distinct sizes so Anthropic media dedup keeps every image.
+    return [
+        _base64_data_block("image/png", _png_bytes((8 + i, 8)))
+        for i in range(count)
+    ]
+
+
+async def _format_with(formatter_base, blocks: list) -> list:
+    formatter_class = model_factory._create_file_block_support_formatter(
+        formatter_base,
+    )
+    msg = Msg(name="user", role="user", content=blocks)
+    return await formatter_class().format([msg])
+
+
+def _anthropic_image_size(item: dict) -> tuple[int, int]:
+    data = base64.b64decode(item["source"]["data"])
+    with Image.open(BytesIO(data)) as image:
+        return image.size
+
+
+@pytest.mark.asyncio
+async def test_anthropic_many_image_request_caps_each_dimension(
+    monkeypatch,
+) -> None:
+    """Anthropic 400s a request with more than 20 images when any image
+    side exceeds its many-image cap — and the oversized screenshot stays
+    in history, so every later turn of the session fails too."""
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    monkeypatch.delenv("QWENPAW_MAX_IMAGE_PIXELS", raising=False)
+    wide = _base64_data_block("image/png", _png_bytes((3415, 864)))
+    blocks = _distinct_small_pngs(20) + [wide]
+
+    formatted = await _format_with(_CappingAnthropicFormatter, blocks)
+
+    images = [i for i in formatted[0]["content"] if i["type"] == "image"]
+    assert len(images) == 21
+    width, height = _anthropic_image_size(images[-1])
+    assert max(width, height) <= 2000
+    assert width / height == pytest.approx(3415 / 864, rel=0.01)
+    assert _anthropic_image_size(images[0]) == (8, 8)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_few_image_request_keeps_full_resolution(
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    monkeypatch.delenv("QWENPAW_MAX_IMAGE_PIXELS", raising=False)
+    wide = _base64_data_block("image/png", _png_bytes((3415, 864)))
+    blocks = _distinct_small_pngs(19) + [wide]
+
+    formatted = await _format_with(_CappingAnthropicFormatter, blocks)
+
+    images = [i for i in formatted[0]["content"] if i["type"] == "image"]
+    assert _anthropic_image_size(images[-1]) == (3415, 864)

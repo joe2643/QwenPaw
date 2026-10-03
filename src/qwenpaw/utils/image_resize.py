@@ -51,16 +51,33 @@ def get_max_image_pixels() -> int:
     return value
 
 
+def _exceeds_limits(
+    width: int,
+    height: int,
+    max_pixels: int,
+    max_dimension: int,
+) -> bool:
+    """Whether an image breaks either enabled (positive) limit."""
+    return (0 < max_pixels < width * height) or (
+        0 < max_dimension < max(width, height)
+    )
+
+
 def _resized_dimensions(
     width: int,
     height: int,
     max_pixels: int,
+    max_dimension: int = 0,
 ) -> tuple[int, int]:
-    """Return proportional dimensions within the configured pixel limit."""
-    scale = math.sqrt(max_pixels / (width * height))
+    """Return proportional dimensions within the enabled limits."""
+    scale = 1.0
+    if max_pixels > 0:
+        scale = min(scale, math.sqrt(max_pixels / (width * height)))
+    if max_dimension > 0:
+        scale = min(scale, max_dimension / max(width, height))
     resized_width = max(1, math.floor(width * scale))
     resized_height = max(1, math.floor(height * scale))
-    while resized_width * resized_height > max_pixels:
+    while 0 < max_pixels < resized_width * resized_height:
         if resized_width >= resized_height:
             resized_width -= 1
         else:
@@ -80,20 +97,22 @@ def _image_save_options(image: Image.Image) -> dict[str, object]:
 def resize_base64_image(
     data: str,
     max_pixels: int,
+    max_dimension: int = 0,
 ) -> tuple[str, bool]:
-    """Resize one base64 image when it exceeds ``max_pixels``.
+    """Resize one base64 image when it exceeds ``max_pixels`` or when its
+    longer side exceeds ``max_dimension`` (each disabled when ``<= 0``).
 
     Returns the encoded image and whether a resize occurred. The source data
     is never changed when resizing is disabled or unnecessary.
     """
-    if max_pixels <= 0:
+    if max_pixels <= 0 and max_dimension <= 0:
         return data, False
 
     try:
         image_bytes = base64.b64decode(data)
         with Image.open(BytesIO(image_bytes)) as image:
             width, height = image.size
-            if width * height <= max_pixels:
+            if not _exceeds_limits(width, height, max_pixels, max_dimension):
                 return data, False
             if getattr(image, "is_animated", False):
                 raise ValueError(
@@ -111,6 +130,7 @@ def resize_base64_image(
                 width,
                 height,
                 max_pixels,
+                max_dimension,
             )
             image.load()
             save_options = _image_save_options(image)

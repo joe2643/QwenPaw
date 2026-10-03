@@ -19,7 +19,16 @@ import os
 import re
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import List, Sequence, Tuple, Type, Any, Union, Optional
+from typing import (
+    Any,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+    Union,
+)
 from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
@@ -544,13 +553,9 @@ async def _prepare_media_sources(
         )
 
 
-def _resize_base64_images(items: list, max_pixels: int) -> int:
-    """Resize base64 images in a copied request message tree.
-
-    Resize failures intentionally propagate so unsupported or corrupt
-    images are never sent unchanged as an implicit fallback.
-    """
-    resized_count = 0
+def _iter_base64_image_sources(items: list) -> Iterator[Any]:
+    """Yield the source of every base64 image in a request message tree,
+    including images nested in ``tool_result`` outputs and hints."""
     for block in items:
         kind = _media_kind(block)
         source = (
@@ -561,16 +566,7 @@ def _resize_base64_images(items: list, max_pixels: int) -> int:
         source_type = _media_source_value(source, "type")
         data = _media_source_value(source, "data", "")
         if kind == "image" and source_type == "base64" and data:
-            resized_data, changed = resize_base64_image(
-                str(data),
-                max_pixels,
-            )
-            if changed:
-                if isinstance(source, dict):
-                    source["data"] = resized_data
-                else:
-                    source.data = resized_data
-                resized_count += 1
+            yield source
 
         block_type = (
             block.get("type")
@@ -591,32 +587,95 @@ def _resize_base64_images(items: list, max_pixels: int) -> int:
                 else getattr(block, "hint", None)
             )
         if isinstance(nested, list):
-            resized_count += _resize_base64_images(nested, max_pixels)
+            yield from _iter_base64_image_sources(nested)
+
+
+def _iter_request_image_sources(msgs: list) -> Iterator[Any]:
+    """Yield every base64 image source across copied request messages."""
+    for msg in msgs:
+        content = getattr(msg, "content", None)
+        if isinstance(content, list):
+            yield from _iter_base64_image_sources(content)
+
+
+def _resize_base64_images(
+    items: list,
+    max_pixels: int,
+    max_dimension: int = 0,
+) -> int:
+    """Resize base64 images in a copied request message tree.
+
+    Resize failures intentionally propagate so unsupported or corrupt
+    images are never sent unchanged as an implicit fallback.
+    """
+    resized_count = 0
+    for source in _iter_base64_image_sources(items):
+        resized_data, changed = resize_base64_image(
+            str(_media_source_value(source, "data", "")),
+            max_pixels,
+            max_dimension,
+        )
+        if changed:
+            if isinstance(source, dict):
+                source["data"] = resized_data
+            else:
+                source.data = resized_data
+            resized_count += 1
     return resized_count
 
 
-async def _resize_request_images(msgs: list) -> int:
-    """Resize oversized images in request copies when explicitly enabled."""
+# Anthropic: once a request carries more than this many images, every
+# image side must stay within a per-dimension cap (the 400 reads "exceed
+# max allowed size for many-image requests"; documented as 2000 px, some
+# models report 3000).  Smaller requests keep full resolution.
+_ANTHROPIC_MANY_IMAGE_THRESHOLD = 20
+_ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 2000
+
+
+async def _resize_request_images(
+    msgs: list,
+    *,
+    is_anthropic: bool = False,
+) -> int:
+    """Resize oversized images in request copies.
+
+    ``QWENPAW_MAX_IMAGE_PIXELS`` opts into a total-pixel cap for every
+    provider.  Anthropic requests with many images additionally get the
+    per-dimension cap: the oversized image otherwise stays in history
+    and fails every later turn of the session.
+    """
     max_pixels = get_max_image_pixels()
-    if max_pixels <= 0:
+    max_dimension = 0
+    if is_anthropic and (
+        sum(1 for _ in _iter_request_image_sources(msgs))
+        > _ANTHROPIC_MANY_IMAGE_THRESHOLD
+    ):
+        max_dimension = _ANTHROPIC_MANY_IMAGE_MAX_DIMENSION
+    if max_pixels <= 0 and max_dimension <= 0:
         return 0
     return await run_sync_io(
         _resize_base64_images_in_messages,
         msgs,
         max_pixels,
+        max_dimension,
     )
 
 
 def _resize_base64_images_in_messages(
     msgs: list,
     max_pixels: int,
+    max_dimension: int = 0,
 ) -> int:
     """Synchronously resize images across copied request messages."""
     resized_count = 0
     for msg in msgs:
         content = getattr(msg, "content", None)
         if isinstance(content, list):
-            resized_count += _resize_base64_images(content, max_pixels)
+            resized_count += _resize_base64_images(
+                content,
+                max_pixels,
+                max_dimension,
+            )
     return resized_count
 
 
@@ -2038,7 +2097,10 @@ def _create_file_block_support_formatter(
                     MAX_INLINE_MEDIA_BYTES,
                 ),
             )
-            await _resize_request_images(normalized_msgs)
+            await _resize_request_images(
+                normalized_msgs,
+                is_anthropic=is_anthropic_formatter,
+            )
 
             # Per-wire-request dedup scope — second occurrence of the
             # same media source becomes a text placeholder. Set this only
