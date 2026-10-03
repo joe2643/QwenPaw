@@ -336,15 +336,74 @@ def _encode_media_bytes(data: bytes) -> str:
     return base64.b64encode(data).decode("utf-8")
 
 
+def _image_media_type_from_magic(head: bytes) -> str | None:
+    """Return the image media type implied by *head*'s magic bytes.
+
+    ``None`` means "not recognised"; 12 bytes cover every signature.
+    """
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _sniff_image_media_type(encoded: str) -> str | None:
+    """Like ``_image_media_type_from_magic`` for base64 *encoded*.
+
+    Only the first 24 base64 chars (18 bytes) are decoded.
+    """
+    try:
+        head = base64.b64decode(encoded[:24])
+    except (ValueError, TypeError):
+        return None
+    return _image_media_type_from_magic(head)
+
+
+def _trusted_image_media_type(
+    declared: str,
+    sniffed: str | None,
+    url: str,
+) -> str:
+    """Prefer the media type the image bytes show over the declared one.
+
+    The declared type comes from a file name or a proxy header, and
+    channels save inbound images under a fixed extension (WhatsApp PNGs
+    landed as ``.jpg``).  Anthropic rejects a base64 image whose
+    media_type disagrees with its bytes, and since the block stays in
+    history the session then fails on every turn.
+    """
+    if sniffed and sniffed != declared:
+        logger.info(
+            "Image media_type %r disagrees with its bytes; sending %r for %s",
+            declared,
+            sniffed,
+            sanitize_log_value(url),
+        )
+        return sniffed
+    return declared
+
+
 def _prepared_media_type(
     reference: _MediaReference,
     url: str,
     base_formatter_class: Type[FormatterBase],
+    encoded: str,
 ) -> str:
     """Return the media type expected by the downstream formatter."""
     media_type = str(
         _media_source_value(reference.source, "media_type", "") or "",
     )
+    if reference.kind == "image":
+        return _trusted_image_media_type(
+            media_type,
+            _sniff_image_media_type(encoded),
+            url,
+        )
     if reference.kind != "audio" or issubclass(
         base_formatter_class,
         DashScopeChatFormatter,
@@ -397,6 +456,7 @@ def _replace_media_reference(
         reference,
         url,
         base_formatter_class,
+        prepared.encoded,
     )
     if isinstance(reference.block, dict):
         reference.block["source"] = {
@@ -1713,7 +1773,11 @@ async def _prefetch_anthropic_url_images(msgs: list) -> None:
                 continue
             block.source = Base64Source(
                 data=base64.b64encode(payload).decode("utf-8"),
-                media_type=block.source.media_type,
+                media_type=_trusted_image_media_type(
+                    block.source.media_type,
+                    _image_media_type_from_magic(payload[:12]),
+                    url_str,
+                ),
             )
         else:
             host = urlparse(url_str).netloc or "remote host"

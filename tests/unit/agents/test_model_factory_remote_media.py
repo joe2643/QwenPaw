@@ -175,3 +175,94 @@ def test_placeholder_texts_distinguish_local_and_remote() -> None:
 
     assert "file deleted from disk" in items[0].text
     assert "download failed" in items[1].text
+
+
+_PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+_JPEG_BYTES = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+
+def _image_block(url: str, media_type: str) -> dict:
+    return {
+        "type": "image",
+        "source": {"type": "url", "url": url, "media_type": media_type},
+    }
+
+
+async def _prepare_one(monkeypatch, body: bytes, declared: str) -> dict:
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Mirror the media proxy: it labels by the stored file name, not
+        # by the bytes, so a PNG saved as ``.jpg`` is served as JPEG.
+        return httpx.Response(
+            200,
+            content=body,
+            headers={"content-type": declared},
+        )
+
+    _install_mock_transport(monkeypatch, handler)
+    content = [_image_block("https://example.invalid/media?t=x", declared)]
+    await model_factory._prepare_media_sources(
+        [SimpleNamespace(content=content)],
+        AnthropicChatFormatter,
+        max_bytes=1024,
+    )
+    return content[0]["source"]
+
+
+async def test_mislabelled_png_is_sent_with_its_real_media_type(
+    monkeypatch,
+) -> None:
+    """Anthropic 400s a base64 image whose media_type disagrees with its
+    bytes, and the bad block then poisons every later turn of the session.
+    """
+    source = await _prepare_one(monkeypatch, _PNG_BYTES, "image/jpeg")
+
+    assert source["type"] == "base64"
+    assert source["media_type"] == "image/png"
+
+
+async def test_correctly_labelled_jpeg_keeps_its_media_type(
+    monkeypatch,
+) -> None:
+    source = await _prepare_one(monkeypatch, _JPEG_BYTES, "image/jpeg")
+
+    assert source["media_type"] == "image/jpeg"
+
+
+async def test_unrecognised_image_bytes_keep_declared_media_type(
+    monkeypatch,
+) -> None:
+    source = await _prepare_one(monkeypatch, b"not-an-image", "image/jpeg")
+
+    assert source["media_type"] == "image/jpeg"
+
+
+async def test_prefetched_own_media_png_gets_its_real_media_type(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """Own-media-server URLs are inlined from the local file before
+    ``_prepare_media_sources`` runs, so the byte check must happen there
+    too — this is the path WhatsApp images take with Claude.
+    """
+    from agentscope.message import DataBlock, URLSource
+
+    png = tmp_path / "wa_img_x.jpg"
+    png.write_bytes(_PNG_BYTES)
+    monkeypatch.setattr(
+        model_factory,
+        "_resolve_local_media_token",
+        lambda url: str(png),
+    )
+    block = DataBlock(
+        source=URLSource(
+            url="https://media.example/media?t=x",
+            media_type="image/jpeg",
+        ),
+    )
+
+    await model_factory._prefetch_anthropic_url_images(
+        [SimpleNamespace(content=[block])],
+    )
+
+    assert block.source.type == "base64"
+    assert block.source.media_type == "image/png"
