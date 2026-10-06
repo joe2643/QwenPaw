@@ -15,12 +15,14 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agentscope.message import (
+    DataBlock,
     HintBlock,
     Msg,
     TextBlock,
     ThinkingBlock,
     ToolCallBlock,
     ToolResultBlock,
+    URLSource,
 )
 from agentscope.model import ChatModelBase, ChatResponse, FinishedReason
 
@@ -2458,3 +2460,102 @@ def test_tool_input_round_trips_to_db(store: HistoryStore):
         "WHERE tool_call_id='call-9'",
     ).fetchone()
     assert row["tool_input"] == '{"pattern": "x"}'
+
+
+def _view_image_turn(n: int) -> Msg:
+    """An active turn of ``n`` view_image calls: each result is one image
+    plus a short caption, i.e. well under the 200-char text threshold."""
+    blocks = []
+    for i in range(n):
+        blocks.append(
+            ToolCallBlock(
+                type="tool_call",
+                id=f"v{i}",
+                name="view_image",
+                input=json.dumps({"image_path": f"/tmp/img_{i}.jpg"}),
+            ),
+        )
+        blocks.append(
+            ToolResultBlock(
+                type="tool_result",
+                id=f"v{i}",
+                name="view_image",
+                output=[
+                    DataBlock(
+                        type="data",
+                        source=URLSource(
+                            type="url",
+                            url=f"https://media.example/img_{i}.jpg",
+                            media_type="image/jpeg",
+                        ),
+                    ),
+                    TextBlock(type="text", text=f"Image loaded: img_{i}.jpg"),
+                ],
+            ),
+        )
+    return Msg(name="a", role="assistant", content=blocks)
+
+
+async def test_hard_limit_folds_seen_old_active_image_results(
+    store: HistoryStore,
+):
+    """Image results with short captions are foldable at the hard limit.
+
+    Regression: a worker turn with dozens of view_image calls kept every
+    image inline (captions are < 200 chars) and died with CONTEXT_UNFIT.
+    """
+    turn = _view_image_turn(8)
+    ctx = [user("look at many images"), turn]
+    mgr = make_manager(store)
+    agent = FakeAgent(ctx, tokens=[980, 900])
+    agent._split_return = (ctx, [])
+    mgr.acknowledge_model_input_tool_results({f"v{i}" for i in range(8)})
+
+    await mgr.compress(agent)
+
+    results = [b for b in turn.content if b.type == "tool_result"]
+    for block in results[:3]:
+        assert len(block.output) == 1
+        text = block.output[0].text
+        assert text.startswith("[scroll folded]")
+        assert "1 media block(s) omitted" in text
+        assert "/tmp/img_" in text
+    # The five newest results stay verbatim, image included.
+    for block in results[3:]:
+        assert block.output[0].type == "data"
+    assert mgr.last_compress["active_folded"] == 3
+
+
+async def test_hard_limit_keeps_unseen_active_image_results(
+    store: HistoryStore,
+):
+    """Negative control: unread image results are never folded."""
+    turn = _view_image_turn(8)
+    ctx = [user("look at many images"), turn]
+    mgr = make_manager(store)
+    agent = FakeAgent(ctx, tokens=980)
+    agent._split_return = (ctx, [])
+
+    with pytest.raises(ContextWindowUnfitError):
+        await mgr.compress(agent)
+
+    results = [b for b in turn.content if b.type == "tool_result"]
+    assert all(block.output[0].type == "data" for block in results)
+
+
+async def test_pressure_does_not_fold_active_image_results(
+    store: HistoryStore,
+):
+    """Negative control: below the hard limit the active turn stays whole."""
+    turn = _view_image_turn(8)
+    ctx = [user("look at many images"), turn]
+    mgr = make_manager(store)
+    agent = FakeAgent(ctx, tokens=600)
+    agent._split_return = (ctx, [])
+    mgr.acknowledge_model_input_tool_results({f"v{i}" for i in range(8)})
+
+    await mgr.compress(agent)
+
+    results = [b for b in turn.content if b.type == "tool_result"]
+    assert all(block.output[0].type == "data" for block in results)
+    assert mgr.last_compress["folded"] == 0

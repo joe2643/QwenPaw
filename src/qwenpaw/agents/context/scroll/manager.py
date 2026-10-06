@@ -56,6 +56,23 @@ logger = logging.getLogger(__name__)
 _FOLD_MARK = "[scroll folded]"
 _RECALL_FOLD_MARK = "[scroll recall folded]"
 _PRE_TRIM_MIN_CHARS = 200
+# A media block (image/video/audio/file) in a tool result is a short URL or
+# path in live memory but is expanded to native media on every request: an
+# image alone costs ~1.5k input tokens however short its caption is. Count
+# each one as this many reclaimable bytes so media-bearing results (e.g.
+# ``view_image``: one image + "Image loaded: x.jpg") are fold candidates and
+# are folded before plain text of similar size. Without this, a single long
+# tool-running turn with dozens of images could never be compacted and
+# failed with CONTEXT_UNFIT.
+_MEDIA_FOLD_SAVINGS_BYTES = 6000
+_MEDIA_BLOCK_TYPES = frozenset({"image", "video", "audio", "file"})
+_MEDIA_PATH_KEYS = (
+    "image_path",
+    "video_path",
+    "audio_path",
+    "file_path",
+    "path",
+)
 _PROTECTED_RECENT_TOOL_RESULTS = 5
 _OUTPUT_RESERVE_RATIO = 0.05
 _MAX_OUTPUT_RESERVE_TOKENS = 4096
@@ -1475,6 +1492,66 @@ class ScrollContextManager:
             )
         return results
 
+    @classmethod
+    def _tool_result_media_count(cls, block: Any) -> int:
+        """Return the number of media blocks in a tool result output."""
+        output = (
+            block.get("output")
+            if isinstance(block, dict)
+            else getattr(block, "output", None)
+        )
+        if not isinstance(output, list):
+            return 0
+        count = 0
+        for item in output:
+            item_type = cls._block_type(item)
+            if item_type in _MEDIA_BLOCK_TYPES:
+                count += 1
+                continue
+            if item_type != "data":
+                continue
+            source = (
+                item.get("source")
+                if isinstance(item, dict)
+                else getattr(item, "source", None)
+            )
+            media_type = (
+                source.get("media_type")
+                if isinstance(source, dict)
+                else getattr(source, "media_type", None)
+            ) or ""
+            if str(media_type).split("/", 1)[0] in (
+                "image",
+                "video",
+                "audio",
+                "application",
+            ):
+                count += 1
+        return count
+
+    @staticmethod
+    def _media_call_paths(agent: Any) -> dict[str, str]:
+        """Map tool_call id -> media path argument, for fold stubs."""
+        paths: dict[str, str] = {}
+        for msg in getattr(agent.state, "context", []) or []:
+            for block in getattr(msg, "content", None) or []:
+                if getattr(block, "type", None) != "tool_call":
+                    continue
+                raw = getattr(block, "input", None)
+                if isinstance(raw, str):
+                    try:
+                        raw = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                if not isinstance(raw, dict):
+                    continue
+                for key in _MEDIA_PATH_KEYS:
+                    value = raw.get(key)
+                    if isinstance(value, str) and value:
+                        paths[str(getattr(block, "id", ""))] = value
+                        break
+        return paths
+
     def _tool_result_text_chars(self, block: Any) -> int:
         """Return the number of visible text characters in a tool result."""
         output = (
@@ -1525,6 +1602,7 @@ class ScrollContextManager:
         results = self._live_tool_results(agent)
         active_messages = {id(msg) for msg in self._active_turn_tail(agent)}
         recall_inputs = self._tool_call_inputs(agent)
+        media_paths: dict[str, str] | None = None
         protected_results = {
             id(block) for _, block in results[-_PROTECTED_RECENT_TOOL_RESULTS:]
         }
@@ -1536,7 +1614,11 @@ class ScrollContextManager:
                 continue
             if self._is_folded_stub(block):
                 continue
-            if self._tool_result_text_chars(block) <= _PRE_TRIM_MIN_CHARS:
+            media_count = self._tool_result_media_count(block)
+            if (
+                not media_count
+                and self._tool_result_text_chars(block) <= _PRE_TRIM_MIN_CHARS
+            ):
                 continue
             existing_output = (
                 block.get("output")
@@ -1570,9 +1652,20 @@ class ScrollContextManager:
                 )
             else:
                 text = self._tool_result_pointer_stub(block)
+            if media_count:
+                if media_paths is None:
+                    media_paths = self._media_call_paths(agent)
+                path = media_paths.get(tool_call_id)
+                text += (
+                    f"; {media_count} media block(s) omitted"
+                    + (f" (source: {path})" if path else "")
+                    + " - reopen with the original tool if still needed"
+                )
             replacement = [TextBlock(type="text", text=text)]
-            savings = len(str(existing_output).encode("utf-8")) - len(
-                str(replacement).encode("utf-8"),
+            savings = (
+                len(str(existing_output).encode("utf-8"))
+                - len(str(replacement).encode("utf-8"))
+                + media_count * _MEDIA_FOLD_SAVINGS_BYTES
             )
             if savings <= 0:
                 continue
