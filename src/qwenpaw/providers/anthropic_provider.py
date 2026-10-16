@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import inspect
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from typing import Any, Dict, List
@@ -171,6 +173,56 @@ def _rewrite_history_tool_names_outbound(
                 prefixed = _prefix_tool_name(orig)
                 _record_tool_name_mapping(orig, prefixed)
                 new_content.append({**block, "name": prefixed})
+                changed = True
+            else:
+                new_content.append(block)
+        out.append({**msg, "content": new_content} if changed else msg)
+    return out
+
+
+_TOOL_ID_OK = re.compile(r"^[a-zA-Z0-9_-]+$")
+_TOOL_ID_BAD_CHARS = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def _anthropic_tool_id(tool_id: str) -> str:
+    """``tool_id`` in the shape the Messages API accepts
+    (``^[a-zA-Z0-9_-]+$``).
+
+    History can hold tool calls another provider made: a Cursor call id is
+    ``<uuid>-<n>`` and a newline and ``fc_<id>``, and the API rejects the
+    whole request with a 400 over it.  Other characters become ``_`` plus a
+    short hash of the original, so the mapping is the same for a call and
+    its result in every request, and two ids cannot collide.
+    """
+    if _TOOL_ID_OK.match(tool_id):
+        return tool_id
+    digest = hashlib.sha1(tool_id.encode("utf-8")).hexdigest()[:8]
+    return f"{_TOOL_ID_BAD_CHARS.sub('_', tool_id)[:55]}_{digest}"
+
+
+def _sanitize_history_tool_ids(messages: list[dict]) -> list[dict]:
+    """Rewrite history ``tool_use`` ids and the ``tool_result`` blocks that
+    answer them with :func:`_anthropic_tool_id`.  Returns a new list; does
+    not mutate input or the stored context.
+    """
+    out: list[dict] = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            out.append(msg)
+            continue
+        new_content: list = []
+        changed = False
+        for block in content:
+            field = None
+            if isinstance(block, dict):
+                if block.get("type") == "tool_use":
+                    field = "id"
+                elif block.get("type") == "tool_result":
+                    field = "tool_use_id"
+            value = block.get(field) if field else None
+            if isinstance(value, str) and not _TOOL_ID_OK.match(value):
+                new_content.append({**block, field: _anthropic_tool_id(value)})
                 changed = True
             else:
                 new_content.append(block)
@@ -1004,6 +1056,9 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             # uses one naming scheme (records into ``reverse_map`` via the
             # ContextVar set above).
             formatted_messages = _rewrite_history_tool_names_outbound(
+                formatted_messages,
+            )
+            formatted_messages = _sanitize_history_tool_ids(
                 formatted_messages,
             )
             kwargs["messages"] = formatted_messages
