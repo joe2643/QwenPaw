@@ -766,7 +766,9 @@ async def get_chat(
         "_workspace_dir",
         None,
     )
-    log_messages = _read_chat_log_messages(
+    # Off the event loop: a long-lived group's log is tens of MB of JSON.
+    log_messages = await asyncio.to_thread(
+        _read_chat_log_messages,
         workspace_dir,
         chat_spec.session_id,
         chat_spec.user_id,
@@ -847,7 +849,7 @@ def _read_chat_log_messages(
     if not workspace_dir or not session_id:
         return None
     try:
-        from ...agents.chat_log import read_log
+        from ...agents.chat_log import merge_entries, read_log
 
         from agentscope.message import Msg
 
@@ -855,33 +857,24 @@ def _read_chat_log_messages(
         if not entries:
             return None
         msgs = []
-        # The 2.0 writer re-emits an assistant Msg each time it grows
-        # (blocks are appended to the same id across ``_save_to_context``
-        # calls), so the log can hold several partial copies of one turn.
-        # Keep the LAST copy of each id but at the position of its FIRST
-        # appearance, so ordering matches the conversation.
-        pos_by_id: dict[str, int] = {}
-        for entry in entries:
-            marks = entry.get("marks") or []
-            if "hint" in [str(m).lower() for m in marks]:
-                continue
+        # A message's later lines carry only its new blocks, and older logs
+        # hold whole re-written copies; merge_entries folds both into one
+        # message per id at the position of its first line.
+        for entry in merge_entries(entries):
             data = entry.get("msg") or {}
             try:
                 if hasattr(Msg, "from_dict"):
-                    msg = Msg.from_dict(data)
+                    msgs.append(Msg.from_dict(data))
                 else:
-                    msg = Msg(
-                        name=data.get("name") or data.get("role") or "system",
-                        content=data.get("content") or [],
-                        role=data.get("role") or "system",
+                    msgs.append(
+                        Msg(
+                            name=data.get("name")
+                            or data.get("role")
+                            or "system",
+                            content=data.get("content") or [],
+                            role=data.get("role") or "system",
+                        ),
                     )
-                mid = data.get("id")
-                if mid and mid in pos_by_id:
-                    msgs[pos_by_id[mid]] = msg
-                else:
-                    if mid:
-                        pos_by_id[mid] = len(msgs)
-                    msgs.append(msg)
             except Exception:  # pylint: disable=broad-exception-caught
                 continue
         if not msgs:

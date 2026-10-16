@@ -29,7 +29,8 @@ from agentscope.model import FinishedReason
 from agentscope.state import AgentState
 from agentscope.tool import Toolkit
 
-from .chat_log import append_to_log as chat_log_append
+from .chat_log import ChatLogTracker
+from .chat_log import append_serialised as chat_log_append_serialised
 from .context.base import ContextManager
 from .skill_system import get_workspace_skills_dir
 from .utils.image_freezing import freeze_local_images_async
@@ -242,10 +243,9 @@ class QwenPawAgent(CodingModeMixin, Agent):
         # wrote zero lines.  Instead of wrapping a hot path we flush an
         # id-keyed delta of ``state.context`` at three low-frequency
         # points: incoming messages, pre-compaction, and session save.
-        # ``id -> len(content)`` so an assistant Msg that keeps growing
-        # across ``_save_to_context`` calls gets re-emitted (reader does
-        # last-wins dedup by id).
-        self._chat_logged: dict[str, int] = {}
+        # The tracker appends only the blocks of each message the log does
+        # not hold yet; readers merge them back by message id.
+        self._chat_log_tracker = ChatLogTracker()
 
     def _flush_context_to_log(self) -> None:
         """Append context messages not yet mirrored into the chat log.
@@ -263,30 +263,17 @@ class QwenPawAgent(CodingModeMixin, Agent):
             state = getattr(self, "state", None)
             if state is None:
                 return
-            logged = getattr(self, "_chat_logged", None)
-            if logged is None:
-                logged = self._chat_logged = {}
-
-            pending = []
-            for msg in list(state.context):
-                mid = getattr(msg, "id", None)
-                if not mid:
-                    continue
-                content = getattr(msg, "content", None)
-                size = len(content) if isinstance(content, (list, str)) else 0
-                if logged.get(mid) == size:
-                    continue
-                logged[mid] = size
-                pending.append(msg)
+            pending = self._log_tracker().take_pending(list(state.context))
             if not pending:
                 return
 
-            chat_log_append(
+            chat_log_append_serialised(
                 self._workspace_dir or WORKING_DIR,
                 session_id,
-                pending,
+                [data for data, _ in pending],
                 None,
                 user_id=req_ctx.get("user_id") or "",
+                parts=[part for _, part in pending],
             )
         except Exception:  # pylint: disable=broad-exception-caught
             logger.debug("chat_log: flush failed", exc_info=True)
@@ -302,17 +289,16 @@ class QwenPawAgent(CodingModeMixin, Agent):
             state = getattr(self, "state", None)
             if state is None:
                 return
-            self._chat_logged = {
-                m.id: (
-                    len(m.content)
-                    if isinstance(getattr(m, "content", None), (list, str))
-                    else 0
-                )
-                for m in state.context
-                if getattr(m, "id", None)
-            }
+            self._chat_log_tracker = ChatLogTracker()
+            self._chat_log_tracker.mark_logged(list(state.context))
         except Exception:  # pylint: disable=broad-exception-caught
             logger.debug("chat_log: mark-logged failed", exc_info=True)
+
+    def _log_tracker(self) -> ChatLogTracker:
+        tracker = getattr(self, "_chat_log_tracker", None)
+        if tracker is None:
+            tracker = self._chat_log_tracker = ChatLogTracker()
+        return tracker
 
     @staticmethod
     def _resolve_watermark_path(
@@ -396,16 +382,7 @@ class QwenPawAgent(CodingModeMixin, Agent):
                 return
 
             state.context.extend(lost)
-            logged = getattr(self, "_chat_logged", None)
-            if logged is None:
-                logged = self._chat_logged = {}
-            for m in lost:
-                mid = getattr(m, "id", None)
-                if mid:
-                    content = getattr(m, "content", None)
-                    logged[mid] = (
-                        len(content) if isinstance(content, (list, str)) else 0
-                    )
+            self._log_tracker().mark_logged(lost)
             logger.info(
                 "chat_log: reconciled %d unpersisted turn(s) for session=%s",
                 len(lost),
