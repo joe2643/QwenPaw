@@ -121,6 +121,15 @@ class RefusalFallbackChatModel(ChatModelBase):
         self._refusal: ModelRefusalException | None = None
         self._notice_shown = False
 
+    async def count_tokens(
+        self,
+        messages: list,
+        tools: list[dict] | None = None,
+    ) -> int:
+        """Count with the wrapped model, which may calibrate its estimate
+        against reported usage (``TokenRecordingModelWrapper``)."""
+        return await self._inner.count_tokens(messages, tools)
+
     @property
     def model_name(self) -> str:
         """1.x-compatible alias for ``self.model`` — the refusal-fallback

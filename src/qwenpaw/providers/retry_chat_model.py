@@ -421,6 +421,15 @@ class RetryChatModel(ChatModelBase):
         )
         self._pending_provider_cleanup_tasks: set[asyncio.Future[Any]] = set()
 
+    async def count_tokens(
+        self,
+        messages: list,
+        tools: list[dict] | None = None,
+    ) -> int:
+        """Count with the wrapped model, which may calibrate its estimate
+        against reported usage (``TokenRecordingModelWrapper``)."""
+        return await self._inner.count_tokens(messages, tools)
+
     @property
     def formatter(self) -> Any:
         """Expose the wrapped model's formatter to AgentScope."""

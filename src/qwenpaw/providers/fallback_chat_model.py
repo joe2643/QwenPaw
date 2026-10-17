@@ -65,6 +65,15 @@ class FallbackChatModel(ChatModelBase):
         self._thinking_omit_ids: set[str] = set()
         self._activate_model(primary)
 
+    async def count_tokens(
+        self,
+        messages: list,
+        tools: list[dict] | None = None,
+    ) -> int:
+        """Count with the wrapped model, which may calibrate its estimate
+        against reported usage (``TokenRecordingModelWrapper``)."""
+        return await self._models[0].count_tokens(messages, tools)
+
     @property
     def _active_model(self) -> ChatModelBase:
         """Return the model active in the current request context."""

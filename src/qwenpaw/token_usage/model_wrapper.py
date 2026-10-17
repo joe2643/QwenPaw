@@ -30,6 +30,17 @@ _CACHE_USAGE_MODEL_MODULES = (
     "agentscope.model._xai",
 )
 
+# Provider-reported prompt tokens divided by AgentScope's byte estimate,
+# learned per provider/model.  ``ChatModelBase.count_tokens`` guesses UTF-8
+# bytes / 4; on code, logs, JSON and CJK text Gemini counted 1.44x that, so
+# Scroll's 80% trigger was never reached before Gemini's 1,048,576-token
+# limit and the DM failed instead of compacting (2026-10-17).  The ratio
+# only ever scales the estimate up, and is learned only from requests big
+# enough for it to mean something.
+_TOKEN_RATIO_BY_MODEL: dict[str, float] = {}
+_TOKEN_RATIO_MIN_ESTIMATE = 20_000
+_TOKEN_RATIO_MAX = 3.0
+
 
 def _cache_usage_metrics(
     model: Any,
@@ -279,9 +290,48 @@ class TokenRecordingModelWrapper(ChatModelBase):
         if formatter is not None:
             self.formatter = formatter
         self._provider_id = provider_id
+        self._token_ratio_key = f"{provider_id}:{self.model}"
         # Auto-compaction threshold (fraction of the window) for the UI, or
         # None when compaction is disabled/unknown.
         self._compact_threshold = compact_threshold
+
+    async def count_tokens(
+        self,
+        messages: list,
+        tools: list[dict] | None = None,
+    ) -> int:
+        """The byte estimate, scaled by what this model actually reported."""
+        estimate = await super().count_tokens(messages, tools)
+        ratio = _TOKEN_RATIO_BY_MODEL.get(self._token_ratio_key, 1.0)
+        return int(estimate * ratio + 0.5)
+
+    async def _uncalibrated_estimate(
+        self,
+        messages: list,
+        tools: list[dict] | None,
+    ) -> int:
+        try:
+            return await super().count_tokens(messages, tools)
+        except Exception:  # pylint: disable=broad-except
+            return 0
+
+    def _learn_token_ratio(self, estimate: int, actual: int) -> None:
+        """Fold one request's reported prompt size into the ratio.
+
+        A higher ratio is taken at once (undercounting is what breaks a
+        request); a lower one only pulls the ratio down slowly, so a
+        single text-light request does not undo it.
+        """
+        if estimate < _TOKEN_RATIO_MIN_ESTIMATE or actual <= 0:
+            return
+        observed = min(max(actual / estimate, 1.0), _TOKEN_RATIO_MAX)
+        previous = _TOKEN_RATIO_BY_MODEL.get(self._token_ratio_key)
+        if previous is None or observed > previous:
+            _TOKEN_RATIO_BY_MODEL[self._token_ratio_key] = observed
+        else:
+            _TOKEN_RATIO_BY_MODEL[self._token_ratio_key] = (
+                0.8 * previous + 0.2 * observed
+            )
 
     @property
     def model_name(self) -> str:
@@ -305,7 +355,11 @@ class TokenRecordingModelWrapper(ChatModelBase):
         """Keep formatter updates synchronized with the wrapped model."""
         self._model.formatter = value
 
-    def _record_usage(self, usage: ChatUsage | None) -> None:
+    def _record_usage(
+        self,
+        usage: ChatUsage | None,
+        estimate: int = 0,
+    ) -> None:
         """Enqueue a usage event synchronously — never blocks the caller."""
         if usage is None:
             return
@@ -355,6 +409,10 @@ class TokenRecordingModelWrapper(ChatModelBase):
         if not cache_observed:
             cache_read = 0
             cache_write = 0
+        self._learn_token_ratio(
+            estimate,
+            cache_eligible if cache_observed else pt,
+        )
 
         event = _UsageEvent(
             provider_id=self._provider_id,
@@ -478,6 +536,7 @@ class TokenRecordingModelWrapper(ChatModelBase):
             tools,
         )
         _log_trailing_assistant_fingerprint(messages)
+        estimate = await self._uncalibrated_estimate(messages, tools)
 
         result = await self._model(
             messages=messages,
@@ -487,13 +546,14 @@ class TokenRecordingModelWrapper(ChatModelBase):
         )
 
         if isinstance(result, AsyncGenerator):
-            return self._wrap_stream(result)
-        self._record_usage(safe_attr(result, "usage"))
+            return self._wrap_stream(result, estimate)
+        self._record_usage(safe_attr(result, "usage"), estimate)
         return result
 
     async def _wrap_stream(
         self,
         stream: AsyncGenerator[ChatResponse, None],
+        estimate: int = 0,
     ) -> AsyncGenerator[ChatResponse, None]:
         last_usage: ChatUsage | None = None
         try:
@@ -504,4 +564,4 @@ class TokenRecordingModelWrapper(ChatModelBase):
                 yield chunk
         finally:
             await stream.aclose()
-            self._record_usage(last_usage)
+            self._record_usage(last_usage, estimate)
