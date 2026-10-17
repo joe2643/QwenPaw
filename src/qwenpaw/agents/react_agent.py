@@ -142,6 +142,39 @@ _REQUEST_SCOPED_MEDIA_LIMIT_SIGNALS = (
 )
 
 
+class _PrimaryOverflowGuard:
+    """Model-call middleware: a context overflow skips the fallback model.
+
+    AgentScope's ``_call_model`` tries the primary, then the configured
+    fallback, and raises only the last error.  On 2026-10-17 a WhatsApp DM
+    outgrew Gemini's window: Antigravity answered 400 (input too long), the
+    Cursor fallback answered 429, and the 429 hid the overflow, so
+    ``QwenPawAgent._call_model`` never ran its compact-and-retry and every
+    turn in that DM failed.  Once the primary has overflowed, the fallback
+    call re-raises that overflow instead; compaction is the cure, not
+    another model.
+    """
+
+    def __init__(self) -> None:
+        self.overflow: Exception | None = None
+
+    async def on_model_call(
+        self,
+        agent: Any,
+        input_kwargs: dict[str, Any],
+        next_handler: Any,
+    ) -> Any:
+        is_primary = input_kwargs.get("current_model") is agent.model
+        if self.overflow is not None and not is_primary:
+            raise self.overflow
+        try:
+            return await next_handler(**input_kwargs)
+        except Exception as exc:
+            if is_primary and QwenPawAgent._is_context_overflow_error(exc):
+                self.overflow = exc
+            raise
+
+
 def _effective_artifact_retention_days(light_context_config: Any) -> int:
     """Return the independently configured tool-result artifact lifetime."""
     return (
@@ -1075,6 +1108,8 @@ class QwenPawAgent(CodingModeMixin, Agent):
         so a second overflow propagates instead of entering a recovery loop.
         """
         self._index_tool_schemas(tools)
+        overflow_guard = self._primary_overflow_guard()
+        overflow_guard.overflow = None
         try:
             return await super()._call_model(
                 messages=messages,
@@ -1118,11 +1153,30 @@ class QwenPawAgent(CodingModeMixin, Agent):
                 before,
                 after,
             )
+            overflow_guard.overflow = None
             return await super()._call_model(
                 messages=refreshed_messages,
                 tools=refreshed_tools,
                 tool_choice=tool_choice,
             )
+
+    def _primary_overflow_guard(self) -> _PrimaryOverflowGuard:
+        """Return this agent's overflow guard, installing it on first use.
+
+        Installed first in the model-call middleware chain, so it sees each
+        model's final error.  Done lazily so agents built without running
+        ``__init__`` (tests) still get it.
+        """
+        guard = getattr(self, "_qwenpaw_overflow_guard", None)
+        if guard is None:
+            guard = _PrimaryOverflowGuard()
+            self._qwenpaw_overflow_guard = guard
+            middlewares = getattr(self, "_model_call_middlewares", None)
+            if isinstance(middlewares, list):
+                middlewares.insert(0, guard)
+            else:
+                self._model_call_middlewares = [guard]
+        return guard
 
     def _index_tool_schemas(self, tools: list[dict] | None) -> None:
         """Index ``tool name -> parameter schema`` for input coercion.
