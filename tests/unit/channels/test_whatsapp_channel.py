@@ -85,6 +85,17 @@ def _make_channel(**overrides: Any) -> WhatsAppChannel:
     return ch
 
 
+class _AioNeonizeClient:
+    """The real neonize.aioze shape: ``is_connected`` is a coroutine."""
+
+    def __init__(self, live):
+        self._live = live
+
+    @property
+    def is_connected(self):
+        return asyncio.to_thread(lambda: self._live)
+
+
 def _make_proto_message(**fields):
     """Build a lightweight mock that behaves like a protobuf WAMessage.
 
@@ -1574,6 +1585,28 @@ class TestUpdateConfigDeadClientRestart:
             },
         )
         assert result is False
+
+    @pytest.mark.asyncio
+    async def test_eof_zombie_detected_through_aioze_is_connected(self):
+        """Same zombie, with the coroutine neonize.aioze really returns."""
+        ch = _make_channel()
+        ch._connected = True
+        ch._client = _AioNeonizeClient(False)
+        result = await ch.update_config(
+            {
+                "enabled": True,
+                "auth_dir": ch._auth_dir,
+            },
+        )
+        assert result is False
+
+    def test_logged_out_clears_the_connected_flag(self):
+        """2026-10-17: a device-removed logout fires LoggedOut and no
+        DisconnectedEv, so the flag must drop here."""
+        ch = _make_channel()
+        ch._connected = True
+        ch._on_logged_out(MagicMock(OnConnect=False, Reason=0))
+        assert ch._connected is False
 
 
 # ===================================================================
@@ -3235,16 +3268,24 @@ class TestAutoReconnectKeepaliveZombie:
     the channel went silent for ~1h until a full channel restart.
     """
 
-    def test_socket_is_live_uses_client(self):
+    async def test_socket_is_live_uses_client(self):
         ch = _make_channel()
         ch._client.is_connected = True
-        assert ch._socket_is_live() is True
+        assert await ch._socket_is_live() is True
         ch._client.is_connected = False
-        assert ch._socket_is_live() is False
+        assert await ch._socket_is_live() is False
         ch._client = None
-        assert ch._socket_is_live() is False
+        assert await ch._socket_is_live() is False
 
-    def test_socket_is_live_swallows_client_errors(self):
+    async def test_socket_is_live_awaits_the_aioze_is_connected(self):
+        """neonize.aioze returns a coroutine; ``bool()`` of it is True."""
+        ch = _make_channel()
+        ch._client = _AioNeonizeClient(False)
+        assert await ch._socket_is_live() is False
+        ch._client = _AioNeonizeClient(True)
+        assert await ch._socket_is_live() is True
+
+    async def test_socket_is_live_swallows_client_errors(self):
         ch = _make_channel()
 
         class _Boom:
@@ -3253,7 +3294,7 @@ class TestAutoReconnectKeepaliveZombie:
                 raise RuntimeError("client broken")
 
         ch._client = _Boom()
-        assert ch._socket_is_live() is False
+        assert await ch._socket_is_live() is False
 
     @pytest.mark.asyncio
     async def test_reconnect_does_not_succeed_on_stale_connected_flag(self):
@@ -3321,6 +3362,27 @@ class TestAutoReconnectKeepaliveZombie:
             asyncio.sleep = original_sleep  # type: ignore
 
         assert ch._connected is True
-        assert ch._socket_is_live() is True
+        assert await ch._socket_is_live() is True
         ch._client.connect.assert_awaited()
         ch._client.disconnect.assert_awaited()
+
+
+def test_keep_go_client_on_gc_detaches_the_stop_hook():
+    """neonize>=0.5 stops the Go client named like the collected Python
+    client; every client here shares the neonize.db name, so collecting a
+    replaced client would stop the live one."""
+    import gc
+    import weakref
+
+    stopped = []
+
+    class _Client:
+        pass
+
+    client = _Client()
+    client._stop_finalizer = weakref.finalize(client, stopped.append, "stop")
+    _wa_mod.keep_go_client_on_gc(client)
+    del client
+    gc.collect()
+    assert stopped == []
+    _wa_mod.keep_go_client_on_gc(object())  # neonize<0.5: nothing to detach

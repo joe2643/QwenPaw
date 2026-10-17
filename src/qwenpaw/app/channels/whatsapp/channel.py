@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import inspect
 import logging
 from collections import deque
 import os
@@ -352,6 +353,7 @@ try:
         DisconnectedEv,
         ConnectFailureEv,
         KeepAliveTimeoutEv,
+        LoggedOutEv,
         QREv,
     )
     from neonize.utils import build_jid
@@ -363,8 +365,47 @@ except ImportError:
     logger.warning(
         "neonize not installed. WhatsApp channel unavailable. "
         "Install: pip install qwenpaw[whatsapp] "
-        "(or explicitly: pip install 'neonize>=0.4.3')",
+        "(or explicitly: pip install 'neonize>=0.5.2')",
     )
+
+
+async def client_is_connected(client) -> bool:
+    """Ask whatsmeow whether ``client``'s socket is up.
+
+    On neonize's asyncio client (``neonize.aioze``) ``is_connected``
+    returns the ``asyncio.to_thread`` coroutine of the Go call, not a
+    bool, so ``bool(client.is_connected)`` is always True and every
+    zombie check built on it took a dead socket for a live one (seen
+    2026-10-17: after a device-removed logout the Console QR flow kept
+    the dead client).  Await it.  A client too broken to answer counts
+    as dead.
+    """
+    if client is None:
+        return False
+    try:
+        state = client.is_connected
+        if inspect.isawaitable(state):
+            state = await state
+        return bool(state)
+    except Exception:
+        return False
+
+
+def keep_go_client_on_gc(client) -> None:
+    """Keep neonize>=0.5 from stopping a Go client on garbage collection.
+
+    neonize 0.5 attaches a ``weakref.finalize`` that calls the Go
+    ``Stop(uuid)`` when a Python client object is collected.  The uuid
+    is the client's name, and every client here (the live channel's,
+    its reconnect rebuilds, and the Console's QR / pair client) is
+    named by the same ``neonize.db`` path, so collecting a replaced
+    client would stop whichever client holds that name now, usually
+    the live one.  This code disconnects its clients explicitly, so
+    turn the hook off.  No-op on neonize<0.5.
+    """
+    finalizer = getattr(client, "_stop_finalizer", None)
+    if finalizer is not None:
+        finalizer.detach()
 
 
 def _jid_to_str(jid) -> str:
@@ -692,11 +733,7 @@ class WhatsAppChannel(BaseChannel):
         # on Save.
         client_alive = bool(self._connected)
         if client_alive and self._client is not None:
-            try:
-                client_alive = bool(self._client.is_connected)
-            except Exception:
-                # A client too broken to even answer is_connected is dead.
-                client_alive = False
+            client_alive = await client_is_connected(self._client)
         if not client_alive:
             logger.info(
                 "whatsapp: update_config: neonize client is dead "
@@ -760,6 +797,7 @@ class WhatsAppChannel(BaseChannel):
             DisconnectedEv,
             ConnectFailureEv,
             KeepAliveTimeoutEv,
+            LoggedOutEv,
         )
 
         @self._client.event(MessageEv)
@@ -860,6 +898,10 @@ class WhatsAppChannel(BaseChannel):
             self._connected = False
             _schedule_reconnect(15, "keepalive timeout")
 
+        @self._client.event(LoggedOutEv)
+        async def on_logged_out(client, evt):
+            self._on_logged_out(evt)
+
     async def start(self) -> None:
         if not self.enabled:
             return
@@ -869,6 +911,7 @@ class WhatsAppChannel(BaseChannel):
 
         logger.info("whatsapp: starting channel (db=%s)", db_path)
         self._client = NewAClient(name=db_path)
+        keep_go_client_on_gc(self._client)
 
         # Register event handlers BEFORE connecting
         @self._client.event(MessageEv)
@@ -986,6 +1029,10 @@ class WhatsAppChannel(BaseChannel):
             # "reconnected on attempt 1" with no "connected as phone=" log).
             self._connected = False
             _schedule_reconnect(15, "keepalive timeout")
+
+        @self._client.event(LoggedOutEv)
+        async def on_logged_out(client, evt):
+            self._on_logged_out(evt)
 
         # Start connection - connect_task must be kept running
         try:
@@ -2818,14 +2865,26 @@ class WhatsAppChannel(BaseChannel):
 
     # ── Outbound send ─────────────────────────────────────────────────
 
-    def _socket_is_live(self) -> bool:
+    async def _socket_is_live(self) -> bool:
         """Authoritative neonize socket state (not the stale flag)."""
-        if self._client is None:
-            return False
-        try:
-            return bool(self._client.is_connected)
-        except Exception:
-            return False
+        return await client_is_connected(self._client)
+
+    def _on_logged_out(self, evt) -> None:
+        """WhatsApp unlinked this device; it has to be linked again.
+
+        whatsmeow fires ``LoggedOut`` when the device is removed on the
+        phone or by the server, then deletes the device keys.  No
+        ``DisconnectedEv`` follows, so without this ``_connected`` stays
+        True on a dead socket.  No reconnect is scheduled: with the keys
+        gone it would only ask for a new QR.
+        """
+        self._connected = False
+        logger.warning(
+            "whatsapp: LOGGED OUT by WhatsApp (on_connect=%s, reason=%s) "
+            "— link the device again: Console -> WhatsApp -> Show QR",
+            getattr(evt, "OnConnect", None),
+            getattr(evt, "Reason", None),
+        )
 
     async def _auto_reconnect(self):
         """Attempt to reconnect the WhatsApp neonize client after disconnect.
@@ -2908,6 +2967,7 @@ class WhatsAppChannel(BaseChannel):
                         try:
                             db_path = str(self._auth_dir / "neonize.db")
                             self._client = NewAClient(name=db_path)
+                            keep_go_client_on_gc(self._client)
                             # Re-register every event handler on the
                             # fresh client by re-running start().  We
                             # can't just call start() (it checks
@@ -2941,9 +3001,9 @@ class WhatsAppChannel(BaseChannel):
                             )
                             return
                         await asyncio.sleep(1)
-                        if self._connected and self._socket_is_live():
+                        if self._connected and await self._socket_is_live():
                             break
-                    if self._connected and self._socket_is_live():
+                    if self._connected and await self._socket_is_live():
                         logger.info(
                             "whatsapp: reconnected on attempt %d",
                             attempt,
@@ -2954,7 +3014,7 @@ class WhatsAppChannel(BaseChannel):
                         "(_connected=%s, socket=%s)",
                         attempt,
                         self._connected,
-                        self._socket_is_live(),
+                        await self._socket_is_live(),
                     )
                 except Exception as e:
                     logger.error(
@@ -3709,7 +3769,7 @@ class WhatsAppChannel(BaseChannel):
         # ``_connected`` can stay True after a forced logout, so trust the
         # socket over the flag — that mismatch is exactly the zombie state
         # the QR/pair teardown guard exists for.
-        socket_live = self._socket_is_live()
+        socket_live = await self._socket_is_live()
         if not (self._connected and socket_live):
             return {
                 "channel": self.channel,

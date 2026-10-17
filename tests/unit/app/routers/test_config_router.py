@@ -19,6 +19,7 @@ errors.  Covers:
 # pylint: disable=protected-access,redefined-outer-name,unused-argument
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -783,6 +784,30 @@ async def test_teardown_treats_unanswerable_is_connected_as_dead():
     assert torn_down is True
     channel.stop.assert_awaited_once()
 
+
+class _AioNeonizeClient:
+    """The real neonize.aioze shape: ``is_connected`` is a coroutine."""
+
+    def __init__(self, live):
+        self._live = live
+
+    @property
+    def is_connected(self):
+        return asyncio.to_thread(lambda: self._live)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live, torn_down", [(False, True), (True, False)])
+async def test_teardown_awaits_the_aioze_is_connected(live, torn_down):
+    # 2026-10-17: ``bool(client.is_connected)`` took the unawaited
+    # coroutine for True, so a zombie after a device-removed logout was
+    # never stopped.
+    channel = _wa_channel(connected=True, is_connected=None)
+    channel._client = _AioNeonizeClient(live)
+    agent = _agent_with_wa_channel(channel)
+
+    assert await _teardown_dead_whatsapp_channel(agent) is torn_down
+    assert channel.stop.await_count == int(torn_down)
 
 # ---------------------------------------------------------------------------
 # /config/security/sandbox — GET

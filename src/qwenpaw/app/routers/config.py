@@ -1543,12 +1543,10 @@ async def _teardown_dead_whatsapp_channel(agent) -> bool:
     # ``_connected`` False and is harmless to leave running.
     if not bool(getattr(channel, "_connected", False)):
         return False
-    try:
-        live = bool(client.is_connected)
-    except Exception:
-        # Too broken to even answer is_connected — treat as dead.
-        live = False
-    if live:
+    from ..channels.whatsapp.channel import client_is_connected
+
+    # A client too broken to even answer is_connected counts as dead.
+    if await client_is_connected(client):
         return False
 
     logger.info(
@@ -1623,6 +1621,7 @@ async def start_whatsapp_pair(request: Request, phone: str = "") -> dict:
         )
 
     from ..agent_context import get_agent_for_request
+    from ..channels.whatsapp.channel import keep_go_client_on_gc
 
     agent = await get_agent_for_request(request)
     auth_dir = _get_wa_auth_dir(agent)
@@ -1662,6 +1661,7 @@ async def start_whatsapp_pair(request: Request, phone: str = "") -> dict:
     state["task"] = None
 
     client = NewAClient(name=db_path)
+    keep_go_client_on_gc(client)
     state["client"] = client
 
     @client.event(ConnectedEv)
@@ -1773,6 +1773,7 @@ async def get_whatsapp_qrcode(request: Request) -> dict:
         )
 
     from ..agent_context import get_agent_for_request
+    from ..channels.whatsapp.channel import keep_go_client_on_gc
 
     agent = await get_agent_for_request(request)
     auth_dir = _get_wa_auth_dir(agent)
@@ -1811,6 +1812,7 @@ async def get_whatsapp_qrcode(request: Request) -> dict:
     qr_result = {"image": None}
 
     client = NewAClient(name=db_path)
+    keep_go_client_on_gc(client)
     state["client"] = client
     state["status"] = "waiting_qr"
 
