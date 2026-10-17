@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Tests for ``RefusalFallbackChatModel`` and its factory gating.
 
-When a Mythos-class Claude model (claude-fable-*) ends a response with
+When a Claude model (claude-fable-*, claude-opus-5-5) ends a response with
 ``stop_reason="refusal"`` and no content, the wrapper re-issues the
-same call once on a fallback model (default ``claude-opus-4-8``).  If
+same call on a fallback model (default ``claude-opus-4-8``) and sends
+later calls straight there.  If
 the fallback also refuses or can't be built, the original exception
 propagates so the agent's refusal notice still fires.
 
@@ -28,10 +29,16 @@ from qwenpaw.exceptions import ModelRefusalException
 from qwenpaw.providers.refusal_fallback_model import RefusalFallbackChatModel
 
 NOTICE = "ℹ️ fable refused — completed by opus\n"
+TAIL = "\n\n" + NOTICE.strip()
 
 
 def _chunk(*blocks: dict) -> Any:
     return SimpleNamespace(content=list(blocks))
+
+
+def _last(*blocks: dict) -> Any:
+    """agentscope 2.0's closing chunk: the complete response."""
+    return SimpleNamespace(content=list(blocks), is_last=True)
 
 
 def _text(t: str) -> dict:
@@ -203,6 +210,20 @@ async def test_fallback_is_built_once_and_cached() -> None:
     assert fallback.calls == 2
 
 
+async def test_after_a_refusal_later_calls_skip_the_primary() -> None:
+    # The trigger sits in the context, so asking the primary again on the
+    # next step of the turn only adds a refused round trip.
+    primary = _FakeModel(raise_refusal=True)
+    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_chunk(_text("fb"))])
+    model, _ = _wrap(primary, fallback)
+
+    await _drain(await model("msg", tools=[{"name": "t"}]))
+    await _drain(await model("msg", tools=[{"name": "t"}]))
+
+    assert primary.calls == 1
+    assert fallback.calls == 2
+
+
 async def test_non_streaming_refusal_uses_fallback() -> None:
     primary = _FakeModel(streaming=False, raise_refusal=True)
     fallback = _FakeModel(
@@ -248,65 +269,86 @@ async def test_notice_embedded_on_agent_calls_with_tools() -> None:
     primary = _FakeModel(raise_refusal=True)
     fallback = _FakeModel(
         name="claude-opus-4-8",
-        chunks=[_chunk(_text("Hel")), _chunk(_text("Hello"))],
+        chunks=[
+            _chunk(_text("Hel")),
+            _chunk(_text("lo")),
+            _last(_text("Hello")),
+        ],
     )
     model, _ = _wrap(primary, fallback)
 
     out = await _drain(await model("msg", tools=[{"name": "t"}]))
 
-    # Every cumulative chunk leads with the constant notice block.
-    assert _texts(out[0]) == [NOTICE, "Hel"]
-    assert _texts(out[1]) == [NOTICE, "Hello"]
+    # 2.0 streams deltas, then the complete response. The notice goes out
+    # once as a delta after the answer and once in the complete response;
+    # it used to be added to every delta, between every few words.
+    assert [_texts(c) for c in out] == [
+        ["Hel"],
+        ["lo"],
+        [TAIL],
+        ["Hello", TAIL],
+    ]
+    assert out[2].is_last is False
 
 
 async def test_notice_not_embedded_without_tools() -> None:
     """Tool-less calls (title gen, listen CHIME/PASS) are parsed by
     code — prefixed text would corrupt them."""
     primary = _FakeModel(raise_refusal=True)
-    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_chunk(_text("PASS"))])
+    fallback = _FakeModel(
+        name="claude-opus-4-8",
+        chunks=[_last(_text("PASS"))],
+    )
     model, _ = _wrap(primary, fallback)
 
     out = await _drain(await model("msg"))
 
-    assert _texts(out[0]) == ["PASS"]
+    assert [_texts(c) for c in out] == [["PASS"]]
 
 
 async def test_notice_not_embedded_for_structured_output() -> None:
     primary = _FakeModel(raise_refusal=True)
-    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_chunk(_text("{}"))])
+    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_last(_text("{}"))])
     model, _ = _wrap(primary, fallback)
 
     out = await _drain(
         await model("msg", tools=[{"name": "t"}], structured_model=object()),
     )
 
-    assert _texts(out[0]) == ["{}"]
+    assert [_texts(c) for c in out] == [["{}"]]
 
 
 async def test_notice_not_embedded_when_disabled() -> None:
     primary = _FakeModel(raise_refusal=True)
-    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_chunk(_text("hi"))])
+    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_last(_text("hi"))])
     model, _ = _wrap(primary, fallback, notice=None)
 
     out = await _drain(await model("msg", tools=[{"name": "t"}]))
 
-    assert _texts(out[0]) == ["hi"]
+    assert [_texts(c) for c in out] == [["hi"]]
 
 
-async def test_notice_embedded_with_tool_use_only_chunks() -> None:
-    """A fallback response that's pure tool_use still gets the leading
-    text block — the notice shows up when the channel renders it."""
-    tool_use = {"type": "tool_use", "id": "tu1", "name": "t", "input": {}}
+async def test_notice_waits_for_the_answer_and_shows_once() -> None:
+    """Steps that call tools are not the answer; the notice goes under the
+    first response without tool calls, and only once per turn."""
+    tool_use = {"type": "tool_call", "id": "tu1", "name": "t", "input": {}}
     primary = _FakeModel(raise_refusal=True)
-    fallback = _FakeModel(name="claude-opus-4-8", chunks=[_chunk(tool_use)])
+    fallback = _FakeModel(
+        name="claude-opus-4-8",
+        chunks=[_last(_text("checking"), tool_use)],
+    )
     model, _ = _wrap(primary, fallback)
+    tools = [{"name": "t"}]
 
-    out = await _drain(await model("msg", tools=[{"name": "t"}]))
+    step = await _drain(await model("msg", tools=tools))
+    fallback._chunks = [_last(_text("done"))]
+    answer = await _drain(await model("msg", tools=tools))
+    fallback._chunks = [_last(_text("more"))]
+    again = await _drain(await model("msg", tools=tools))
 
-    # Notice is a pydantic TextBlock prepended ahead of the tool_use.
-    assert out[0].content[0].type == "text"
-    assert out[0].content[0].text == NOTICE
-    assert out[0].content[1] == tool_use
+    assert [_texts(c) for c in step] == [["checking"]]
+    assert [_texts(c) for c in answer] == [[TAIL], ["done", TAIL]]
+    assert [_texts(c) for c in again] == [["more"]]
 
 
 async def test_notice_embedded_non_streaming() -> None:
@@ -320,16 +362,16 @@ async def test_notice_embedded_non_streaming() -> None:
 
     out = await _drain(await model("msg", tools=[{"name": "t"}]))
 
-    assert _texts(out[0]) == [NOTICE, "answer"]
+    assert _texts(out[0]) == ["answer", TAIL]
 
 
 async def test_clean_primary_reply_never_gets_notice() -> None:
-    primary = _FakeModel(chunks=[_chunk(_text("normal"))])
+    primary = _FakeModel(chunks=[_last(_text("normal"))])
     model, _ = _wrap(primary, None)
 
     out = await _drain(await model("msg", tools=[{"name": "t"}]))
 
-    assert _texts(out[0]) == ["normal"]
+    assert [_texts(c) for c in out] == [["normal"]]
 
 
 # ---------------------------------------------------------------- #
@@ -489,7 +531,26 @@ def test_factory_defaults_to_english_notice() -> None:
     assert "safety classifier" in wrapped._notice_text
 
 
-def test_factory_skips_non_fable_models() -> None:
+def test_factory_wraps_opus_5_5() -> None:
+    # 2026-10-17: Opus 5.5 refused a WhatsApp DM turn whose history held
+    # 300K chars of recalled group chat; Opus 4.8 answered the same
+    # context, but the fallback only covered claude-fable-*.
+    primary = _FakeModel(name="claude-opus-5-5")
+    wrapped = mf._wrap_refusal_fallback(primary, "claude-oauth", None, None)
+    assert isinstance(wrapped, RefusalFallbackChatModel)
+
+
+def test_wrapper_keeps_the_primary_context_size() -> None:
+    # Compaction sizes the prompt from the outermost model; the wrapper
+    # used to report the 32K default, so a 41K-token turn failed with
+    # CONTEXT_UNFIT.
+    primary = _FakeModel(name="claude-opus-5-5")
+    primary.context_size = 1_000_000
+    wrapped = mf._wrap_refusal_fallback(primary, "claude-oauth", None, None)
+    assert wrapped.context_size == 1_000_000
+
+
+def test_factory_skips_the_fallback_model_itself() -> None:
     primary = _FakeModel(name="claude-opus-4-8")
     wrapped = mf._wrap_refusal_fallback(primary, "claude-oauth", None, None)
     assert wrapped is primary

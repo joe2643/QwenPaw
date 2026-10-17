@@ -380,10 +380,11 @@ LLM_ACQUIRE_TIMEOUT = EnvVarLoader.get_float(
     min_value=10.0,
 )
 
-# Fallback model used when a Mythos-class Claude model (claude-fable-*)
+# Fallback model used when a Claude model (claude-fable-*, claude-opus-5-5)
 # ends a response with stop_reason="refusal" and no content (streaming
-# safety classifier).  The call is retried once on the SAME provider
-# with this model id; Opus has no Mythos-class streaming classifier.
+# safety classifier).  The call, and the rest of that agent turn, runs on
+# the SAME provider with this model id; Opus 4.8 has no such streaming
+# classifier.
 # Set to an empty string to disable — the user then just sees the
 # refusal notice.
 LLM_REFUSAL_FALLBACK_MODEL = EnvVarLoader.get_str(

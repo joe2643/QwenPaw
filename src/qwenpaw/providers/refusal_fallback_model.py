@@ -1,33 +1,43 @@
 # -*- coding: utf-8 -*-
 """One-shot fallback-model retry for safety-classifier refusals.
 
-Anthropic's Mythos-class models (claude-fable-*) run a streaming safety
-classifier that can end a response with ``stop_reason="refusal"`` and
-zero content even on innocuous prompts — the trigger is usually
-something persistent in the conversation context, so retrying the same
-model is pointless.  The provider wrapper surfaces this as
-:class:`~qwenpaw.exceptions.ModelRefusalException` (see
-``anthropic_provider``).
+Anthropic's Mythos-class models (claude-fable-*) and Opus 5.5 run a
+streaming safety classifier that can end a response with
+``stop_reason="refusal"`` and zero content even on innocuous prompts —
+the trigger is usually something persistent in the conversation
+context, so retrying the same model is pointless.  The provider wrapper
+surfaces this as :class:`~qwenpaw.exceptions.ModelRefusalException`
+(see ``anthropic_provider``).
 
 :class:`RefusalFallbackChatModel` catches that exception and re-issues
-the *exact same call* once on a lazily built sibling model (same
-provider, e.g. ``claude-opus-4-8``, which has no Mythos-class streaming
-classifier).  If the fallback also refuses — or can't be built — the
-original exception propagates so the agent's notice path
-(``_build_refusal_reply``) still fires.
+the *exact same call* on a lazily built sibling model (same provider,
+e.g. ``claude-opus-4-8``, which has no such streaming classifier).
+After that first refusal every later call on this wrapper goes straight
+to the fallback: the builder makes a fresh model stack per agent turn,
+and the context only grows within a turn, so the primary would refuse
+each step again and add a wasted round trip to every one.  If the
+fallback also refuses — or can't be built — the original exception
+propagates so the agent's notice path (``_build_refusal_reply``) still
+fires.
 
 When ``notice_text`` is configured, agent-facing calls (those carrying
-``tools``) get the notice EMBEDDED into the fallback response as a
-leading text block, so the user sees "this reply came from the fallback
-model" inside the reply itself.  A separate trailing notice message was
-tried first and failed in two ways: channels running the codex-oauth
-preamble buffer treat the held reply as preamble and DROP it when the
-extra notice message arrives behind it (the notice then *replaces* the
-answer), and notices emitted mid-turn get dropped as preamble when a
-tool call follows.  Embedding rides inside the same message as the
-answer, so neither failure mode exists.  Tool-less internal calls
-(title generation, listen decisions, summarize) never get the notice —
-their outputs are parsed, not read by users.
+``tools``) get the notice EMBEDDED at the end of the fallback response
+that answers the turn (the one without tool calls), once per turn, so
+the user sees "this reply came from the fallback model" inside the
+reply itself.  A separate trailing notice message was tried first and
+failed in two ways: channels running the codex-oauth preamble buffer
+treat the held reply as preamble and DROP it when the extra notice
+message arrives behind it (the notice then *replaces* the answer), and
+notices emitted mid-turn get dropped as preamble when a tool call
+follows.  Embedding rides inside the same message as the answer, so
+neither failure mode exists.  agentscope 2.0 streams deltas and then one
+``is_last`` chunk with the complete response — the agent turns the
+deltas into channel events and saves the last chunk — so the notice is
+sent as one extra delta and also added to that last chunk.  (Adding it
+to every chunk, right for 1.x cumulative snapshots, repeated it between
+every few words.)  Tool-less internal calls (title generation, listen
+decisions, summarize) never get the notice — their outputs are parsed,
+not read by users.
 
 Wrapping order (outermost first)::
 
@@ -49,7 +59,7 @@ import logging
 from typing import Any, AsyncGenerator, Callable
 
 from agentscope.message import TextBlock
-from agentscope.model import ChatModelBase
+from agentscope.model import ChatModelBase, ChatResponse
 
 from ..exceptions import ModelRefusalException
 
@@ -94,6 +104,9 @@ class RefusalFallbackChatModel(ChatModelBase):
                 or ChatModelBase.Parameters()
             ),
             stream=primary.stream,
+            # Context compaction reads ``context_size`` off the outermost
+            # wrapper; without it every turn assumed the 32K default.
+            context_size=getattr(primary, "context_size", 32768),
         )
         # Attribute is named ``_inner`` so wrapper drill-throughs that
         # walk ``_inner``/``_model`` chains (e.g. listen_responder)
@@ -103,6 +116,10 @@ class RefusalFallbackChatModel(ChatModelBase):
         self._fallback_model_name = fallback_model_name
         self._notice_text = notice_text
         self._fallback: ChatModelBase | None = None
+        # The first refusal, once the fallback was built; later calls skip
+        # the primary (see module docstring).
+        self._refusal: ModelRefusalException | None = None
+        self._notice_shown = False
 
     @property
     def model_name(self) -> str:
@@ -223,42 +240,44 @@ class RefusalFallbackChatModel(ChatModelBase):
             tools = args[1]
         return bool(tools)
 
-    def _prefix_chunk(self, chunk: Any) -> Any:
-        """Insert the notice as the leading text block of *chunk*.
+    @property
+    def _tail(self) -> str:
+        """The notice as it follows the answer text."""
+        return "\n\n" + (self._notice_text or "").strip()
 
-        Chunks are cumulative snapshots; inserting a constant block at
-        index 0 of every snapshot keeps the sequence consistent for
-        downstream delta computation.
+    def _add_notice(self, response: Any) -> bool:
+        """Append the notice to a complete response that answers the turn.
+
+        Responses that call tools are steps, not the answer, and stay
+        untouched; after one notice the rest of the turn gets none.
+        Returns whether the notice was added.
         """
+        if self._notice_shown:
+            return False
         try:
-            content = getattr(chunk, "content", None)
-            if isinstance(content, list):
-                first = content[0] if content else None
-                first_is_dict = isinstance(first, dict)
-                first_type = (
-                    first.get("type")
-                    if first_is_dict
-                    else getattr(first, "type", None)
+            content = getattr(response, "content", None)
+            if not isinstance(content, list):
+                return False
+            for block in content:
+                btype = (
+                    block.get("type")
+                    if isinstance(block, dict)
+                    else getattr(block, "type", None)
                 )
-                first_text = (
-                    first.get("text")
-                    if first_is_dict
-                    else getattr(first, "text", None)
-                )
-                already = (
-                    first_type == "text" and first_text == self._notice_text
-                )
-                if not already:
-                    # Pydantic TextBlock (agentscope 2.0 ChatResponse.content
-                    # holds pydantic blocks; a raw dict would be inconsistent
-                    # and mis-read by attribute-based consumers).
-                    chunk.content = [
-                        TextBlock(type="text", text=self._notice_text),
-                        *content,
-                    ]
+                if btype in ("tool_call", "tool_use"):
+                    return False
+            # Pydantic TextBlock (agentscope 2.0 ChatResponse.content holds
+            # pydantic blocks; a raw dict would be mis-read by
+            # attribute-based consumers).
+            response.content = [
+                *content,
+                TextBlock(type="text", text=self._tail),
+            ]
         except Exception:  # pragma: no cover — never break the reply path
             logger.debug("refusal-fallback notice embed failed", exc_info=True)
-        return chunk
+            return False
+        self._notice_shown = True
+        return True
 
     async def _call_fallback(
         self,
@@ -285,13 +304,15 @@ class RefusalFallbackChatModel(ChatModelBase):
                 exc_info=True,
             )
             raise refusal  # pylint: disable=raise-missing-from
-        logger.warning(
-            "Model '%s' refused with no content (response_id=%s) — "
-            "retrying once on fallback model '%s'",
-            self.model_name,
-            (getattr(refusal, "details", None) or {}).get("response_id"),
-            self._fallback_model_name,
-        )
+        if self._refusal is None:
+            self._refusal = refusal
+            logger.warning(
+                "Model '%s' refused with no content (response_id=%s) — "
+                "using fallback model '%s' for the rest of this turn",
+                self.model_name,
+                (getattr(refusal, "details", None) or {}).get("response_id"),
+                self._fallback_model_name,
+            )
         try:
             return await fallback(*args, **kwargs)
         except ModelRefusalException:
@@ -310,18 +331,29 @@ class RefusalFallbackChatModel(ChatModelBase):
         # primary call — the fallback call reuses the same (already
         # cleaned) args, so both models get a notice-free context.
         self._strip_notice_from_history(args, kwargs)
+        if self._refusal is not None:
+            return await self._fallback_result(self._refusal, args, kwargs)
         try:
             result = await self._inner(*args, **kwargs)
         except ModelRefusalException as refusal:
             # Non-streaming primary call refused at request time.
-            result = await self._call_fallback(refusal, args, kwargs)
-            if isinstance(result, AsyncGenerator):
-                return self._wrap_fallback_stream(result, args, kwargs)
-            if self._embed_notice_for(args, kwargs):
-                result = self._prefix_chunk(result)
-            return result
+            return await self._fallback_result(refusal, args, kwargs)
         if isinstance(result, AsyncGenerator):
             return self._wrap_stream(result, args, kwargs)
+        return result
+
+    async def _fallback_result(
+        self,
+        refusal: ModelRefusalException,
+        args: tuple,
+        kwargs: dict,
+    ) -> Any:
+        """Run the call on the fallback, embedding the notice when due."""
+        result = await self._call_fallback(refusal, args, kwargs)
+        if isinstance(result, AsyncGenerator):
+            return self._wrap_fallback_stream(result, args, kwargs)
+        if self._embed_notice_for(args, kwargs):
+            self._add_notice(result)
         return result
 
     async def _wrap_stream(
@@ -334,9 +366,8 @@ class RefusalFallbackChatModel(ChatModelBase):
 
         The provider only raises ``ModelRefusalException`` when the
         stream produced *no* visible content, so at the moment of the
-        switch the consumer has at most seen empty/thinking chunks —
-        each streamed chunk is a cumulative snapshot, so the fallback's
-        chunks cleanly replace them.
+        switch the consumer has at most seen empty/thinking deltas, and
+        the agent saves only the fallback's ``is_last`` chunk.
         """
         try:
             async for chunk in stream:
@@ -353,7 +384,7 @@ class RefusalFallbackChatModel(ChatModelBase):
                 yield chunk
         else:
             if self._embed_notice_for(args, kwargs):
-                fb_result = self._prefix_chunk(fb_result)
+                self._add_notice(fb_result)
             yield fb_result
 
     async def _wrap_fallback_stream(
@@ -362,7 +393,13 @@ class RefusalFallbackChatModel(ChatModelBase):
         args: tuple,
         kwargs: dict,
     ) -> AsyncGenerator[Any, None]:
-        """Yield fallback chunks, embedding the notice when eligible."""
+        """Yield fallback chunks, adding the notice under the answer."""
         embed = self._embed_notice_for(args, kwargs)
         async for chunk in stream:
-            yield self._prefix_chunk(chunk) if embed else chunk
+            if embed and getattr(chunk, "is_last", False):
+                if self._add_notice(chunk):
+                    yield ChatResponse(
+                        content=[TextBlock(type="text", text=self._tail)],
+                        is_last=False,
+                    )
+            yield chunk

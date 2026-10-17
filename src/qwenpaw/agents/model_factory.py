@@ -2657,8 +2657,8 @@ def create_model_and_formatter(
         rate_limit_config=settings.rate_limit_config,
     )
 
-    # Refusal fallback belongs to the primary (claude-fable refusal →
-    # one retry on the same provider), so it wraps the primary's retry
+    # Refusal fallback belongs to the primary (Claude refusal → the turn
+    # continues on Opus 4.8, same provider), so it wraps the primary's retry
     # stack *inside* the cross-model fallback chain built below.
     wrapped_model = _wrap_refusal_fallback(
         wrapped_model,
@@ -2707,15 +2707,17 @@ def _wrap_refusal_fallback(
     rate_limit_config: Optional[RateLimitConfig],
     language: Optional[str] = None,
 ) -> ChatModelBase:
-    """Add a one-shot refusal fallback for Mythos-class Claude models.
+    """Add a refusal fallback for Claude models.
 
-    claude-fable-* models can end a response with
+    claude-fable-* and claude-opus-5-5 can end a response with
     ``stop_reason="refusal"`` and no content (streaming safety
-    classifier); the call is then retried once on the same provider
-    with ``LLM_REFUSAL_FALLBACK_MODEL``.  Other models — and a
-    fallback id equal to the primary — return the stack unchanged.
-    The fallback model is built lazily on first refusal, with its own
-    TokenRecording/Retry wrapping so usage is attributed correctly.
+    classifier); the call is then retried on the same provider with
+    ``LLM_REFUSAL_FALLBACK_MODEL``.  Every ``claude-*`` primary is
+    wrapped, since the wrapper only acts when the API really returns
+    that refusal.  Other models — and a fallback id equal to the
+    primary — return the stack unchanged.  The fallback model is built
+    lazily on first refusal, with its own TokenRecording/Retry
+    wrapping so usage is attributed correctly.
     """
     # agentscope 2.0 renamed ``model_name`` to ``model``; the outer
     # RetryChatModel only carries the 2.0 name, so read both or the gate
@@ -2728,7 +2730,7 @@ def _wrap_refusal_fallback(
     fallback_id = (LLM_REFUSAL_FALLBACK_MODEL or "").strip()
     if (
         not fallback_id
-        or not primary_name.startswith("claude-fable")
+        or not primary_name.startswith("claude-")
         or fallback_id == primary_name
     ):
         return wrapped_model
