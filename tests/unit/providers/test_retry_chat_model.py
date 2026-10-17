@@ -1766,3 +1766,62 @@ async def test_stream_rate_limit_under_cap_still_retries() -> None:
         assert stats["total_rate_limited"] == 1
     finally:
         _limiters.clear()
+
+
+async def _gateway_in_band_error_stream() -> AsyncGenerator[Any, None]:
+    """agy-rrp's role chunk, then its in-band ``api_error`` event."""
+    openai = pytest.importorskip("openai")
+    yield SimpleNamespace(content=[])
+    raise openai.APIError(
+        "Antigravity stream broke",
+        request=None,
+        body={"message": "Antigravity stream broke", "type": "api_error"},
+    )
+
+
+class _GatewayInBandErrorModel(_EmptyControlRetryModel):
+    model = "gateway-in-band-error-test"
+
+    async def __call__(
+        self,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> AsyncGenerator[Any, None]:
+        self.calls += 1
+        if self.calls == 1:
+            return _gateway_in_band_error_stream()
+        return _successful_stream()
+
+
+@pytest.mark.asyncio
+async def test_stream_retries_gateway_in_band_api_error() -> None:
+    """2026-10-17: the primary was not retried after this error, so the
+    turn went to a dead fallback model and failed."""
+    _limiters.clear()
+    try:
+        inner = _GatewayInBandErrorModel()
+        model = RetryChatModel(
+            inner,  # type: ignore[arg-type]
+            retry_config=RetryConfig(
+                enabled=True,
+                max_retries=2,
+                backoff_base=0.01,
+                backoff_cap=0.01,
+            ),
+            rate_limit_config=RateLimitConfig(
+                max_concurrent=1,
+                max_qpm=0,
+                pause_seconds=1.0,
+                jitter_range=0.0,
+                acquire_timeout=10.0,
+            ),
+        )
+
+        result = await model(messages=[])
+        stream = cast(AsyncGenerator[Any, None], result)
+        chunks = [chunk async for chunk in stream]
+
+        assert chunks[-1].content == "ok"
+        assert inner.calls == 2
+    finally:
+        _limiters.clear()

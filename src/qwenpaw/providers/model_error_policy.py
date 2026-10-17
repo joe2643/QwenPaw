@@ -86,6 +86,37 @@ def is_anthropic_stream_transient(exc: Exception) -> bool:
     return any(t in text for t in ANTHROPIC_STREAM_TRANSIENT_TYPES)
 
 
+# OpenAI-compatible gateways (agy-rrp) report a failure that happens after
+# the stream started as an in-band ``{"error": {...}}`` event.  The OpenAI
+# SDK raises a bare ``openai.APIError`` carrying that object as ``body`` and
+# no HTTP status, so the status checks miss it; its ``type`` is the signal.
+OPENAI_STREAM_RATE_LIMIT_TYPES = frozenset({"rate_limit_error"})
+OPENAI_STREAM_TRANSIENT_TYPES = frozenset(
+    {"api_error", "server_error", "overloaded_error"},
+)
+
+
+def openai_stream_error_type(exc: Exception) -> str | None:
+    """Return the ``type`` of an in-band OpenAI-SDK stream error, if any.
+
+    2026-10-17: an Antigravity stream failed after it started, agy-rrp
+    sent ``{"error": {"type": "api_error", ...}}`` in-band, and CoPaw
+    classed the status-less ``APIError`` as ``unknown``.  The primary was
+    not retried and the turn went straight to a fallback model.  A
+    client-side abort (``code: request_aborted``) is not reported.
+    """
+    if not isinstance(exc, openai.APIError) or isinstance(
+        exc,
+        openai.APIStatusError,
+    ):
+        return None
+    body = getattr(exc, "body", None)
+    if not isinstance(body, dict) or body.get("code") == "request_aborted":
+        return None
+    error_type = body.get("type")
+    return error_type if isinstance(error_type, str) else None
+
+
 def is_transient_media_download_error(exc: Exception) -> bool:
     """Return True for vision 400s caused by interrupted image downloads.
 
@@ -127,11 +158,16 @@ def classify_model_error(exc: Exception) -> ModelErrorDecision:
     """Classify whether a model error may retry or cross-model fallback."""
     status = extract_status_code(exc)
     message = str(exc).lower()
+    stream_error_type = openai_stream_error_type(exc)
     if status in {401, 403}:
         kind: ModelErrorKind = "authentication"
     elif status == 404 or "model not found" in message:
         kind = "model_not_found"
-    elif status == 429 or _is_sdk_rate_limit(exc):
+    elif (
+        status == 429
+        or _is_sdk_rate_limit(exc)
+        or stream_error_type in OPENAI_STREAM_RATE_LIMIT_TYPES
+    ):
         kind = "rate_limited"
     elif (
         status in RETRYABLE_STATUS_CODES
@@ -145,6 +181,7 @@ def classify_model_error(exc: Exception) -> ModelErrorDecision:
         # Neither is visible to the status checks above.
         or is_anthropic_stream_transient(exc)
         or is_transient_media_download_error(exc)
+        or stream_error_type in OPENAI_STREAM_TRANSIENT_TYPES
     ):
         kind = "transient"
     elif any(

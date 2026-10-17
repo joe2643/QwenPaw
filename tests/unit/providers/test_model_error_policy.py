@@ -162,3 +162,44 @@ def test_unknown_error_does_not_allow_retry_or_fallback() -> None:
     assert decision.kind == "unknown"
     assert decision.retryable is False
     assert decision.fallback_eligible is False
+
+
+def _in_band_stream_error(body: dict) -> openai.APIError:
+    """What the OpenAI SDK raises for a ``data: {"error": ...}`` event."""
+    request = httpx.Request("POST", "http://gateway/v1/chat/completions")
+    return openai.APIError(body["message"], request, body=body)
+
+
+@pytest.mark.parametrize(
+    ("error_type", "kind"),
+    [
+        ("api_error", "transient"),
+        ("server_error", "transient"),
+        ("rate_limit_error", "rate_limited"),
+    ],
+)
+def test_in_band_stream_errors_are_retried(error_type: str, kind: str) -> None:
+    """2026-10-17: agy-rrp's in-band ``api_error`` after an Antigravity
+    stream broke was ``unknown``, so the primary was never retried."""
+    decision = classify_model_error(
+        _in_band_stream_error(
+            {"message": "stream broke", "type": error_type, "code": None},
+        ),
+    )
+
+    assert decision.kind == kind
+    assert decision.retryable is True
+    assert decision.fallback_eligible is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"message": "bad tool schema", "type": "invalid_request_error"},
+        {"message": "aborted", "type": "api_error", "code": "request_aborted"},
+    ],
+)
+def test_in_band_client_errors_are_not_retried(body: dict) -> None:
+    decision = classify_model_error(_in_band_stream_error(body))
+
+    assert decision.retryable is False
