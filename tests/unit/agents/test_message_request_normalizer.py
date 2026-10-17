@@ -694,3 +694,82 @@ def test_mid_history_system_demoted_for_anthropic():
         target_family="openai",
     )
     assert [m.role for m in out_oai].count("system") == 2
+
+
+def _tool_result_msg(name: str, url: str, media_type: str) -> Msg:
+    return Msg(
+        name="assistant",
+        role="assistant",
+        content=[
+            ToolCallBlock(
+                type="tool_call",
+                id=f"call_{name}",
+                name=name,
+                input=json.dumps({"file_path": url}),
+            ),
+            ToolResultBlock(
+                type="tool_result",
+                id=f"call_{name}",
+                name=name,
+                output=[
+                    DataBlock(
+                        source=URLSource(url=url, media_type=media_type),
+                        name=url.rsplit("/", 1)[-1],
+                    ),
+                    TextBlock(text="File sent successfully."),
+                ],
+            ),
+        ],
+    )
+
+
+def test_sent_file_is_noted_not_inlined_even_in_the_current_turn():
+    """2026-10-17: MP3s sent with send_file_to_user went back to the model
+    as ``input_audio`` and agy-rrp rejected every following reply."""
+    msgs = [
+        Msg(name="user", role="user", content=[TextBlock(text="send it")]),
+        _tool_result_msg(
+            "send_file_to_user",
+            "file:///tmp/clip.mp3",
+            "audio/mpeg",
+        ),
+    ]
+    stored = deepcopy(msgs)
+
+    out = normalize_messages_for_model_request(
+        msgs,
+        supports_multimodal=True,
+        supports_image=True,
+        supports_video=True,
+        supports_audio=True,
+        supports_documents=True,
+    )
+
+    output = out[1].content[1].output
+    assert not any(_is_data_block(item) for item in output)
+    assert "sent clip.mp3 (audio/mpeg) from file:///tmp/clip.mp3" in (
+        output[0].text
+    )
+    assert output[1].text == "File sent successfully."
+    # The stored session keeps the block the channel delivers from.
+    assert msgs[1].content[1].output[0].model_dump() == (
+        stored[1].content[1].output[0].model_dump()
+    )
+
+
+def test_other_tools_keep_current_turn_media():
+    msgs = [
+        Msg(name="user", role="user", content=[TextBlock(text="listen")]),
+        _tool_result_msg("view_media", "file:///tmp/clip.mp3", "audio/mpeg"),
+    ]
+
+    out = normalize_messages_for_model_request(
+        msgs,
+        supports_multimodal=True,
+        supports_image=True,
+        supports_video=True,
+        supports_audio=True,
+        supports_documents=True,
+    )
+
+    assert _is_data_block(out[1].content[1].output[0])

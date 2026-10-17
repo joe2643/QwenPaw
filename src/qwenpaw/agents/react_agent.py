@@ -978,10 +978,22 @@ class QwenPawAgent(CodingModeMixin, Agent):
 
     @staticmethod
     def _is_audio_fallback_error(exc: Exception) -> bool:
-        """Return whether DashScope rejected the current audio payload."""
+        """Return whether the provider rejected the current audio payload.
+
+        DashScope names the audio modal.  OpenAI-compatible gateways that
+        validate the body against a schema without ``input_audio`` (agy-rrp,
+        zod) only say ``messages.N.content: Invalid input``; the caller
+        retries only when the request carried audio, so that shape counts
+        too (2026-10-17: every reply after sending MP3s failed with it).
+        """
         error_str = " ".join(str(exc).lower().split())
         status = extract_status_code(exc)
         has_bad_request_status = status == 400 or "<400>" in error_str
+        if has_bad_request_status and re.search(
+            r"messages\.\d+\.content: invalid input",
+            error_str,
+        ):
+            return True
         invalid_modal = all(
             marker in error_str
             for marker in (

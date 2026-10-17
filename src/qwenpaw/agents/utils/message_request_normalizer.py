@@ -51,6 +51,11 @@ _PROVIDER_ONLY_TOOL_USE_FIELDS = frozenset({"extra_content", "raw_input"})
 # The subset that is preserved when the target is its native family.
 _GEMINI_NATIVE_FIELDS = frozenset({"extra_content"})
 
+# Tools whose media result is the file being delivered to the user, not
+# something for the model to look at or listen to.  The channel sends it
+# from the tool result; the provider request only needs to know it went.
+_OUTBOUND_MEDIA_TOOLS = frozenset({"send_file_to_user"})
+
 
 def _clean_provider_specific_fields(
     msgs: list[Msg],
@@ -314,6 +319,69 @@ def _historical_media_placeholder(
             f"in session history but is not re-inlined in this request.]"
         ),
     )
+
+
+def _sent_file_note(block: Any) -> TextBlock:
+    """Text block replacing a file the agent just sent to the user."""
+    name = (
+        block.get("name")
+        if isinstance(block, dict)
+        else getattr(block, "name", None)
+    )
+    path = _extract_media_path(block)
+    label = " ".join(
+        part for part in (name, f"({_block_media_type(block)})") if part
+    )
+    where = f" from {path}" if path else ""
+    return TextBlock(
+        type="text",
+        text=(
+            f"[Note: sent {label}{where} to the user. The file itself is "
+            f"not re-inlined in this request.]"
+        ),
+    )
+
+
+def _fold_outbound_media_in_place(msgs: list[Msg]) -> int:
+    """Replace media in ``send_file_to_user`` results with a short note.
+
+    The file was delivered to the user; inlining it back into the next
+    model call only resends it (3 MP3s made a 3.7 MB request) and can
+    break a model that rejects the media type.  On 2026-10-17 the
+    MP3s went out as OpenAI ``input_audio`` parts, which agy-rrp's
+    schema rejects, so every reply after sending audio failed with
+    ``messages.N.content: Invalid input``.  Applies in every turn and
+    for every model; the stored session keeps the original blocks.
+    """
+    folded = 0
+    for msg in msgs:
+        if not isinstance(msg.content, list):
+            continue
+        for block in msg.content:
+            if _block_type(block) != "tool_result":
+                continue
+            if isinstance(block, dict):
+                name, output = block.get("name"), block.get("output")
+            else:
+                name = getattr(block, "name", None)
+                output = getattr(block, "output", None)
+            if name not in _OUTBOUND_MEDIA_TOOLS or not isinstance(
+                output,
+                list,
+            ):
+                continue
+            new_output = []
+            for item in output:
+                if _media_kind(item) is not None:
+                    new_output.append(_sent_file_note(item))
+                    folded += 1
+                else:
+                    new_output.append(item)
+            if isinstance(block, dict):
+                block["output"] = new_output
+            else:
+                block.output = new_output
+    return folded
 
 
 def _iter_text_fragments(value) -> list[str]:
@@ -769,6 +837,7 @@ def normalize_messages_for_model_request(
     # session memory durable but prevents 50+ old images/videos from being
     # replayed on every request.
     _strip_historical_media_blocks_in_place(normalized)
+    _fold_outbound_media_in_place(normalized)
 
     support = _MediaSupport(
         supports_multimodal=supports_multimodal,

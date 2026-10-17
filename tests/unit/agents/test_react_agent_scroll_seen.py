@@ -245,3 +245,78 @@ async def test_audio_modal_error_strips_audio_and_retries_once(
         assert agent.formatter._qwenpaw_force_strip_media is False
     finally:
         cache.clear()
+
+
+class _GatewayBadRequest(Exception):
+    """An openai.BadRequestError-shaped 400 from agy-rrp's schema check."""
+
+    status_code = 400
+
+
+_GATEWAY_AUDIO_ERROR = (
+    "Error code: 400 - {'error': {'message': 'messages.419.content: Invalid "
+    "input; messages.420.content: Invalid input', 'type': "
+    "'invalid_request_error'}}"
+)
+
+
+def test_gateway_schema_reject_counts_as_audio_rejection() -> None:
+    assert QwenPawAgent._is_audio_fallback_error(
+        _GatewayBadRequest(_GATEWAY_AUDIO_ERROR),
+    )
+    # Same words on another field, or without a 400, are not audio.
+    assert not QwenPawAgent._is_audio_fallback_error(
+        _GatewayBadRequest("tools.0.function.name: Invalid input"),
+    )
+    assert not QwenPawAgent._is_audio_fallback_error(
+        RuntimeError(_GATEWAY_AUDIO_ERROR),
+    )
+
+
+@pytest.mark.asyncio
+async def test_gateway_audio_reject_strips_audio_and_retries(
+    monkeypatch,
+) -> None:
+    """2026-10-17: agy-rrp rejected ``input_audio`` parts as
+    ``messages.N.content: Invalid input`` and the turn died instead of
+    retrying without audio."""
+    _skip_media_strip(monkeypatch)
+    cache = get_capability_cache()
+    cache.clear()
+    agent = make_agent(SeenTracker())
+    agent.model = SimpleNamespace(model_key="agy:gemini-4-argon:medium")
+    agent._uses_request_time_media_normalization = lambda: True
+    agent.formatter = SimpleNamespace(
+        _qwenpaw_last_wire_media_count=1,
+        _qwenpaw_last_wire_audio_count=1,
+        _qwenpaw_force_strip_media=False,
+        _qwenpaw_force_strip_audio=False,
+    )
+    calls = 0
+
+    async def provider_reasoning(self, tool_choice=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _GatewayBadRequest(_GATEWAY_AUDIO_ERROR)
+        assert agent.formatter._qwenpaw_force_strip_audio is True
+        yield Msg(
+            name="agent",
+            role="assistant",
+            content=[TextBlock(type="text", text="done")],
+        )
+
+    monkeypatch.setattr(Agent, "_reasoning", provider_reasoning)
+
+    try:
+        events = [event async for event in agent._reasoning()]
+
+        assert calls == 2
+        assert isinstance(events[-1], Msg)
+        assert cache.get(
+            "agy:gemini-4-argon:medium",
+            "rejects_audio",
+            False,
+        )
+    finally:
+        cache.clear()
