@@ -10,7 +10,9 @@ session is created so clients (e.g. the paw TUI) can offer autocompletion.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
+import pytest
 from acp.schema import AllowedOutcome, RequestPermissionResponse
 
 from qwenpaw.agents.acp.meta import ACP_APPROVAL_EXPIRES_AT_META_KEY
@@ -20,6 +22,50 @@ from qwenpaw.agents.acp.server import (
     ACP_ERROR_META_KEY,
     QwenPawACPAgent,
 )
+from qwenpaw.runtime.slash_command_registry import (
+    CommandSpec,
+    SlashCommandRegistry,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stub_workspace(monkeypatch):
+    """Never boot a real agent workspace from these tests.
+
+    ``_ensure_workspace`` builds the agent's full ``Workspace`` from the
+    live config and starts its channels.  With agent_id "default" the
+    test run logged in to WhatsApp with the bot's own linked-device
+    session, and WhatsApp dropped the running bot ("replaced stream"),
+    which then missed messages until a restart (2026-10-17).  Tests that
+    need a particular workspace patch ``_ensure_workspace`` themselves.
+    """
+    registry = SlashCommandRegistry()
+
+    async def _handler(_ctx: object, _args: str) -> None:
+        return None
+
+    registry.register(
+        CommandSpec(
+            name="stub_cmd",
+            handler=_handler,
+            help_text="Stub command for the ACP advertise tests",
+        ),
+    )
+    workspace = SimpleNamespace(
+        plugins=SimpleNamespace(slash_command_registry=registry),
+        driver_manager=None,
+    )
+
+    async def _ensure_workspace(self):
+        self._workspace = workspace
+        self._workspace_ready = True
+        return workspace
+
+    monkeypatch.setattr(
+        QwenPawACPAgent,
+        "_ensure_workspace",
+        _ensure_workspace,
+    )
 
 
 class _FakeConn:

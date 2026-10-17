@@ -23,6 +23,32 @@ import pytest
 from qwenpaw.providers import provider_manager as _provider_manager_module
 
 
+def _refuse_real_whatsapp_login() -> None:
+    """Make every neonize ``connect`` in the test process fail loudly.
+
+    A test that boots a real workspace starts its WhatsApp channel with the
+    live linked-device credentials; WhatsApp then drops the running bot
+    ("Got replaced stream error") and it stops receiving messages until a
+    restart (2026-10-17).  Patched at import, not per test, because the
+    channel connects from a background task that can outlive the test.
+    """
+    try:
+        from neonize.aioze.client import NewAClient
+    except ImportError:
+        return
+
+    async def _refuse(self, *_args, **_kwargs):
+        raise RuntimeError(
+            "tests must not log in to WhatsApp: real neonize connect for "
+            f"{getattr(self, 'name', None)!r} was blocked",
+        )
+
+    NewAClient.connect = _refuse
+
+
+_refuse_real_whatsapp_login()
+
+
 @pytest.fixture(autouse=True)
 def capture_qwenpaw_logs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Let caplog see qwenpaw records despite the app logger handler."""
