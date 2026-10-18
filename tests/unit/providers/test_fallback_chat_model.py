@@ -330,6 +330,29 @@ async def test_falls_back_after_empty_stream_control_chunk() -> None:
     assert fallback.calls == 1
 
 
+async def test_falls_back_after_thinking_only_stream_output() -> None:
+    """Thinking is never shown on a channel and only the final response is
+    saved, so a primary cut after thinking alone may hand over."""
+    primary = FakeModel(
+        "primary",
+        lambda: _stream(
+            ChatResponse(
+                content=[{"type": "thinking", "thinking": "Inspecting"}],
+                is_last=False,
+            ),
+            error=HttpError(503),
+        ),
+    )
+    fallback = FakeModel("fallback", lambda: _stream(_response("ok")))
+    model = FallbackChatModel([primary, fallback])
+
+    response = await model(messages=[], tools=[])
+    chunks = [chunk async for chunk in response]
+
+    assert chunks[-1].content[0]["text"] == "ok"
+    assert fallback.calls == 1
+
+
 async def test_skips_fallback_that_fails_before_returning_stream() -> None:
     primary = FakeModel(
         "primary",

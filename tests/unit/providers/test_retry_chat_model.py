@@ -502,7 +502,6 @@ class _TransientStreamRetryModel:
     "content",
     [
         [{"type": "text", "text": "partial"}],
-        [{"type": "thinking", "thinking": "partial"}],
         [{"type": "tool_use", "id": "call-1", "name": "tool"}],
         [{"type": "data", "data": "media"}],
     ],
@@ -1818,6 +1817,50 @@ async def test_stream_retries_gateway_in_band_api_error() -> None:
         )
 
         result = await model(messages=[])
+        stream = cast(AsyncGenerator[Any, None], result)
+        chunks = [chunk async for chunk in stream]
+
+        assert chunks[-1].content == "ok"
+        assert inner.calls == 2
+    finally:
+        _limiters.clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "thinking", "thinking": "Inspecting the build script"}],
+        [ThinkingBlock(thinking="Inspecting the build script")],
+    ],
+)
+async def test_stream_retries_after_thinking_only_output(content: Any) -> None:
+    """2026-10-18: Antigravity ended a 58 s stream after 175 characters of
+    thinking.  Thinking is never shown on a channel and only the final
+    response is saved, so the request is retried instead of the turn
+    dying."""
+    pytest.importorskip("openai")
+    _limiters.clear()
+    try:
+        inner = _TransientStreamRetryModel(content)
+        model = RetryChatModel(
+            inner,  # type: ignore[arg-type]
+            retry_config=RetryConfig(
+                enabled=True,
+                max_retries=2,
+                backoff_base=0.01,
+                backoff_cap=0.01,
+            ),
+            rate_limit_config=RateLimitConfig(
+                max_concurrent=1,
+                max_qpm=0,
+                pause_seconds=1.0,
+                jitter_range=0.0,
+                acquire_timeout=10.0,
+            ),
+        )
+
+        result = await model(messages=[{"role": "user", "content": "hi"}])
         stream = cast(AsyncGenerator[Any, None], result)
         chunks = [chunk async for chunk in stream]
 

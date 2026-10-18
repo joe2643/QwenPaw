@@ -55,6 +55,37 @@ def _block_has_meaningful_content(block: Any) -> bool:
     return meaningful
 
 
+def _is_thinking_block(block: Any) -> bool:
+    if isinstance(block, ThinkingBlock):
+        return True
+    return isinstance(block, Mapping) and block.get("type") == "thinking"
+
+
+def has_visible_stream_content(content: Any) -> bool:
+    """Return whether stream content holds output beyond thinking.
+
+    Gates "already emitted, so do not retry or switch models".  Thinking
+    is left out: channels never show it and only the final, complete
+    response is saved, so a stream that has produced nothing but thinking
+    can be retried without duplicating anything.  2026-10-18: Antigravity
+    ended a 58 s stream after 175 characters of thinking, and the turn died
+    instead of retrying.  Idle detection still counts thinking as progress
+    (``has_meaningful_stream_content``).
+    """
+    if isinstance(content, Sequence) and not isinstance(
+        content,
+        (str, bytes, bytearray),
+    ):
+        return any(
+            not _is_thinking_block(block)
+            and _block_has_meaningful_content(block)
+            for block in content
+        )
+    return not _is_thinking_block(content) and _block_has_meaningful_content(
+        content,
+    )
+
+
 def has_meaningful_stream_content(content: Any) -> bool:
     """Return whether stream content represents visible model progress."""
     if isinstance(content, Sequence) and not isinstance(

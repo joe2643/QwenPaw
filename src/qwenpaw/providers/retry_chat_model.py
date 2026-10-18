@@ -57,7 +57,10 @@ from .model_error_policy import (
     is_transient_media_download_error as _is_transient_media_download_error,
 )
 from .rate_limiter import LLMRateLimiter, get_rate_limiter
-from .stream_progress import has_meaningful_stream_content
+from .stream_progress import (
+    has_meaningful_stream_content,
+    has_visible_stream_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -963,7 +966,7 @@ class RetryChatModel(ChatModelBase):
                     try:
                         async for chunk in active_stream:
                             emitted = emitted or (
-                                has_meaningful_stream_content(chunk.content)
+                                has_visible_stream_content(chunk.content)
                             )
                             yield chunk
                     finally:
