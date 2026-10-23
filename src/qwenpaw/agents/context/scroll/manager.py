@@ -74,6 +74,10 @@ _MEDIA_PATH_KEYS = (
     "path",
 )
 _PROTECTED_RECENT_TOOL_RESULTS = 5
+# Last-resort hard-limit recovery may fold acknowledged results inside the
+# recent tail rather than fail the turn, but keeps the newest result: it is
+# the observation the next step most likely builds on.
+_LAST_RESORT_PROTECTED_TOOL_RESULTS = 1
 _OUTPUT_RESERVE_RATIO = 0.05
 _MAX_OUTPUT_RESERVE_TOKENS = 4096
 _SUMMARY_UPDATE_TIMEOUT_SECONDS = 60.0
@@ -687,8 +691,8 @@ class ScrollContextManager:
         # 9) If reasoning omission was insufficient, reclaim active-turn tool
         #    results proven to have appeared in a successful prior request. The
         #    current user request, pending/unread results, and the five newest
-        #    results stay verbatim. Fold the whole safe batch, then recount
-        #    once.
+        #    results stay verbatim (step 10 may still fold the latter). Fold
+        #    the whole safe batch, then recount once.
         if tokens > effective_hard_limit:
             active_folded, tokens = await self._batch_fold_seen_active_results(
                 agent,
@@ -702,6 +706,30 @@ class ScrollContextManager:
                     "scroll: hard-limit-folded %d seen active-turn tool "
                     "result(s)",
                     active_folded,
+                )
+        # 10) Last resort before failing the turn: a short turn whose few
+        #     results all sit in the protected recent tail (e.g. a handful of
+        #     50 KB recall pages) has nothing left for step 9. Fold the
+        #     acknowledged ones oldest first until the request fits; they stay
+        #     recoverable from history.db. Unread results and the newest one
+        #     stay verbatim.
+        if tokens > effective_hard_limit:
+            (
+                recent_folded,
+                tokens,
+            ) = await self._fold_recent_seen_active_results(
+                agent,
+                tokens=tokens,
+                target=effective_hard_limit,
+            )
+            mark("active_turn_recent_fold")
+            if recent_folded:
+                self.last_compress["active_folded"] += recent_folded
+                self.last_compress["folded"] += recent_folded
+                logger.warning(
+                    "scroll: last-resort folded %d recent seen active-turn "
+                    "tool result(s) to fit the hard limit",
+                    recent_folded,
                 )
         # Once per overflow episode, not once per reasoning step — the stuck
         # state repeats every step until the turn ends. Manual /compact
@@ -1589,14 +1617,16 @@ class ScrollContextManager:
         agent: Any,
         *,
         seen_active_only: bool = False,
+        protect_recent: int = _PROTECTED_RECENT_TOOL_RESULTS,
     ) -> list[tuple[int, int, Any, str]]:
         """Return profitable fold candidates ordered by recovery priority.
 
         Normally only completed-turn results are returned. For hard-limit
         recovery, ``seen_active_only`` selects only results in the active turn
-        that a successful model request already consumed. The five newest
-        results are always protected. A result is eligible only when it has
-        more than 200 visible text characters and its pointer is actually
+        that a successful model request already consumed. The
+        ``protect_recent`` newest results (five unless the last-resort fold
+        lowers it) are always protected. A result is eligible only when it
+        has more than 200 visible text characters and its pointer is actually
         smaller than its output.
         """
         results = self._live_tool_results(agent)
@@ -1604,7 +1634,7 @@ class ScrollContextManager:
         recall_inputs = self._tool_call_inputs(agent)
         media_paths: dict[str, str] | None = None
         protected_results = {
-            id(block) for _, block in results[-_PROTECTED_RECENT_TOOL_RESULTS:]
+            id(block) for _, block in results[-protect_recent:]
         }
 
         candidates: list[tuple[int, int, Any, str]] = []
@@ -1706,6 +1736,30 @@ class ScrollContextManager:
         if not candidates:
             return 0, tokens
         return len(candidates), await self._live_tokens(agent)
+
+    async def _fold_recent_seen_active_results(
+        self,
+        agent: Any,
+        *,
+        tokens: int,
+        target: float,
+    ) -> tuple[int, int]:
+        """Fold acknowledged recent-tail results, oldest first, until
+        ``tokens`` reaches ``target``; the newest result stays verbatim."""
+        candidates = self._tool_result_fold_candidates(
+            agent,
+            seen_active_only=True,
+            protect_recent=_LAST_RESORT_PROTECTED_TOOL_RESULTS,
+        )
+        candidates.sort(key=lambda item: item[1])
+        folded = 0
+        for _, _, block, text in candidates:
+            self._replace_tool_result_with_pointer(block, text)
+            folded += 1
+            tokens = await self._live_tokens(agent)
+            if tokens <= target:
+                break
+        return folded, tokens
 
     def _active_thinking_blocks(self, agent: Any) -> list[tuple[str, Any]]:
         """Return id-bearing ThinkingBlocks in the current active turn."""

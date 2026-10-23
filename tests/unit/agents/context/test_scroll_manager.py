@@ -1917,11 +1917,11 @@ async def test_hard_limit_keeps_unread_active_results_and_fails_closed(
     assert agent.model.calls == 1
 
 
-async def test_hard_limit_still_unfit_after_safe_active_fold(
+async def test_hard_limit_still_unfit_after_last_resort_fold(
     store: HistoryStore,
 ):
-    """No second lossy fallback runs when acknowledged folding is
-    insufficient."""
+    """When even the last-resort fold of the recent tail is insufficient,
+    fail closed with the newest result still verbatim."""
     turn = _multi_tool_turn(n=7, padding=5000)
     ctx = [user("run the long tool workflow"), turn]
     mgr = make_manager(store)
@@ -1933,16 +1933,68 @@ async def test_hard_limit_still_unfit_after_safe_active_fold(
         await mgr.compress(agent)
 
     assert exc.value.tokens == 970
-    assert mgr.last_compress["active_folded"] == 2
-    for index in range(2, 7):
+    # c0-c1 by the batch fold, then c2-c5 one at a time by the last resort.
+    assert mgr.last_compress["active_folded"] == 6
+    for index in range(6):
         assert (
             turn.content[3 * index + 2]
             .output[0]
-            .text.startswith(
-                f"RESULT-{index}",
-            )
+            .text.startswith("[scroll folded]")
         )
-    assert agent.model.calls == 2
+    assert turn.content[3 * 6 + 2].output[0].text.startswith("RESULT-6")
+    assert agent.model.calls == 6
+
+
+async def test_hard_limit_last_resort_folds_recent_seen_results(
+    store: HistoryStore,
+):
+    """A short turn whose few results all sit in the protected recent tail
+    must not fail CONTEXT_UNFIT while acknowledged results can be folded.
+    Oldest first, recounting after each, stopping once it fits; unread
+    results stay verbatim."""
+    turn = _multi_tool_turn(n=4, padding=5000)
+    ctx = [user("look the space up"), turn]
+    mgr = make_manager(store)
+    # 980 initial; 960 after folding c0 (still over 950); 900 after c1.
+    agent = FakeAgent(ctx, tokens=[980, 960, 900])
+    agent._split_return = (ctx, [])
+    # c3 arrived after the last successful request: unread.
+    mgr.acknowledge_model_input_tool_results({"c0", "c1", "c2"})
+
+    await mgr.compress(agent)
+
+    assert turn.content[2].output[0].text.startswith("[scroll folded]")
+    assert turn.content[5].output[0].text.startswith("[scroll folded]")
+    assert turn.content[8].output[0].text.startswith("RESULT-2")
+    assert turn.content[11].output[0].text.startswith("RESULT-3")
+    assert mgr.last_compress["active_folded"] == 2
+    assert mgr.last_compress["folded"] == 2
+    assert agent.model.calls == 3
+    durable = store._conn.execute(
+        "SELECT content FROM conversation_history "
+        "WHERE kind='tool_result' AND tool_call_id='c0'",
+    ).fetchone()
+    assert durable["content"].startswith("RESULT-0")
+
+
+async def test_hard_limit_last_resort_keeps_newest_seen_result(
+    store: HistoryStore,
+):
+    """The newest result stays verbatim even when it was already seen."""
+    turn = _multi_tool_turn(n=3, padding=5000)
+    ctx = [user("look the space up"), turn]
+    mgr = make_manager(store)
+    agent = FakeAgent(ctx, tokens=980)
+    agent._split_return = (ctx, [])
+    mgr.acknowledge_model_input_tool_results({"c0", "c1", "c2"})
+
+    with pytest.raises(ContextWindowUnfitError):
+        await mgr.compress(agent)
+
+    assert turn.content[2].output[0].text.startswith("[scroll folded]")
+    assert turn.content[5].output[0].text.startswith("[scroll folded]")
+    assert turn.content[8].output[0].text.startswith("RESULT-2")
+    assert mgr.last_compress["active_folded"] == 2
 
 
 async def test_pending_tool_call_is_preserved_when_context_is_unfit(
