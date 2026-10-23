@@ -1005,6 +1005,14 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             # Per-call kwargs win over the constructor-level defaults.
             kwargs.update(generate_kwargs)
 
+            # Translate the neutral ``disable_thinking`` flag (Scroll's
+            # continuation summary, governance generalize).  It is not an
+            # Anthropic API kwarg — forwarded raw, ``messages.create``
+            # raises ``TypeError`` — and it must beat a constructor-level
+            # ``thinking`` as well as ``thinking_enable`` below.
+            if kwargs.pop("disable_thinking", False):
+                kwargs["thinking"] = {"type": "disabled"}
+
             if self.parameters.thinking_enable and "thinking" not in kwargs:
                 budget = self.parameters.thinking_budget or (max_tokens // 2)
                 if budget >= max_tokens:

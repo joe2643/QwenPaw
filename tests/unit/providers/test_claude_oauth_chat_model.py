@@ -852,6 +852,55 @@ async def test_call_api_forwards_constructor_generate_kwargs():
     assert "thinking_budget" not in sent
 
 
+@pytest.mark.asyncio
+async def test_call_api_translates_disable_thinking():
+    """The neutral ``disable_thinking`` flag (Scroll's continuation
+    summary, governance generalize) is not an Anthropic API kwarg —
+    forwarding it raw is a ``TypeError`` from ``messages.create``.  It
+    must become ``thinking={"type": "disabled"}`` and win over both a
+    constructor-level ``thinking`` and ``thinking_enable``.
+    """
+    create_mock = AsyncMock(return_value=_fake_tool_use_message())
+    model = _build_oauth_model(
+        create_mock,
+        stream=False,
+        generate_kwargs={
+            "max_tokens": 2048,
+            "thinking_enable": True,
+            "thinking_budget": 1024,
+            "thinking": {"type": "adaptive"},
+        },
+    )
+
+    user = Msg(name="user", content=[TextBlock(text="hi")], role="user")
+    await model._call_api(
+        "claude-opus-4-8",
+        [user],
+        disable_thinking=True,
+    )
+
+    sent = create_mock.await_args.kwargs
+    assert "disable_thinking" not in sent
+    assert sent["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_call_api_drops_false_disable_thinking():
+    create_mock = AsyncMock(return_value=_fake_tool_use_message())
+    model = _build_oauth_model(create_mock, stream=False)
+
+    user = Msg(name="user", content=[TextBlock(text="hi")], role="user")
+    await model._call_api(
+        "claude-opus-4-8",
+        [user],
+        disable_thinking=False,
+    )
+
+    sent = create_mock.await_args.kwargs
+    assert "disable_thinking" not in sent
+    assert "thinking" not in sent
+
+
 def _fake_stream_factory():
     async def _gen():
         yield SimpleNamespace(
