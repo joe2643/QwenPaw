@@ -397,6 +397,40 @@ def _strip_haiku_incompatible_kwargs(call_kwargs: dict[str, Any]) -> None:
             call_kwargs.pop("output_config", None)
 
 
+# Models whose thinking can only be steered with ``output_config.effort``:
+# ``thinking={"type": "disabled"}`` is a 400 on Claude Opus 5.5, Sonnet 5.5,
+# Fable 5/5.1 and Mythos 5/5.1 at every effort, and on Claude Opus 5 and
+# Haiku 5.5 above effort ``high``.
+_EFFORT_ONLY_THINKING_MODEL = re.compile(
+    r"claude-(?:fable|mythos)|claude-(?:opus|sonnet|haiku)-5",
+)
+
+
+def _apply_disable_thinking(kwargs: dict[str, Any], model: Any) -> None:
+    """Translate the neutral ``disable_thinking`` flag in place.
+
+    Callers that want a cheap answer (Scroll's continuation summary,
+    governance generalize) pass ``disable_thinking=True``; it is not an
+    Anthropic API kwarg.  Older models take ``{"type": "disabled"}``.
+    Effort-only models get adaptive thinking at effort ``low`` instead —
+    an explicit ``thinking`` also keeps ``thinking_enable`` from adding a
+    ``budget_tokens`` they reject.
+    """
+    if not kwargs.pop("disable_thinking", False):
+        return
+    if isinstance(model, str) and _EFFORT_ONLY_THINKING_MODEL.search(
+        model.lower(),
+    ):
+        kwargs["thinking"] = {"type": "adaptive"}
+        output_config = kwargs.get("output_config")
+        kwargs["output_config"] = {
+            **(output_config if isinstance(output_config, dict) else {}),
+            "effort": "low",
+        }
+    else:
+        kwargs["thinking"] = {"type": "disabled"}
+
+
 def _inject_identity_system(system: Any, identity: str) -> list[dict]:
     """Prepend the Claude Code identity as its own ``system`` content
     block.  Anthropic validates byte-equality on this first block when
@@ -1005,13 +1039,11 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             # Per-call kwargs win over the constructor-level defaults.
             kwargs.update(generate_kwargs)
 
-            # Translate the neutral ``disable_thinking`` flag (Scroll's
-            # continuation summary, governance generalize).  It is not an
-            # Anthropic API kwarg — forwarded raw, ``messages.create``
-            # raises ``TypeError`` — and it must beat a constructor-level
-            # ``thinking`` as well as ``thinking_enable`` below.
-            if kwargs.pop("disable_thinking", False):
-                kwargs["thinking"] = {"type": "disabled"}
+            # Translate the neutral ``disable_thinking`` flag.  Forwarded
+            # raw, ``messages.create`` raises ``TypeError``; it must also
+            # beat a constructor-level ``thinking`` and ``thinking_enable``
+            # below.
+            _apply_disable_thinking(kwargs, model_name)
 
             if self.parameters.thinking_enable and "thinking" not in kwargs:
                 budget = self.parameters.thinking_budget or (max_tokens // 2)
@@ -2043,8 +2075,7 @@ class _AnthropicChatModelCompat:
                 client = self._get_or_create_client()
 
                 # Translate the neutral ``disable_thinking`` flag
-                if generate_kwargs.pop("disable_thinking", False):
-                    generate_kwargs["thinking"] = {"type": "disabled"}
+                _apply_disable_thinking(generate_kwargs, model_name)
 
                 max_tokens = self.parameters.max_tokens or 8192
                 kw: Dict[str, Any] = {

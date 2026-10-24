@@ -26,6 +26,7 @@ from qwenpaw.providers.anthropic_provider import (
     MCP_TOOL_PREFIX,
     _TOOL_NAME_REVERSE_MAP,
     _add_cache_breakpoints,
+    _apply_disable_thinking,
     _inject_cache_metadata,
     _inject_identity_system,
     _mark_last_cache,
@@ -882,6 +883,79 @@ async def test_call_api_translates_disable_thinking():
     sent = create_mock.await_args.kwargs
     assert "disable_thinking" not in sent
     assert sent["thinking"] == {"type": "disabled"}
+
+
+@pytest.mark.asyncio
+async def test_call_api_disable_thinking_uses_low_effort_on_opus_5_5():
+    """Claude Opus 5.5 rejects ``thinking={"type": "disabled"}`` with a
+    400 at every effort (live 2026-10-24: every continuation summary
+    failed).  Thinking there is steered by effort only: adaptive + low,
+    merged into any configured ``output_config``, and the
+    ``thinking_enable`` budget (also a 400 there) must not be injected.
+    """
+    create_mock = AsyncMock(return_value=_fake_tool_use_message())
+    model = _build_oauth_model(
+        create_mock,
+        stream=False,
+        generate_kwargs={
+            "max_tokens": 2048,
+            "thinking_enable": True,
+            "thinking_budget": 1024,
+            "output_config": {"effort": "high", "format": {"type": "x"}},
+        },
+    )
+
+    user = Msg(name="user", content=[TextBlock(text="hi")], role="user")
+    await model._call_api(
+        "claude-opus-5-5",
+        [user],
+        disable_thinking=True,
+    )
+
+    sent = create_mock.await_args.kwargs
+    assert "disable_thinking" not in sent
+    assert sent["thinking"] == {"type": "adaptive"}
+    assert sent["output_config"] == {"effort": "low", "format": {"type": "x"}}
+
+
+class TestApplyDisableThinking:
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-1",
+            "claude-mythos-5-1",
+        ],
+    )
+    def test_effort_only_models_get_adaptive_low(self, model):
+        kwargs = {"disable_thinking": True}
+        _apply_disable_thinking(kwargs, model)
+        assert kwargs == {
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+        }
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-4-8",
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+        ],
+    )
+    def test_older_models_get_disabled(self, model):
+        kwargs = {"disable_thinking": True}
+        _apply_disable_thinking(kwargs, model)
+        assert kwargs == {"thinking": {"type": "disabled"}}
+
+    def test_flag_absent_or_false_is_dropped_without_change(self):
+        kwargs = {"disable_thinking": False, "thinking": {"type": "adaptive"}}
+        _apply_disable_thinking(kwargs, "claude-opus-5-5")
+        assert kwargs == {"thinking": {"type": "adaptive"}}
 
 
 @pytest.mark.asyncio
