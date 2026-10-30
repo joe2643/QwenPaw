@@ -66,7 +66,7 @@ CLAUDE_CODE_IDENTITY = (
 # with "Claude Code X does not support this model; version Y or newer is
 # required" (claude-opus-5-5 needs >= 2.1.280).  Keep it at or near the
 # current CLI release.
-CLAUDE_CLI_VERSION = "2.1.283"
+CLAUDE_CLI_VERSION = "2.1.312"
 
 # Minimum required beta flags.  ``oauth-2025-04-20`` marks the request
 # as OAuth-authed, ``claude-code-20250219`` marks it as coming from the
