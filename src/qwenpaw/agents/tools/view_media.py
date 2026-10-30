@@ -83,9 +83,10 @@ async def _resolve_signed_media_url(local_path: str) -> str | None:
     ``_format_openai_video_block``).  Returns ``None`` — keeping the
     ``file://`` + base64 pipeline — when the media server is down,
     refuses the path (outside allowed_dirs, oversized), or signs a
-    loopback URL that a remote endpoint could never fetch.  Anthropic
-    requests are unaffected either way: ``_prefetch_anthropic_url_images``
-    resolves own-server URLs straight back to the local file.
+    loopback URL that a remote endpoint could never fetch.  Only
+    DashScope requests carry the URL itself: for every other provider
+    ``_inline_own_media_url_images`` resolves own-server image URLs
+    straight back to the local file.
     """
     try:
         from ...app.channels.media_utils import resolve_media_url

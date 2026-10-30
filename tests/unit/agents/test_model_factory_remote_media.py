@@ -260,9 +260,87 @@ async def test_prefetched_own_media_png_gets_its_real_media_type(
         ),
     )
 
-    await model_factory._prefetch_anthropic_url_images(
+    await model_factory._inline_own_media_url_images(
         [SimpleNamespace(content=[block])],
     )
 
     assert block.source.type == "base64"
     assert block.source.media_type == "image/png"
+
+
+_OWN_MEDIA_URL = "https://media.example/media?t=x"
+
+
+async def _format_own_media_image(monkeypatch, tmp_path, formatter_base):
+    from io import BytesIO
+
+    from agentscope.message import DataBlock, Msg, URLSource
+    from PIL import Image
+
+    png = tmp_path / "screenshot.png"
+    buffer = BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="PNG")
+    png.write_bytes(buffer.getvalue())
+    monkeypatch.setattr(
+        model_factory,
+        "_resolve_local_media_token",
+        lambda url: str(png) if url == _OWN_MEDIA_URL else None,
+    )
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    block = DataBlock(
+        source=URLSource(url=_OWN_MEDIA_URL, media_type="image/png"),
+    )
+    formatter_class = model_factory._create_file_block_support_formatter(
+        formatter_base,
+    )
+    msg = Msg(name="user", role="user", content=[block])
+    return await formatter_class().format([msg])
+
+
+async def test_openai_compatible_request_inlines_own_media_url(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """view_image hands the model a URL signed by our own media server.
+    OpenAI-compatible gateways such as agy-rrp refuse remote image URLs
+    (400 "Remote image URLs are disabled"), so every turn after the tool
+    call failed — and the file is local anyway."""
+    from qwenpaw.providers.capping_formatter import _CappingOpenAIFormatter
+
+    formatted = await _format_own_media_image(
+        monkeypatch,
+        tmp_path,
+        _CappingOpenAIFormatter,
+    )
+
+    images = [
+        item["image_url"]["url"]
+        for item in formatted[0]["content"]
+        if item.get("type") == "image_url"
+    ]
+    assert len(images) == 1
+    assert images[0].startswith("data:image/png;base64,")
+
+
+async def test_dashscope_request_keeps_own_media_url(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    """DashScope fetches URLs itself — the reason view_image signs one."""
+    import json
+
+    from qwenpaw.providers.capping_formatter import (
+        _CappingDashScopeFormatter,
+    )
+
+    formatted = await _format_own_media_image(
+        monkeypatch,
+        tmp_path,
+        _CappingDashScopeFormatter,
+    )
+
+    assert _OWN_MEDIA_URL in json.dumps(formatted)

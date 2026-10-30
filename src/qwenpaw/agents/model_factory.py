@@ -1770,15 +1770,17 @@ def _collect_url_image_blocks(items: list, targets: list) -> None:
             targets.append((items, i, block, url_str))
 
 
-async def _prefetch_anthropic_url_images(msgs: list) -> None:
+async def _inline_own_media_url_images(msgs: list) -> None:
     """Inline images signed by our own media server before formatting.
 
     A URL signed by this process routes through the Cloudflare tunnel
     back to the MediaServer on this same event loop.  Reading the file
     the token points at is faster, works with the tunnel down, and can
-    never self-deadlock.  Genuinely remote URLs are left alone: since
-    2.2 upstream's ``_prepare_media_sources`` downloads those without
-    blocking the loop and degrades failures to placeholders.
+    never self-deadlock — and OpenAI-compatible gateways that refuse
+    remote image URLs (agy-rrp) get bytes they accept.  Genuinely
+    remote URLs are left alone: since 2.2 upstream's
+    ``_prepare_media_sources`` downloads those without blocking the
+    loop and degrades failures to placeholders.
     """
     targets: list = []
     for msg in msgs:
@@ -2070,14 +2072,16 @@ def _create_file_block_support_formatter(
             if fixup_tasks:
                 await asyncio.gather(*fixup_tasks)
 
-            # The Anthropic base formatter downloads remote image URLs
-            # with a blocking in-loop GET — resolve them here first
-            # (own media-server URLs from the local file, the rest in a
-            # worker thread, failures become text placeholders).  Runs
-            # before upstream's ``_prepare_media_sources`` so signed URLs
-            # from our own media server never round-trip the tunnel.
-            if is_anthropic_formatter:
-                await _prefetch_anthropic_url_images(normalized_msgs)
+            # view_image signs a URL on our own media server so that
+            # DashScope can fetch the file itself.  Every other provider
+            # gets the local bytes: the Anthropic base formatter would
+            # download the URL with a blocking in-loop GET, and
+            # OpenAI-compatible gateways such as agy-rrp reject remote
+            # image URLs outright.  Runs before upstream's
+            # ``_prepare_media_sources`` so signed URLs from our own
+            # media server never round-trip the tunnel.
+            if not issubclass(base_formatter_class, DashScopeChatFormatter):
+                await _inline_own_media_url_images(normalized_msgs)
 
             include_hint_videos = (
                 is_anthropic_formatter
