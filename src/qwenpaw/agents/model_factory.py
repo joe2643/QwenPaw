@@ -645,10 +645,10 @@ def _resize_base64_images(
 
 # Anthropic: once a request carries more than this many images, every
 # image side must stay within a per-dimension cap (the 400 reads "exceed
-# max allowed size for many-image requests"; documented as 2000 px, some
-# models report 3000).  Smaller requests keep full resolution.
+# max allowed size for many-image requests"; now documented as 3000 px
+# on every platform, was 2000).  Smaller requests keep full resolution.
 _ANTHROPIC_MANY_IMAGE_THRESHOLD = 20
-_ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 2000
+_ANTHROPIC_MANY_IMAGE_MAX_DIMENSION = 3000
 
 
 async def _resize_request_images(

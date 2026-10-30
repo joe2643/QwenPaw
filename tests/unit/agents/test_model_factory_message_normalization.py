@@ -2024,7 +2024,7 @@ async def test_anthropic_many_image_request_caps_each_dimension(
     images = [i for i in formatted[0]["content"] if i["type"] == "image"]
     assert len(images) == 21
     width, height = _anthropic_image_size(images[-1])
-    assert max(width, height) <= 2000
+    assert max(width, height) == 3000
     assert width / height == pytest.approx(3415 / 864, rel=0.01)
     assert _anthropic_image_size(images[0]) == (8, 8)
 
