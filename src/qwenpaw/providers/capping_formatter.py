@@ -82,6 +82,9 @@ class CappingFormatterMixin:  # pylint: disable=too-few-public-methods
     """
 
     max_bytes: int = Field(default=MAX_INLINE_MEDIA_BYTES, ge=0)
+    # Budget for all base64 media in one request; ``None`` takes the
+    # formatter family's default in ``model_factory``, 0 disables it.
+    max_request_media_bytes: int | None = Field(default=None, ge=0)
     relay_reasoning_content: bool = Field(default=True)
 
     _inline_media_size = staticmethod(inline_media_size)

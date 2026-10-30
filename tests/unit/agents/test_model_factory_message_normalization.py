@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 from io import BytesIO
+import random
 import threading
 from types import SimpleNamespace
 
@@ -2045,3 +2046,238 @@ async def test_anthropic_few_image_request_keeps_full_resolution(
 
     images = [i for i in formatted[0]["content"] if i["type"] == "image"]
     assert _anthropic_image_size(images[-1]) == (3415, 864)
+
+
+def _noise_png_block(seed: int, size: tuple[int, int]) -> DataBlock:
+    # Random pixels so PNG compression cannot shrink the payload away.
+    data = random.Random(seed).randbytes(size[0] * size[1] * 3)
+    output = BytesIO()
+    Image.frombytes("RGB", size, data).save(output, format="PNG")
+    return _base64_data_block("image/png", output.getvalue())
+
+
+def _b64_len(block: DataBlock) -> int:
+    return len(block.source.data)
+
+
+@pytest.fixture
+def _media_budget_env(monkeypatch):
+    monkeypatch.setattr(
+        model_factory,
+        "_supports_multimodal_for_current_model",
+        lambda: True,
+    )
+    monkeypatch.delenv("QWENPAW_MAX_IMAGE_PIXELS", raising=False)
+
+
+async def _format_turns(formatter_base, turns: list, **fields) -> list:
+    """Format one user message per entry of *turns* (a request history)."""
+    formatter_class = model_factory._create_file_block_support_formatter(
+        formatter_base,
+    )
+    msgs = [
+        Msg(name="user", role="user", content=list(blocks)) for blocks in turns
+    ]
+    return await formatter_class(**fields).format(msgs)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_media_budget_drops_oldest_images_first(
+    _media_budget_env,
+) -> None:
+    """Anthropic 413s a request body over 32 MB; a screenshot-heavy
+    session crossed it and every turn replied "Internal error"."""
+    blocks = [_noise_png_block(seed, (64, 64)) for seed in range(4)]
+    # Room for the two newest images only.
+    budget = _b64_len(blocks[2]) + _b64_len(blocks[3])
+
+    formatted = await _format_turns(
+        _CappingAnthropicFormatter,
+        [blocks],
+        max_request_media_bytes=budget,
+    )
+
+    content = formatted[0]["content"]
+    assert content[0]["type"] == content[1]["type"] == "text"
+    assert "size limit" in content[0]["text"]
+    assert content[-1]["source"]["data"] == blocks[3].source.data
+    kept = [i["source"]["data"] for i in content if i["type"] == "image"]
+    assert sum(len(data) for data in kept) <= budget
+
+
+@pytest.mark.asyncio
+async def test_anthropic_media_under_budget_is_untouched(
+    _media_budget_env,
+) -> None:
+    blocks = [_noise_png_block(seed, (64, 64)) for seed in range(4)]
+
+    formatted = await _format_with(_CappingAnthropicFormatter, blocks)
+
+    assert [item["type"] for item in formatted[0]["content"]] == [
+        "image",
+    ] * 4
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_media_budget_drops_oldest_images_first(
+    _media_budget_env,
+) -> None:
+    """agy-rrp rejects a chat body over its byte cap, and every turn
+    resends all media in history (inlined, since it refuses image URLs),
+    so a screenshot-heavy Gemini session would fail on every turn."""
+    blocks = [_noise_png_block(seed, (64, 64)) for seed in range(4)]
+    budget = _b64_len(blocks[2]) + _b64_len(blocks[3])
+
+    formatted = await _format_turns(
+        _CappingOpenAIFormatter,
+        [blocks],
+        max_request_media_bytes=budget,
+    )
+
+    content = formatted[0]["content"]
+    assert content[0]["type"] == content[1]["type"] == "text"
+    assert "size limit" in content[0]["text"]
+    assert content[-1]["image_url"]["url"].endswith(blocks[3].source.data)
+
+
+@pytest.mark.asyncio
+async def test_media_budget_cut_holds_while_history_grows(
+    _media_budget_env,
+) -> None:
+    """Prompt caching is a prefix match.  Dropping one more old image
+    every turn would rewrite the start of the request each time, so the
+    cut only moves after a quarter of the budget in new media arrives."""
+    history = [_noise_png_block(seed, (64, 64)) for seed in range(8)]
+    average = sum(_b64_len(block) for block in history) // len(history)
+    budget = average * 9 // 2
+
+    first = await _format_turns(
+        _CappingAnthropicFormatter,
+        [history],
+        max_request_media_bytes=budget,
+    )
+    # Big enough that dropping exactly the excess would move the cut,
+    # well short of a whole step.
+    newer = _noise_png_block(100, (48, 48))
+    second = await _format_turns(
+        _CappingAnthropicFormatter,
+        [history, [newer]],
+        max_request_media_bytes=budget,
+    )
+    more = [_noise_png_block(seed, (64, 64)) for seed in (200, 201)]
+    third = await _format_turns(
+        _CappingAnthropicFormatter,
+        [history, [newer], more],
+        max_request_media_bytes=budget,
+    )
+
+    def dropped(formatted: list) -> int:
+        return sum(item["type"] == "text" for item in formatted[0]["content"])
+
+    # Consecutive user turns merge into one wire message; the earlier
+    # turn's blocks must still render byte-identically at its start.
+    earlier = first[0]["content"]
+    assert dropped(first) > 0
+    assert second[0]["content"][: len(earlier)] == earlier
+    assert dropped(third) > dropped(first)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_image_count_cap_drops_oldest_images(
+    _media_budget_env,
+    monkeypatch,
+) -> None:
+    """Anthropic rejects a request with more than 600 images."""
+    monkeypatch.setattr(model_factory, "_ANTHROPIC_MAX_IMAGES", 4)
+    blocks = [_noise_png_block(seed, (16, 16)) for seed in range(6)]
+
+    formatted = await _format_with(_CappingAnthropicFormatter, blocks)
+
+    assert [item["type"] for item in formatted[0]["content"]] == [
+        "text",
+        "text",
+        "image",
+        "image",
+        "image",
+        "image",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_zero_media_budget_disables_dropping(
+    _media_budget_env,
+) -> None:
+    blocks = [_noise_png_block(seed, (64, 64)) for seed in range(4)]
+
+    formatted = await _format_turns(
+        _CappingOpenAIFormatter,
+        [blocks],
+        max_request_media_bytes=0,
+    )
+
+    assert [item["type"] for item in formatted[0]["content"]] == [
+        "image_url",
+    ] * 4
+
+
+@pytest.mark.parametrize(
+    ("provider_id", "dropped"),
+    [("claude-oauth", 0), ("anthropic", 0), ("minimax", 2), (None, 2)],
+)
+@pytest.mark.asyncio
+async def test_claude_api_gets_larger_default_media_budget(
+    _media_budget_env,
+    monkeypatch,
+    provider_id,
+    dropped,
+) -> None:
+    """The first-party Claude API raised its body limit from 32 MB to
+    128 MB; Anthropic-compatible third parties keep the shared default."""
+    blocks = [_noise_png_block(seed, (64, 64)) for seed in range(4)]
+    total = sum(_b64_len(block) for block in blocks)
+    monkeypatch.setattr(
+        model_factory,
+        "_DEFAULT_MEDIA_BUDGET_BYTES",
+        _b64_len(blocks[2]) + _b64_len(blocks[3]),
+    )
+    monkeypatch.setattr(model_factory, "_CLAUDE_API_MEDIA_BUDGET_BYTES", total)
+    formatter_class = model_factory._create_file_block_support_formatter(
+        _CappingAnthropicFormatter,
+        provider_id=provider_id,
+    )
+
+    formatted = await formatter_class().format(
+        [Msg(name="user", role="user", content=blocks)],
+    )
+
+    types = [item["type"] for item in formatted[0]["content"]]
+    assert types.count("text") == dropped
+    assert types.count("image") == 4 - dropped
+
+
+def test_provider_media_budget_reaches_its_formatter() -> None:
+    from qwenpaw.providers.anthropic_provider import AnthropicProvider
+    from qwenpaw.providers.openai_provider import OpenAIProvider
+
+    agy = OpenAIProvider(
+        id="agy",
+        name="agy",
+        base_url="http://gateway.local/v1",
+        api_key="sk-test",
+        chat_model="OpenAIChatModel",
+        is_custom=True,
+        max_request_media_bytes=90_000_000,
+    )
+    anthropic = AnthropicProvider(
+        id="anthropic",
+        name="Anthropic",
+        base_url="https://mock-anthropic.local",
+        api_key="ant-test",
+        chat_model="AnthropicChatModel",
+    )
+
+    agy_model = agy.get_chat_model_instance("gemini-4-argon:high")
+    anthropic_model = anthropic.get_chat_model_instance("claude-opus-5-5")
+
+    assert agy_model.formatter.max_request_media_bytes == 90_000_000
+    assert anthropic_model.formatter.max_request_media_bytes is None

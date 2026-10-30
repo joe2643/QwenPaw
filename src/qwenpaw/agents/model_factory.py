@@ -553,10 +553,13 @@ async def _prepare_media_sources(
         )
 
 
-def _iter_base64_image_sources(items: list) -> Iterator[Any]:
-    """Yield the source of every base64 image in a request message tree,
-    including images nested in ``tool_result`` outputs and hints."""
-    for block in items:
+def _iter_base64_media_slots(
+    items: list,
+) -> Iterator[tuple[list, int, str, Any]]:
+    """Yield ``(items, index, kind, source)`` for every base64 media block
+    in a request message tree, in order, including media nested in
+    ``tool_result`` outputs and hints."""
+    for index, block in enumerate(items):
         kind = _media_kind(block)
         source = (
             block.get("source")
@@ -565,8 +568,8 @@ def _iter_base64_image_sources(items: list) -> Iterator[Any]:
         )
         source_type = _media_source_value(source, "type")
         data = _media_source_value(source, "data", "")
-        if kind == "image" and source_type == "base64" and data:
-            yield source
+        if kind is not None and source_type == "base64" and data:
+            yield items, index, kind, source
 
         block_type = (
             block.get("type")
@@ -587,15 +590,31 @@ def _iter_base64_image_sources(items: list) -> Iterator[Any]:
                 else getattr(block, "hint", None)
             )
         if isinstance(nested, list):
-            yield from _iter_base64_image_sources(nested)
+            yield from _iter_base64_media_slots(nested)
+
+
+def _iter_base64_image_sources(items: list) -> Iterator[Any]:
+    """Yield the source of every base64 image in a request message tree."""
+    for _, _, kind, source in _iter_base64_media_slots(items):
+        if kind == "image":
+            yield source
+
+
+def _iter_request_media_slots(
+    msgs: list,
+) -> Iterator[tuple[list, int, str, Any]]:
+    """Yield every base64 media slot across copied request messages."""
+    for msg in msgs:
+        content = getattr(msg, "content", None)
+        if isinstance(content, list):
+            yield from _iter_base64_media_slots(content)
 
 
 def _iter_request_image_sources(msgs: list) -> Iterator[Any]:
     """Yield every base64 image source across copied request messages."""
-    for msg in msgs:
-        content = getattr(msg, "content", None)
-        if isinstance(content, list):
-            yield from _iter_base64_image_sources(content)
+    for _, _, kind, source in _iter_request_media_slots(msgs):
+        if kind == "image":
+            yield source
 
 
 def _resize_base64_images(
@@ -677,6 +696,96 @@ def _resize_base64_images_in_messages(
                 max_dimension,
             )
     return resized_count
+
+
+# Endpoints reject an oversized request body (Anthropic: 413
+# ``request_too_large``).  Every turn resends all media in history, so a
+# screenshot-heavy session crosses the limit and then fails on every turn.
+# Keep base64 media within a budget, leaving room for text, tools and the
+# system prompt.  The default suits a 32 MB body limit, which
+# OpenAI-compatible gateways and Anthropic-compatible third parties
+# (MiniMax) share; a provider's ``max_request_media_bytes`` sets its own
+# ceiling.
+_DEFAULT_MEDIA_BUDGET_BYTES = 24_000_000
+# The first-party Claude API takes bodies up to 128 MB (raised from 32 MB
+# on 2026-10-29), for API keys and Claude Code OAuth alike.
+_CLAUDE_API_PROVIDER_IDS = frozenset({"anthropic", "claude-oauth"})
+_CLAUDE_API_MEDIA_BUDGET_BYTES = 112_000_000
+# Anthropic rejects a request carrying more than 600 images.
+_ANTHROPIC_MAX_IMAGES = 600
+# Over a limit, the oldest media goes in steps of this fraction of it.
+# Prompt caching is a prefix match: dropping one more old image every
+# turn would rewrite the start of the request each time, while a step
+# keeps the cut — and the cached prefix — in place until that much new
+# media has arrived.
+_MEDIA_DROP_STEP_DIVISOR = 4
+
+
+def _media_drop_target(excess: int, limit: int) -> int:
+    """Round *excess* up to a whole drop step of *limit*."""
+    if limit <= 0 or excess <= 0:
+        return 0
+    step = max(1, limit // _MEDIA_DROP_STEP_DIVISOR)
+    return -(-excess // step) * step
+
+
+def _cap_request_media(
+    msgs: list,
+    budget: int,
+    max_images: int = 0,
+) -> int:
+    """Replace the oldest base64 media with text until the rest fits.
+
+    *budget* bounds the base64 media bytes on the wire and *max_images*
+    their image count; 0 leaves that dimension unbounded.  Identical
+    payloads go out once, so dropping a block frees nothing while a
+    later copy remains.  Over a limit, media goes oldest first in whole
+    steps (see ``_MEDIA_DROP_STEP_DIVISOR``).  Returns the number of
+    blocks dropped.
+    """
+    slots = list(_iter_request_media_slots(msgs))
+    last_use: dict[str, int] = {}
+    for position, (_, _, _, source) in enumerate(slots):
+        last_use[str(_media_source_value(source, "data", ""))] = position
+    total_bytes = sum(len(data) for data in last_use)
+    total_images = sum(
+        1 for position in last_use.values() if slots[position][2] == "image"
+    )
+    bytes_to_drop = _media_drop_target(total_bytes - budget, budget)
+    images_to_drop = _media_drop_target(
+        total_images - max_images,
+        max_images,
+    )
+
+    freed_bytes = freed_images = dropped = 0
+    for position, (items, index, kind, source) in enumerate(slots):
+        if freed_bytes >= bytes_to_drop and freed_images >= images_to_drop:
+            break
+        if freed_bytes >= bytes_to_drop and kind != "image":
+            continue
+        data = str(_media_source_value(source, "data", ""))
+        items[index] = TextBlock(
+            type="text",
+            text=(
+                f"[Older {kind} omitted from model context to keep the "
+                f"request under the provider's size limit]"
+            ),
+        )
+        dropped += 1
+        if last_use[data] == position:
+            freed_bytes += len(data)
+            freed_images += kind == "image"
+    if dropped:
+        logger.info(
+            "Dropped %d older media block(s) to keep request media "
+            "within %d bytes / %d images (freed %d bytes, %d images)",
+            dropped,
+            budget,
+            max_images,
+            freed_bytes,
+            freed_images,
+        )
+    return dropped
 
 
 def _prepared_task_result(
@@ -1911,6 +2020,11 @@ def _create_file_block_support_formatter(
         supports_reasoning_content_relay
         and not requires_exact_reasoning_replay
     )
+    default_media_budget = (
+        _CLAUDE_API_MEDIA_BUDGET_BYTES
+        if (provider_id or "").strip().lower() in _CLAUDE_API_PROVIDER_IDS
+        else _DEFAULT_MEDIA_BUDGET_BYTES
+    )
 
     class FileBlockSupportFormatter(base_formatter_class):
         """Formatter with file block support for tool results."""
@@ -2105,6 +2219,20 @@ def _create_file_block_support_formatter(
                 normalized_msgs,
                 is_anthropic=is_anthropic_formatter,
             )
+            if is_anthropic_formatter or issubclass(
+                base_formatter_class,
+                OpenAIChatFormatter,
+            ):
+                media_budget = getattr(self, "max_request_media_bytes", None)
+                _cap_request_media(
+                    normalized_msgs,
+                    (
+                        default_media_budget
+                        if media_budget is None
+                        else media_budget
+                    ),
+                    _ANTHROPIC_MAX_IMAGES if is_anthropic_formatter else 0,
+                )
 
             # Per-wire-request dedup scope — second occurrence of the
             # same media source becomes a text placeholder. Set this only

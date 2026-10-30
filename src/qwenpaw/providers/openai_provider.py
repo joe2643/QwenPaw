@@ -157,6 +157,17 @@ class OpenAIProvider(Provider):
             "conversation history. 0 disables capping."
         ),
     )
+    max_request_media_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Budget (in bytes) for all base64 media in one request. "
+            "Over it, the oldest media in history is replaced with a text "
+            "placeholder so the request stays under the endpoint's size "
+            "limit. None uses the default for this provider family; 0 "
+            "disables the budget."
+        ),
+    )
 
     @property
     def _is_codex_oauth(self) -> bool:
@@ -714,6 +725,7 @@ class OpenAIProvider(Provider):
             context_size=self._get_context_size(model_id),
             formatter=_CappingOpenAIFormatter(
                 max_bytes=self.max_inline_media_bytes,
+                max_request_media_bytes=self.max_request_media_bytes,
                 relay_reasoning_content=self._get_relay_reasoning(model_id),
             ),
         )
