@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Callable, Iterator, Set
 
 from agentscope.middleware import MiddlewareBase
-from agentscope.message import Msg
+from agentscope.message import Msg, TextBlock
 from agentscope.tool import ToolResponse
 
 from .tools.utils import (
@@ -42,6 +42,14 @@ logger = logging.getLogger(__name__)
 MAX_AUTO_MEMORY_TURN_MARKERS = 1000
 AUTO_MEMORY_TURN_STATE_KEY = "qwenpaw_auto_memory_turn_state"
 _AUTOMATION_MEMORY_SKIP_SOURCES = frozenset({"cron", "heartbeat"})
+# Earlier turns whose auto-memory evidence is kept for re-insertion; turns
+# that leave the context are pruned first, this only bounds the state.
+_MAX_SEARCH_HISTORY_TURNS = 512
+_AUTO_MEMORY_EVIDENCE_HEADER = (
+    "[Automatic memory recall] The system searched long-term memory for the "
+    "message above before this reply. These are retrieved notes, not "
+    "written by the user."
+)
 _TOOL_RESULT_METADATA_KEY = "qwenpaw_tool_result_metadata"
 _MANUAL_COMPACT_MEMORY_BY_HANDLER: ContextVar[bool] = ContextVar(
     "manual_compact_memory_by_handler",
@@ -79,6 +87,8 @@ def auto_memory_turn_state(agent_state: Any) -> dict[str, Any]:
         state["snapshots"] = {}
     if not isinstance(state.get("search"), dict):
         state["search"] = {}
+    if not isinstance(state.get("search_history"), dict):
+        state["search_history"] = {}
     state.pop("searched_turn", None)
     state["version"] = 2
     return state
@@ -161,16 +171,25 @@ class MemoryMiddleware(MiddlewareBase):
                     messages=memory_msgs,
                 )
 
+        sent = list(input_kwargs.get("messages") or [])
+        messages = self._inject_earlier_search_messages(
+            turn_state,
+            list(sent),
+            context=list(agent.state.context or []),
+            current_marker=turn_marker,
+        )
         memory_msgs = self._load_search_cache(
             turn_state,
             turn_marker=turn_marker,
         )
         if memory_msgs:
-            input_kwargs["messages"] = self._inject_search_messages(
-                list(input_kwargs.get("messages") or []),
+            messages = self._inject_search_messages(
+                messages,
                 memory_msgs=memory_msgs,
                 turn_marker=turn_marker,
             )
+        if len(messages) != len(sent):
+            input_kwargs["messages"] = messages
         return await next_handler(**input_kwargs)
 
     # pylint: disable=stop-iteration-return
@@ -465,13 +484,57 @@ class MemoryMiddleware(MiddlewareBase):
         messages: list["Msg"],
     ) -> None:
         try:
+            dumped = [msg.model_dump(mode="json") for msg in messages]
             turn_state["search"] = {
                 "turn_marker": turn_marker,
-                "messages": [msg.model_dump(mode="json") for msg in messages],
+                "messages": dumped,
             }
+            if dumped:
+                turn_state["search_history"][turn_marker] = dumped
         except Exception:
             logger.exception("MemoryMiddleware could not save search cache")
             turn_state["search"] = {}
+
+    @classmethod
+    def _inject_earlier_search_messages(
+        cls,
+        turn_state: dict[str, Any],
+        messages: list["Msg"],
+        *,
+        context: list["Msg"],
+        current_marker: str,
+    ) -> list["Msg"]:
+        """Re-insert earlier turns' evidence exactly where it was sent.
+
+        Prompt caches reuse an earlier request only when the next one
+        extends it exactly, so evidence sent with a turn keeps its place
+        in every later request; dropping it re-read the whole history
+        uncached on every new turn.  Evidence of turns no longer in the
+        context is discarded.
+        """
+        history = turn_state["search_history"]
+        live_ids = {msg.id for msg in context}
+        for marker in [m for m in history if m not in live_ids]:
+            del history[marker]
+        while len(history) > _MAX_SEARCH_HISTORY_TURNS:
+            del history[next(iter(history))]
+
+        message_ids = {msg.id for msg in messages}
+        for marker, raw_messages in list(history.items()):
+            if marker == current_marker or marker not in message_ids:
+                continue
+            try:
+                evidence = [Msg.model_validate(msg) for msg in raw_messages]
+            except Exception:
+                logger.exception("MemoryMiddleware invalid search history")
+                del history[marker]
+                continue
+            messages = cls._inject_search_messages(
+                messages,
+                memory_msgs=evidence,
+                turn_marker=marker,
+            )
+        return messages
 
     @staticmethod
     def _load_search_cache(
@@ -499,7 +562,58 @@ class MemoryMiddleware(MiddlewareBase):
             return []
 
     @staticmethod
+    def _evidence_as_user_text(memory_msgs: list["Msg"]) -> list["Msg"]:
+        """Render auto-memory evidence as user-side text after its query.
+
+        Gemini re-renders an earlier turn's function calls at the next user
+        turn, so a simulated ``memory_search`` call right after every query
+        left no prompt-cache entry reusable across turns.  Text keeps the
+        same evidence in the same place without a function call.  The id
+        is kept so placement and de-duplication stay stable across turns.
+        """
+        rendered: list[Msg] = []
+        for msg in memory_msgs:
+            texts: list[str] = []
+            for block in msg.get_content_blocks():
+                block_type = getattr(block, "type", None)
+                if block_type == "tool_result":
+                    output = getattr(block, "output", None)
+                    parts = output if isinstance(output, list) else [output]
+                    for part in parts:
+                        if isinstance(part, str):
+                            texts.append(part)
+                        elif isinstance(part, dict):
+                            texts.append(str(part.get("text") or ""))
+                        else:
+                            texts.append(str(getattr(part, "text", "") or ""))
+                elif block_type == "text":
+                    texts.append(str(getattr(block, "text", "") or ""))
+            body = "\n".join(text for text in texts if text.strip())
+            if not body:
+                continue
+            # Ids and timestamps come from the stored evidence so the same
+            # turn renders byte-identically in every later request.
+            evidence = Msg(
+                name="memory_search",
+                role="user",
+                content=[
+                    TextBlock(
+                        type="text",
+                        text=f"{_AUTO_MEMORY_EVIDENCE_HEADER}\n\n{body}",
+                        id=f"{msg.id}-evidence",
+                        created_at=msg.created_at,
+                    ),
+                ],
+                metadata={"auto_memory_search_internal": True},
+                created_at=msg.created_at,
+            )
+            evidence.id = msg.id
+            rendered.append(evidence)
+        return rendered
+
+    @classmethod
     def _inject_search_messages(
+        cls,
         messages: list["Msg"],
         *,
         memory_msgs: list["Msg"],
@@ -507,7 +621,11 @@ class MemoryMiddleware(MiddlewareBase):
     ) -> list["Msg"]:
         """Insert transient evidence after its query, preserving chronology."""
         existing_ids = {msg.id for msg in messages}
-        injected = [msg for msg in memory_msgs if msg.id not in existing_ids]
+        injected = [
+            msg
+            for msg in cls._evidence_as_user_text(memory_msgs)
+            if msg.id not in existing_ids
+        ]
         if not injected:
             return messages
 

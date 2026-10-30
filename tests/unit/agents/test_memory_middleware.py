@@ -204,8 +204,59 @@ class TestOnModelCallAutomationSkip:
         ):
             await mw.on_model_call(agent, input_kwargs, next_handler)
 
-        assert input_kwargs["messages"] == [query, memory_msg]
+        assert [msg.id for msg in input_kwargs["messages"]] == [
+            query.id,
+            memory_msg.id,
+        ]
+        evidence_text = input_kwargs["messages"][1].get_text_content()
+        assert "remembered fact" in evidence_text
         assert agent.state.context == [query]
+
+    @pytest.mark.asyncio
+    async def test_search_evidence_is_sent_as_user_text(self):
+        """Gemini re-renders an earlier turn's function calls, so a
+        simulated memory_search call after every query left no cache entry
+        reusable at the next turn; plain text after the query keeps one."""
+        mm = _make_memory_manager()
+        mw = MemoryMiddleware(memory_manager=mm)
+        agent = _make_agent(source="user")
+        query = _user_msg()
+        memory_msg = Msg(
+            name="memory_search",
+            role="assistant",
+            content=[
+                ToolCallBlock(
+                    id="search-1",
+                    name="memory_search",
+                    input='{"query": "hello"}',
+                    state=ToolCallState.FINISHED,
+                ),
+                ToolResultBlock(
+                    id="search-1",
+                    name="memory_search",
+                    output=[TextBlock(text="remembered fact")],
+                    state=ToolResultState.SUCCESS,
+                ),
+            ],
+        )
+        agent.state.context = [query]
+        mm.auto_memory_search.return_value = {"msg": [query, memory_msg]}
+        input_kwargs = {"messages": [query]}
+
+        await mw.on_model_call(
+            agent,
+            input_kwargs,
+            AsyncMock(return_value="model_result"),
+        )
+
+        evidence = input_kwargs["messages"][1]
+        assert evidence.role == "user"
+        assert evidence.id == memory_msg.id
+        assert not evidence.has_content_blocks("tool_call")
+        assert not evidence.has_content_blocks("tool_result")
+        text = evidence.get_text_content()
+        assert "remembered fact" in text
+        assert "not written by the user" in text
 
     @pytest.mark.asyncio
     async def test_search_result_survives_follow_up_model_call(self):
@@ -298,7 +349,113 @@ class TestOnModelCallAutomationSkip:
             )
 
         assert mm.auto_memory_search.await_count == 2
-        assert evidence not in second_input["messages"]
+        # The earlier evidence stays with its own query; it never moves
+        # after the new one.
+        assert [msg.id for msg in second_input["messages"]] == [
+            first.id,
+            evidence.id,
+            second.id,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_next_turn_request_extends_the_previous_one(self):
+        """Prompt caches reuse an earlier request only when the next one
+        extends it exactly.  Dropping the previous turn's evidence made
+        every new turn re-read the whole history uncached."""
+        mm = _make_memory_manager()
+        agent = _make_agent(source="user")
+        agent.state = AgentState(session_id="session-1")
+        first = _user_msg("first", msg_id="turn-1")
+        second = _user_msg("second", msg_id="turn-2")
+        evidence_1 = Msg(
+            name="memory_search",
+            role="assistant",
+            content=[TextBlock(text="evidence one")],
+        )
+        evidence_2 = Msg(
+            name="memory_search",
+            role="assistant",
+            content=[TextBlock(text="evidence two")],
+        )
+        reply = Msg(
+            name="agent",
+            role="assistant",
+            content=[TextBlock(text="answer one")],
+        )
+        mm.auto_memory_search.side_effect = [{"msg": [first]}] * 2
+
+        with patch.object(
+            MemoryMiddleware,
+            "_extract_memory_messages",
+            side_effect=[[evidence_1], [evidence_2]],
+        ):
+            agent.state.context = [first]
+            first_turn = {"messages": [first, reply]}
+            await MemoryMiddleware(memory_manager=mm).on_model_call(
+                agent,
+                first_turn,
+                AsyncMock(return_value="first"),
+            )
+            # The next user turn rebuilds the agent from saved state.
+            agent.state = AgentState.model_validate(
+                agent.state.model_dump(mode="json"),
+            )
+            agent.state.context = [first, reply, second]
+            second_turn = {"messages": [first, reply, second]}
+            await MemoryMiddleware(memory_manager=mm).on_model_call(
+                agent,
+                second_turn,
+                AsyncMock(return_value="second"),
+            )
+
+        def dumped(messages: list) -> list:
+            return [msg.model_dump(mode="json") for msg in messages]
+
+        sent_first = dumped(first_turn["messages"])
+        sent_second = dumped(second_turn["messages"])
+        assert sent_second[: len(sent_first)] == sent_first
+        assert [msg.id for msg in second_turn["messages"]] == [
+            first.id,
+            evidence_1.id,
+            reply.id,
+            second.id,
+            evidence_2.id,
+        ]
+
+    @pytest.mark.asyncio
+    async def test_evidence_of_turns_gone_from_context_is_pruned(self):
+        mm = _make_memory_manager()
+        mw = MemoryMiddleware(memory_manager=mm)
+        agent = _make_agent(source="user")
+        first = _user_msg("first", msg_id="turn-1")
+        second = _user_msg("second", msg_id="turn-2")
+        evidence = Msg(
+            name="memory_search",
+            role="assistant",
+            content=[TextBlock(text="old evidence")],
+        )
+        mm.auto_memory_search.side_effect = [{"msg": [first]}, None]
+
+        with patch.object(
+            MemoryMiddleware,
+            "_extract_memory_messages",
+            side_effect=[[evidence], []],
+        ):
+            agent.state.context = [first]
+            await mw.on_model_call(
+                agent,
+                {"messages": [first]},
+                AsyncMock(return_value="first"),
+            )
+            # Context compression evicted the first turn.
+            agent.state.context = [second]
+            await mw.on_model_call(
+                agent,
+                {"messages": [second]},
+                AsyncMock(return_value="second"),
+            )
+
+        assert "turn-1" not in _turn_state(agent)["search_history"]
 
     @pytest.mark.asyncio
     async def test_untagged_user_message_does_not_search(self):
