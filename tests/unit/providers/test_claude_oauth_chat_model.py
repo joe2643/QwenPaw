@@ -843,8 +843,9 @@ async def test_call_api_forwards_constructor_generate_kwargs():
     await model._call_api("claude-opus-4-8", [user], tools=_TOOLS)
 
     sent = create_mock.await_args.kwargs
-    # Passthrough fields reached the wire.
-    assert sent["extra_body"] == {"speed": "fast"}
+    # Passthrough fields reached the wire (next to the message-thread
+    # ``thread`` field, which shares ``extra_body``).
+    assert sent["extra_body"]["speed"] == "fast"
     assert sent["stop_sequences"] == ["STOP"]
     # max_tokens came from Parameters (2048), not duplicated/overwritten.
     assert sent["max_tokens"] == 2048

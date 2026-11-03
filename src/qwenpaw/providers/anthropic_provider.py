@@ -126,9 +126,9 @@ def _unprefix_tool_name_heuristic(name: str) -> str:
 # strip pass gets a lossless round-trip even for originally
 # PascalCase-first names.  Kept as a ContextVar so concurrent agent
 # calls get independent maps.
-_TOOL_NAME_REVERSE_MAP: contextvars.ContextVar[dict[str, str] | None] = (
-    contextvars.ContextVar("claude_oauth_tool_name_reverse_map", default=None)
-)
+_TOOL_NAME_REVERSE_MAP: contextvars.ContextVar[
+    dict[str, str] | None
+] = contextvars.ContextVar("claude_oauth_tool_name_reverse_map", default=None)
 
 
 def _record_tool_name_mapping(original: str, prefixed: str) -> None:
@@ -594,9 +594,9 @@ def _add_cache_breakpoints(call_kwargs: dict[str, Any]) -> None:
 # the outer ``__call__`` can attach them to ``ChatUsage.metadata`` for
 # the recording layer.  ContextVar — concurrent agent calls each see
 # their own buffer.
-_CURRENT_CACHE_BUF: contextvars.ContextVar[dict[str, int] | None] = (
-    contextvars.ContextVar("claude_oauth_cache_buf", default=None)
-)
+_CURRENT_CACHE_BUF: contextvars.ContextVar[
+    dict[str, int] | None
+] = contextvars.ContextVar("claude_oauth_cache_buf", default=None)
 
 
 def _read_cache_into_buf(usage_obj: Any, buf: dict[str, int]) -> None:
@@ -715,6 +715,7 @@ async def _peek_stream_for_cache(
     sdk_stream: Any,
     cache_buf: dict[str, int] | None,
     requested_model: str | None = None,
+    recorder: Any = None,
 ) -> Any:
     """Pass-through wrapper around an Anthropic SDK ``AsyncStream`` that
     copies cache token counts out of the ``message_start`` event into
@@ -731,18 +732,25 @@ async def _peek_stream_for_cache(
     content (text or tool_use) — otherwise the agent loop would treat
     the empty response as a normal completion and the channel would go
     silent.
+
+    ``recorder`` (a :class:`claude_threads.TurnRecorder`) sees every
+    event, so a reply that streamed to ``message_stop`` can be continued
+    by the next request of its message thread.
     """
     actual_model: str | None = None
     response_id: str | None = None
     has_visible_content = False
     async for event in sdk_stream:
+        if recorder is not None:
+            recorder.observe(event)
         etype = getattr(event, "type", None)
         if etype == "message_start":
             msg = getattr(event, "message", None)
             if msg is not None:
                 if cache_buf is not None:
                     _read_cache_into_buf(
-                        getattr(msg, "usage", None), cache_buf
+                        getattr(msg, "usage", None),
+                        cache_buf,
                     )
                 actual_model = getattr(msg, "model", None)
                 response_id = getattr(msg, "id", None)
@@ -875,7 +883,7 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                 params_kwargs[key] = generate_kwargs[key]
 
         cred_kwargs: Dict[str, Any] = {
-            "api_key": api_key or "oauth-placeholder"
+            "api_key": api_key or "oauth-placeholder",
         }
         if client_kwargs.get("base_url"):
             cred_kwargs["base_url"] = client_kwargs["base_url"]
@@ -909,7 +917,59 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
         import anthropic
 
         self.client = anthropic.AsyncAnthropic(**client_kwargs)
+        # Betas the client sends on every request; a thread request has
+        # to repeat them in its own ``anthropic-beta`` header.
+        self._base_betas = str(
+            (client_kwargs.get("default_headers") or {}).get(
+                "anthropic-beta",
+                "",
+            ),
+        )
         self._install_wrappers()
+
+    async def _send_with_thread(
+        self,
+        original_create: Any,
+        call_kwargs: Dict[str, Any],
+    ) -> "tuple[Any, Any]":
+        """Send *call_kwargs* as a message-thread request when possible.
+
+        Returns ``(result, plan)``; ``plan`` is ``None`` when the request
+        went out without a thread.  A continue the API can no longer
+        serve is replayed once as a full create; a request shape threads
+        do not support goes out exactly as it would without threads, and
+        that model stays off threads for a while.
+        """
+        from . import claude_threads
+
+        plan = claude_threads.plan_request(
+            call_kwargs,
+            base_betas=self._base_betas,
+        )
+        while plan is not None:
+            plan.log()
+            try:
+                return await original_create(**plan.kwargs), plan
+            except anthropic.APIStatusError as exc:
+                code = claude_threads.thread_error_code(exc)
+                if code == claude_threads.UNSUPPORTED_ERROR_CODE:
+                    logger.warning(
+                        "Claude threads unsupported for %s (%s); "
+                        "sending without a thread",
+                        plan.model,
+                        sanitize_log_value(str(exc)),
+                    )
+                    claude_threads.STORE.disable(plan.model)
+                    plan = None
+                elif (
+                    plan.mode == "continue"
+                    and code in claude_threads.REPLAY_ERROR_CODES
+                ):
+                    plan = plan.replay(code)
+                else:
+                    raise
+        _add_cache_breakpoints(call_kwargs)
+        return await original_create(**call_kwargs), None
 
     def _install_wrappers(self) -> None:
         original_create = self.client.messages.create
@@ -924,14 +984,17 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                 self._identity,
             )
             _strip_haiku_incompatible_kwargs(call_kwargs)
-            _add_cache_breakpoints(call_kwargs)
 
             # Per-call buffer set by the outer ``__call__`` wrapper.
             # Absent when the model is invoked outside our wrapper
             # (e.g., direct ``client.messages.create`` access).
             cache_buf = _CURRENT_CACHE_BUF.get()
             requested_model = call_kwargs.get("model")
-            result = await original_create(**call_kwargs)
+            result, plan = await self._send_with_thread(
+                original_create,
+                call_kwargs,
+            )
+            recorder = plan.recorder() if plan is not None else None
 
             if call_kwargs.get("stream"):
                 # Always wrap: even without a cache buffer we want
@@ -942,6 +1005,7 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                         result,
                         cache_buf,
                         requested_model,
+                        recorder,
                     ),
                 )
 
@@ -967,6 +1031,8 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                     or "unknown",
                     response_id=getattr(result, "id", None),
                 )
+            if recorder is not None:
+                recorder.finish_message(result)
             return result
 
         self.client.messages.create = _wrapped_create  # type: ignore[method-assign]
@@ -1495,7 +1561,7 @@ class AnthropicProvider(Provider):
                     max_output_length_source="api",
                     max_input_length=max_in,
                     generate_kwargs={"max_tokens": gen_max},
-                )
+                ),
             )
         return out
 
@@ -1575,7 +1641,9 @@ class AnthropicProvider(Provider):
                 error_kind=(
                     "permission_denied"
                     if status in (401, 403)
-                    else "model_not_found" if status == 404 else None
+                    else "model_not_found"
+                    if status == 404
+                    else None
                 ),
             )
         except Exception as exc:
@@ -1661,7 +1729,7 @@ class AnthropicProvider(Provider):
             oauth_headers = dict(client_kwargs.get("default_headers") or {})
             oauth_headers.update(auth.default_headers())
             oauth_generate_kwargs = self.get_effective_generate_kwargs(
-                model_id
+                model_id,
             )
             if self.fast_mode and _model_supports_fast_mode(model_id):
                 # Append the fast-mode beta to whatever auth.default_headers
@@ -1676,7 +1744,7 @@ class AnthropicProvider(Provider):
                 # into the request body root, which is where the CLI puts
                 # ``speed`` (see fast-mode-2026-02-01 wire shape).
                 extra_body = dict(
-                    oauth_generate_kwargs.get("extra_body") or {}
+                    oauth_generate_kwargs.get("extra_body") or {},
                 )
                 extra_body["speed"] = "fast"
                 oauth_generate_kwargs["extra_body"] = extra_body
@@ -2058,17 +2126,17 @@ class _AnthropicChatModelCompat:
                 if self._qp_default_headers:
                     client_kwargs["default_headers"] = self._qp_default_headers
                 if self._qp_auth_mode == "auth_token":
-                    client_kwargs["auth_token"] = (
-                        self.credential.api_key.get_secret_value()
-                    )
+                    client_kwargs[
+                        "auth_token"
+                    ] = self.credential.api_key.get_secret_value()
                     if self._qp_strip_http_client is not None:
-                        client_kwargs["http_client"] = (
-                            self._qp_strip_http_client
-                        )
+                        client_kwargs[
+                            "http_client"
+                        ] = self._qp_strip_http_client
                 else:
-                    client_kwargs["api_key"] = (
-                        self.credential.api_key.get_secret_value()
-                    )
+                    client_kwargs[
+                        "api_key"
+                    ] = self.credential.api_key.get_secret_value()
 
                 self._qp_cached_client = anthropic.AsyncAnthropic(
                     **client_kwargs,
