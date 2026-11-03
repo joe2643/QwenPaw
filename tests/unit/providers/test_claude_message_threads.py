@@ -437,6 +437,86 @@ class TestPlanFallsBackToCreate:
         assert plan.mode == "create"
 
 
+# Another provider's reply (agy/Gemini, an API-key model…) as CoPaw
+# formats it for Claude: a non-``toolu_`` tool id, no thinking block.
+OTHER_REPLY = {
+    "role": "assistant",
+    "content": [
+        {"type": "text", "text": "Checking."},
+        {
+            "type": "tool_use",
+            "id": "call_7f3a",
+            "name": "mcp_Bash",
+            "input": {"cmd": "pwd"},
+        },
+    ],
+}
+OTHER_RESULT = {
+    "role": "user",
+    "content": [
+        {
+            "type": "tool_result",
+            "tool_use_id": "call_7f3a",
+            "content": [{"type": "text", "text": "/home"}],
+        },
+    ],
+}
+
+
+class TestSwitchingModels:
+    def test_first_claude_call_after_another_model_creates(self):
+        plan = claude_threads.plan_request(
+            _kwargs([U1, OTHER_REPLY, OTHER_RESULT]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "create"
+        assert len(plan.kwargs["messages"]) == 3
+
+    def test_thread_started_after_a_switch_continues_next_call(self):
+        hist = [U1, OTHER_REPLY, OTHER_RESULT]
+        claude_threads.plan_request(
+            _kwargs(hist),
+            base_betas=BASE_BETAS,
+        ).recorder().finish_message(_response("msg_c1"))
+        plan = claude_threads.plan_request(
+            _kwargs([*hist, A1, R1]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "continue"
+        assert plan.kwargs["messages"] == [R1]
+
+    def test_other_model_turn_between_claude_turns_creates(self):
+        """Claude → other model → Claude: the latest reply is not
+        Claude's, so the old thread must not be continued."""
+        _register_turn_one()
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1, OTHER_REPLY, OTHER_RESULT]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "create"
+        assert len(plan.kwargs["messages"]) == 5
+
+    def test_reply_replaced_by_other_model_creates(self):
+        """Claude answered and was recorded, but CoPaw kept another
+        model's answer to the same request (a fallback retry)."""
+        _register_turn_one()
+        plan = claude_threads.plan_request(
+            _kwargs([U1, OTHER_REPLY, OTHER_RESULT]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "create"
+        assert plan.reason == "reply changed locally"
+
+    def test_switch_between_claude_models_creates(self):
+        _register_turn_one()
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1], model="claude-opus-4-8"),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "create"
+        assert "model" in plan.reason
+
+
 class TestRecorderSkipsUnstorableTurns:
     def _plan(self):
         return claude_threads.plan_request(
