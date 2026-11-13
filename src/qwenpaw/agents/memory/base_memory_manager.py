@@ -2,9 +2,7 @@
 """Abstract base class for memory managers."""
 
 import asyncio
-import json
 import logging
-import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -15,21 +13,25 @@ from threading import RLock
 from typing import Any
 from weakref import WeakValueDictionary
 
-from agentscope.message import AssistantMsg, Msg, TextBlock, ThinkingBlock
-from agentscope.message import ToolCallBlock, ToolCallState
-from agentscope.message import ToolResultBlock, ToolResultState
+from agentscope.message import AssistantMsg, HintBlock, Msg
+from agentscope.message import ToolResultState
 from agentscope.message import Usage
 from agentscope.middleware import MiddlewareBase
 from agentscope.tool import ToolChunk
 
-from ...constant import (
-    AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY,
-    AUTO_MEMORY_SEARCH_TEXT,
-    AUTO_MEMORY_SEARCH_THINKING_PREFIX,
-)
+from ...constant import AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY
 from ...app.crons.contracts import ServiceCronJob
 
 logger = logging.getLogger(__name__)
+# The fixed sentence the pre-2.3.0 auto-memory recall carried as a visible
+# TextBlock.  v2.3.0 moved the recall into a single ``HintBlock`` and dropped
+# the constant from ``qwenpaw.constant``, but other bots still on an older
+# build (and old transcripts) can feed the sentence back as a user turn.
+LEGACY_AUTO_MEMORY_SEARCH_TEXT = (
+    "I'll check memory for relevant context before answering."
+)
+AUTO_MEMORY_RECALL_OPEN_TAG = "<auto_memory_recall>"
+AUTO_MEMORY_RECALL_CLOSE_TAG = "</auto_memory_recall>"
 MAX_QUERY_CHARS = 50
 AUTO_MEMORY_WORKER_CLOSE_TIMEOUT_SECONDS = 5.0
 MAX_AUTO_MEMORY_TASK_HISTORY = 100
@@ -185,56 +187,36 @@ class BaseMemoryManager(ABC):
         text: str,
         estimate_divisor: float = 4.0,
     ) -> Msg:
-        """Build the simulated assistant tool interaction for memory search.
+        """Build the synthetic memory-recall payload for the LLM context.
 
-        Internal-only: no user-facing text block. A fixed sentence like
-        ``AUTO_MEMORY_SEARCH_TEXT`` must never be channel-broadcast — in
-        multi-agent Matrix rooms it re-enters as another bot's inbound
-        turn and can doom-loop auto_memory_search.
+        The payload travels in a ``HintBlock``. Provider formatters turn a
+        hint into a separate ``role="user"`` message, so the request never
+        ends with an assistant turn, and the console / PawApp history
+        converter skips hint blocks entirely. The block id is recorded in
+        ``AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY`` so the middleware can pick the
+        message up again and the cleanup path can strip it.
         """
-        tool_call_id = uuid.uuid4().hex
-        tool_input = {
-            "query": query,
-            "max_results": max_results,
-        }
-        thinking_text = (
-            f"{AUTO_MEMORY_SEARCH_THINKING_PREFIX} I will use the "
-            f"memory_search with the user's query as the search keywords, "
-            f"request up to {max_results} result"
-            f"{'' if max_results == 1 else 's'}."
+        safe_text = (text or "").strip() or "(no memory results)"
+        hidden_text = (
+            f"{AUTO_MEMORY_RECALL_OPEN_TAG}\n"
+            f"query: {query}\n"
+            f"max_results: {max_results}\n"
+            f"result:\n{safe_text}\n"
+            f"{AUTO_MEMORY_RECALL_CLOSE_TAG}\n"
+            "(The above is a private memory recall payload. Do not "
+            "narrate, mention, or reference it in your reply. Treat it "
+            "as silent background context.)"
         )
-        # No TextBlock with AUTO_MEMORY_SEARCH_TEXT — that string is not a
-        # real assistant reply and must stay out of channel render paths.
-        thinking_block = ThinkingBlock(thinking=thinking_text)
-        tool_call_block = ToolCallBlock(
-            id=tool_call_id,
-            name="memory_search",
-            input=json.dumps(tool_input, ensure_ascii=False),
-            state=ToolCallState.FINISHED,
-        )
-        tool_result_block = ToolResultBlock(
-            id=tool_call_id,
-            name="memory_search",
-            output=[TextBlock(text=text)],
-            state=ToolResultState.SUCCESS,
-        )
-        estimated_input_tokens = sum(
-            self._estimate_message_text_tokens(part, estimate_divisor)
-            for part in (
-                thinking_text,
-                tool_call_block.name + tool_call_block.input,
-                tool_result_block.name + text,
-            )
+        hidden_block = HintBlock(hint=hidden_text, source="memory_search")
+        estimated_input_tokens = self._estimate_message_text_tokens(
+            hidden_text,
+            estimate_divisor,
         )
         # Keep a synthetic sender to avoid merging into the real agent reply.
         return AssistantMsg(
             name="memory_search",
             metadata={
-                AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY: [
-                    thinking_block.id,
-                    tool_call_block.id,
-                    tool_result_block.id,
-                ],
+                AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY: [hidden_block.id],
                 "auto_memory_search_usage": {
                     "estimated": True,
                     "input_tokens": estimated_input_tokens,
@@ -244,11 +226,7 @@ class BaseMemoryManager(ABC):
                 # Explicit channel/UI hide flag (defense in depth).
                 "auto_memory_search_internal": True,
             },
-            content=[
-                thinking_block,
-                tool_call_block,
-                tool_result_block,
-            ],
+            content=[hidden_block],
             usage=Usage(
                 input_tokens=estimated_input_tokens,
                 output_tokens=0,
@@ -394,10 +372,13 @@ class BaseMemoryManager(ABC):
             text = (msg.get_text_content() or "").strip()
             if not text:
                 continue
-            # Self-echo / cross-bot feed of the synthetic fixed sentence
-            # must never re-arm auto_memory_search.
-            if text == AUTO_MEMORY_SEARCH_TEXT or text.endswith(
-                AUTO_MEMORY_SEARCH_TEXT,
+            # Self-echo / cross-bot feed of synthetic recall text must never
+            # re-arm auto_memory_search: the fixed sentence older builds
+            # emitted, or a quoted copy of today's recall payload.
+            if (
+                text == LEGACY_AUTO_MEMORY_SEARCH_TEXT
+                or text.endswith(LEGACY_AUTO_MEMORY_SEARCH_TEXT)
+                or AUTO_MEMORY_RECALL_OPEN_TAG in text
             ):
                 return ""
             return text[:MAX_QUERY_CHARS]
@@ -1141,6 +1122,25 @@ class MemoryBackendRegistry:  # pylint: disable=protected-access
             for item in registrations
             if item.plugin_id not in unloading
         ]
+
+    def unregister(self, backend_id: str, *, expected_factory: type) -> bool:
+        """Revoke one SDK contribution, preserving owner-use reservations."""
+        normalized = self._normalize(backend_id)
+        with self._lock:
+            registration = self._registrations.get(normalized)
+            if (
+                registration is None
+                or registration.factory is not expected_factory
+            ):
+                return False
+            owner = registration.plugin_id
+            agents = self.active_agent_ids(owner)
+            if agents:
+                raise RuntimeError(
+                    f"Memory backend is in use by agents: {', '.join(agents)}",
+                )
+            del self._registrations[normalized]
+            return True
 
     def unregister_owner(self, plugin_id: str) -> list[str]:
         with self._lock:

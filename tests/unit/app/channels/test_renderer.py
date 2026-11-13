@@ -214,10 +214,17 @@ class TestMessageToParts:
         assert r.message_to_parts(msg) == []
 
     def test_auto_memory_search_echo_stays_silent(self):
-        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
+        # v2.3.0 removed the constant (the recall now travels in a
+        # HintBlock); the renderer keeps the legacy sentence locally so an
+        # echo from an old session history is still dropped.
+        from qwenpaw.app.channels.renderer import (
+            _LEGACY_AUTO_MEMORY_SEARCH_TEXT,
+        )
 
         r = MessageRenderer()
-        msg = _mk_message([TextContent(text=AUTO_MEMORY_SEARCH_TEXT)])
+        msg = _mk_message(
+            [TextContent(text=_LEGACY_AUTO_MEMORY_SEARCH_TEXT)],
+        )
         assert r.message_to_parts(msg) == []
 
     def test_image_content_passthrough(self):
@@ -755,3 +762,32 @@ class TestStreamingChunkSplitting:
         )
         assert len(streaming_channel.end_calls) == ends_after_first_split + 1
         assert buffers["message"] == "c"
+
+
+# ---------------------------------------------------------------------------
+# CJK emphasis normalization (channel outbound Markdown)
+# ---------------------------------------------------------------------------
+
+
+class TestCjkEmphasisNormalization:
+    def test_markdown_channel_repairs_cjk_emphasis(self):
+        r = MessageRenderer(RenderStyle(supports_markdown=True))
+        msg = _mk_message(
+            [TextContent(text="**没有改动任何设置。**所有内容")],
+        )
+        parts = r.message_to_parts(msg)
+        assert parts[0].text == "**没有改动任何设置**。所有内容"
+
+    def test_plain_channel_leaves_text_untouched(self):
+        r = MessageRenderer(
+            RenderStyle(supports_markdown=False, supports_code_fence=False),
+        )
+        source = "**没有改动任何设置。**所有内容"
+        msg = _mk_message([TextContent(text=source)])
+        assert r.message_to_parts(msg)[0].text == source
+
+    def test_code_fence_is_preserved(self):
+        r = MessageRenderer()
+        source = "```\n**代码。**后\n```"
+        msg = _mk_message([TextContent(text=source)])
+        assert r.message_to_parts(msg)[0].text == source

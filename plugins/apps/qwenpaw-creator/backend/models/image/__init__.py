@@ -24,6 +24,7 @@ from models.image.gemini_provider import GeminiImageModel
 from models.image.ark_provider import ArkImageModel
 from models.image.bfl_provider import BFLImageModel
 from models.image.ideogram_provider import IdeogramImageModel
+from models.image.minimax_provider import MiniMaxImageModel
 
 # Local fork providers: Codex OAuth gpt-image-2 and xAI Grok Imagine.
 from models.image.codex_image2_provider import (
@@ -54,8 +55,10 @@ __all__ = [
     "ArkImageModel",
     "BFLImageModel",
     "IdeogramImageModel",
+    "MiniMaxImageModel",
     "get_image_backend",
     "get_image_model",
+    "image_backend_for_protocol",
     "generate_image",
     "poll_image_translate_task",
 ]
@@ -68,6 +71,7 @@ _PROVIDERS: dict[str, type[BaseImageModel]] = {
     "ARK": ArkImageModel,
     "BFL": BFLImageModel,
     "IDEOGRAM": IdeogramImageModel,
+    "MINIMAX": MiniMaxImageModel,
     "CODEX_IMAGE2": CodexImage2Model,
     "GROK_IMAGINE": GrokImagineImageModel,
 }
@@ -92,18 +96,11 @@ def _normalized_backend(value: str) -> str:
 def _is_maas_endpoint(base_url: str) -> bool:
     """True when *base_url*'s host is maas.aliyuncs.com or a subdomain.
 
-    Hostname parsing (instead of substring matching) keeps lookalike
-    URLs such as ``https://evil.example/.maas.aliyuncs.com`` from
-    selecting the DashScope backend.
+    Delegates to ``model_config.is_maas_endpoint``: the media transport
+    classifies the same host to pick an upload route, and two private copies
+    of the match are how a backend and its transport start disagreeing.
     """
-    candidate = base_url if "://" in base_url else f"//{base_url}"
-    try:
-        hostname = (urlsplit(candidate).hostname or "").casefold()
-    except ValueError:
-        return False
-    return hostname == "maas.aliyuncs.com" or hostname.endswith(
-        ".maas.aliyuncs.com",
-    )
+    return model_config.is_maas_endpoint(base_url)
 
 
 def _is_dashscope_image_model(model_name: str) -> bool:
@@ -144,6 +141,8 @@ def _detect_backend_from_names(model_name: str, base_url: str) -> str | None:
         return "BFL"
     if model_name.startswith("ideogram") or "ideogram.ai" in base_url:
         return "IDEOGRAM"
+    if model_name.startswith("image-01") or "minimax" in base_url:
+        return "MINIMAX"
     if (
         _is_dashscope_image_model(model_name)
         or "multimodal-generation" in base_url
@@ -216,8 +215,8 @@ def get_image_backend() -> str:
             configured_host,
         )
     if isinstance(user_cfg, dict) and user_cfg.get("enabled"):
-        protocol = str(user_cfg.get("protocol") or "").casefold()
-        protocol_backend = _backend_for_protocol(protocol)
+        protocol = str(user_cfg.get("protocol") or "")
+        protocol_backend = image_backend_for_protocol(protocol)
         if protocol_backend is not None:
             logger.info(
                 "Image backend from protocol %s: %s",
@@ -254,26 +253,38 @@ def get_image_backend() -> str:
     return "OPENAI"
 
 
-def _backend_for_protocol(protocol: str) -> str | None:
-    """Map a persisted protocol label onto a provider switch."""
+def image_backend_for_protocol(protocol: str) -> str | None:
+    """Map a persisted protocol label onto a provider switch.
 
-    if is_codex_image2_protocol(protocol):
+    Single source of truth: the request-scoped value written by
+    ``api.model_routes.request_tool_configs`` and the persisted-config
+    fallback above both call here, so a provider cannot be wired into
+    one caller and missed in the other. Casefolded internally, so a
+    caller may pass the label exactly as the UI stores it.
+    """
+
+    p = protocol.casefold()
+    # Local fork providers are matched first: their labels are specific
+    # and must not fall through to a generic vendor match below.
+    if is_codex_image2_protocol(p):
         return "CODEX_IMAGE2"
-    if is_grok_imagine_protocol(protocol):
+    if is_grok_imagine_protocol(p):
         return "GROK_IMAGINE"
-    if "dashscope" in protocol or "百炼" in protocol:
+    if "dashscope" in p or "百炼" in p:
         return "DASHSCOPE"
-    if "token plan" in protocol or "tokenplan" in protocol:
+    if model_config.is_token_plan_protocol(p):
         return "DASHSCOPE"
-    if "gemini" in protocol:
+    if "gemini" in p:
         return "GEMINI"
-    if "volcano" in protocol or "火山" in protocol or "ark" in protocol:
+    if "volcano" in p or "火山" in p or "ark" in p:
         return "ARK"
-    if "flux" in protocol or "black forest" in protocol or "bfl" in protocol:
+    if "flux" in p or "black forest" in p or "bfl" in p:
         return "BFL"
-    if "ideogram" in protocol:
+    if "ideogram" in p:
         return "IDEOGRAM"
-    if "openai" in protocol:
+    if "minimax" in p or "海螺" in p:
+        return "MINIMAX"
+    if "openai" in p:
         return "OPENAI"
     return None
 

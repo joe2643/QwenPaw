@@ -124,6 +124,10 @@ class TestIsAutomationRequest:
         agent = _make_agent(source="HeartBeat")
         assert MemoryMiddleware._is_automation_request(agent) is True
 
+    def test_portability_adaptation_source(self):
+        agent = _make_agent(source="portability_adaptation")
+        assert MemoryMiddleware._is_automation_request(agent) is True
+
     def test_user_source(self):
         agent = _make_agent(source="user")
         assert MemoryMiddleware._is_automation_request(agent) is False
@@ -257,6 +261,86 @@ class TestOnModelCallAutomationSkip:
         text = evidence.get_text_content()
         assert "remembered fact" in text
         assert "not written by the user" in text
+
+    @pytest.mark.asyncio
+    async def test_hint_block_recall_is_injected_as_user_text(self):
+        """Since v2.3.0 the memory manager delivers the recall as a single
+        ``HintBlock`` (no tool call/result, no text block).  The evidence
+        must still reach the model as user-side text after its query, and
+        keep that place, byte for byte, at the next turn."""
+        from qwenpaw.agents.memory.base_memory_manager import (
+            BaseMemoryManager,
+        )
+
+        mm = _make_memory_manager()
+        agent = _make_agent(source="user")
+        agent.state = AgentState(session_id="session-1")
+        first = _user_msg("first", msg_id="turn-1")
+        second = _user_msg("second", msg_id="turn-2")
+        reply = Msg(
+            name="agent",
+            role="assistant",
+            content=[TextBlock(text="answer one")],
+        )
+        # The real payload builder; it only needs the class's static
+        # token estimator, so the class itself stands in for ``self``.
+        memory_msg = BaseMemoryManager._build_auto_memory_search_msg(
+            BaseMemoryManager,
+            query="first",
+            max_results=3,
+            text="remembered fact",
+        )
+        assert memory_msg.has_content_blocks("hint")
+        assert not memory_msg.has_content_blocks("tool_result")
+        assert not memory_msg.has_content_blocks("text")
+        mm.auto_memory_search.side_effect = [
+            {"msg": [first, memory_msg]},
+            None,
+        ]
+
+        agent.state.context = [first]
+        first_turn = {"messages": [first]}
+        await MemoryMiddleware(memory_manager=mm).on_model_call(
+            agent,
+            first_turn,
+            AsyncMock(return_value="first"),
+        )
+
+        assert [msg.id for msg in first_turn["messages"]] == [
+            first.id,
+            memory_msg.id,
+        ]
+        evidence = first_turn["messages"][1]
+        assert evidence.role == "user"
+        assert not evidence.has_content_blocks("hint")
+        assert not evidence.has_content_blocks("tool_call")
+        text = evidence.get_text_content()
+        assert "remembered fact" in text
+        assert "not written by the user" in text
+        # The transient evidence never enters the stored context.
+        assert agent.state.context == [first]
+
+        # The next user turn rebuilds the agent from saved state.
+        agent.state = AgentState.model_validate(
+            agent.state.model_dump(mode="json"),
+        )
+        agent.state.context = [first, reply, second]
+        second_turn = {"messages": [first, reply, second]}
+        await MemoryMiddleware(memory_manager=mm).on_model_call(
+            agent,
+            second_turn,
+            AsyncMock(return_value="second"),
+        )
+
+        assert [msg.id for msg in second_turn["messages"]] == [
+            first.id,
+            memory_msg.id,
+            reply.id,
+            second.id,
+        ]
+        assert second_turn["messages"][1].model_dump(
+            mode="json",
+        ) == evidence.model_dump(mode="json")
 
     @pytest.mark.asyncio
     async def test_search_result_survives_follow_up_model_call(self):

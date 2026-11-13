@@ -102,7 +102,10 @@ export function ClaudeLoginModal({
               value={code}
               onChange={(e) => setCode(e.target.value)}
               onPressEnter={finishLogin}
-              placeholder={t("claudeAuth.codePlaceholder", "Paste the code here")}
+              placeholder={t(
+                "claudeAuth.codePlaceholder",
+                "Paste the code here",
+              )}
               autoComplete="off"
               spellCheck={false}
             />

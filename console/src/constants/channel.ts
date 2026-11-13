@@ -14,8 +14,9 @@ export const CHANNELS = {
   sip: "sip",
   wecom: "wecom",
   xiaoyi: "xiaoyi",
-  weixin: "weixin",
+  wechat: "wechat",
   whatsapp: "whatsapp",
+  signal: "signal",
   yuanbao: "yuanbao",
 };
 
@@ -35,7 +36,8 @@ export const CHANNEL_COLORS: Record<string, string> = {
   sip: "cyan",
   wecom: "olive",
   xiaoyi: "cyan",
-  weixin: "green",
+  wechat: "green",
   whatsapp: "green",
+  signal: "blue",
   yuanbao: "lime",
 };

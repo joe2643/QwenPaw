@@ -519,18 +519,15 @@ class TestAutoMemorySearchSanitization:
             "estimate_divisor": 2,
         }
         assert msg.metadata.get("auto_memory_search_internal") is True
-        # Must not include the user-facing fixed sentence TextBlock.
-        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
-
-        assert not any(
-            getattr(b, "type", None) == "text"
-            and getattr(b, "text", None) == AUTO_MEMORY_SEARCH_TEXT
-            for b in msg.content
-        )
-        assert len(msg.content) == 3  # thinking + tool_call + tool_result
+        # v2.3.0: the recall travels in one HintBlock — no user-facing
+        # text block, no simulated tool call/result.
+        assert [getattr(b, "type", None) for b in msg.content] == ["hint"]
+        assert "remembered fact" in msg.content[0].hint
 
     def test_build_query_skips_auto_memory_fixed_sentence(self, manager):
-        from qwenpaw.constant import AUTO_MEMORY_SEARCH_TEXT
+        from qwenpaw.agents.memory.base_memory_manager import (
+            LEGACY_AUTO_MEMORY_SEARCH_TEXT as AUTO_MEMORY_SEARCH_TEXT,
+        )
 
         messages = [
             Msg(
@@ -548,6 +545,21 @@ class TestAutoMemorySearchSanitization:
                 content=[
                     TextBlock(text=f"Pivot: {AUTO_MEMORY_SEARCH_TEXT}"),
                 ],
+            ),
+        ]
+        assert manager._build_query(messages) == ""
+
+        # A quoted copy of today's recall payload must not re-arm it either.
+        recall = manager._build_auto_memory_search_msg(
+            query="hello",
+            max_results=2,
+            text="remembered fact",
+        )
+        messages = [
+            Msg(
+                name="user",
+                role="user",
+                content=[TextBlock(text=recall.content[0].hint)],
             ),
         ]
         assert manager._build_query(messages) == ""

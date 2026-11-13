@@ -1,16 +1,18 @@
+import { ChatGPTAccountPanel } from "../cards/ChatGPTAccountPanel";
+import { OAuthConfirmModal } from "@/pages/Chat/ModelSelector/OAuthConfirmModal";
+import { SharedModal } from "@/components/interaction/SharedModal";
+import { Switch, theme } from "antd";
 import { useState, useEffect, useMemo, useRef } from "react";
 import type { KeyboardEvent, ReactNode, UIEvent } from "react";
 import {
+  Modal,
   Form,
   Input,
   InputNumber,
-  Modal,
   Button,
   Select,
   Radio,
-  Switch,
 } from "@agentscope-ai/design";
-import { theme } from "antd";
 import {
   EFFORT_LEVELS,
   THINKING_DISPLAYS,
@@ -29,16 +31,19 @@ import {
 } from "./codexReasoningConfig";
 import { useAppMessage } from "../../../../../hooks/useAppMessage";
 import {
-  ApiOutlined,
-  CloseOutlined,
-  DownOutlined,
-  RightOutlined,
+  Plug as ApiOutlined,
+  X as CloseOutlined,
+  ChevronDown as DownOutlined,
+  ChevronRight as RightOutlined,
+} from "lucide-react";
+import {
   CheckCircleFilled,
   CloseCircleFilled,
   CopyOutlined,
   ReloadOutlined,
 } from "@ant-design/icons";
 import type {
+  ActiveModelsInfo,
   BaseUrlOption,
   ClaudeOAuthStatus,
   CodexOAuthStatus,
@@ -47,8 +52,10 @@ import type {
 import api from "../../../../../api";
 import { useTranslation } from "react-i18next";
 import { getLocalizedTestConnectionMessage } from "./testConnectionMessage";
-import { getValidApiKeyPrefixes, validateApiKey } from "../../apiKeyValidation";
+import { getValidApiKeyPrefixes } from "../../apiKeyValidation";
 import styles from "../../index.module.less";
+import { ProviderConnectionFields } from "./ProviderConnectionFields";
+import { ProviderApiKeyLink } from "../ProviderApiKeyLink";
 
 interface ProviderConfigFormValues
   extends Omit<
@@ -73,7 +80,7 @@ interface JsonCodeEditorProps {
 function highlightJson(text: string): ReactNode[] {
   const tokens: ReactNode[] = [];
   const pattern =
-    /("(?:\\.|[^"\\])*")(\s*:)?|\btrue\b|\bfalse\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}\[\],:]/g;
+    /("(?:\\.|[^"\\])*")(\s*:)?|\btrue\b|\bfalse\b|\bnull\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -631,10 +638,13 @@ function CodexReasoningSection({
 
 interface ProviderConfigModalProps {
   provider: {
+    enabled?: boolean;
+    supports_oauth?: boolean;
     id: string;
     name: string;
     api_key?: string;
     api_key_prefix?: string;
+    require_api_key?: boolean;
     api_key_prefixes?: string[];
     base_url?: string;
     is_custom: boolean;
@@ -642,13 +652,12 @@ interface ProviderConfigModalProps {
     chat_model: string;
     support_connection_check: boolean;
     generate_kwargs: Record<string, unknown>;
-    require_api_key?: boolean;
     custom_headers?: Record<string, string>;
     auth_mode?: "api_key" | "auth_token";
     fast_mode?: boolean;
     meta?: Record<string, unknown>;
   };
-  activeModels: any;
+  activeModels: ActiveModelsInfo | null;
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
@@ -662,6 +671,11 @@ export function ProviderConfigModal({
   onSaved,
 }: ProviderConfigModalProps) {
   const { t } = useTranslation();
+  const subscription = provider.id === "openai-chatgpt";
+  const providerName = subscription
+    ? t("models.providerVariants.chatgpt")
+    : provider.name;
+  const [oauthOpen, setOAuthOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
@@ -682,6 +696,8 @@ export function ProviderConfigModal({
   );
   const selectedChatModel = Form.useWatch("chat_model", form);
   const canEditBaseUrl = !provider.freeze_url;
+  const defaultChatModel =
+    provider.chat_model || (provider.is_custom ? "OpenAIChatModel" : undefined);
 
   const baseUrlOptions = useMemo<BaseUrlOption[]>(() => {
     const raw = provider.meta?.base_url_options;
@@ -884,7 +900,7 @@ export function ProviderConfigModal({
 
   const validApiKeyPrefixes = useMemo(
     () => getValidApiKeyPrefixes(provider),
-    [provider.api_key_prefix, provider.api_key_prefixes],
+    [provider],
   );
 
   const apiKeyPlaceholder = useMemo(() => {
@@ -896,8 +912,12 @@ export function ProviderConfigModal({
         prefix: validApiKeyPrefixes.join(", "),
       });
     }
-    return t("models.enterApiKeyOptional");
-  }, [provider.api_key, validApiKeyPrefixes, t]);
+    return t(
+      provider.require_api_key
+        ? "models.enterApiKeyRequired"
+        : "models.enterApiKeyOptional",
+    );
+  }, [provider.api_key, provider.require_api_key, validApiKeyPrefixes, t]);
 
   const apiKeyLabel =
     isAnthropicProvider && authMode === "auth_token"
@@ -975,11 +995,13 @@ export function ProviderConfigModal({
   // Sync form when modal opens or provider data changes
   useEffect(() => {
     if (open) {
+      setOAuthOpen(false);
       form.setFieldsValue({
+        enabled: provider.enabled !== false,
         api_key: undefined,
         name: provider.name,
         base_url: provider.base_url || undefined,
-        chat_model: provider.chat_model || "OpenAIChatModel",
+        chat_model: defaultChatModel,
         generate_kwargs_text:
           provider.generate_kwargs &&
           Object.keys(provider.generate_kwargs).length > 0
@@ -1003,14 +1025,18 @@ export function ProviderConfigModal({
     try {
       const values = await form.validateFields();
       setSaving(true);
+      if (subscription) {
+        await api.configureProvider(provider.id, { enabled: values.enabled });
+        await onSaved();
+        setFormDirty(false);
+        onClose();
+        return;
+      }
       const generateConfig = parseGenerateConfig(values.generate_kwargs_text);
-      const hasGenerateConfigInput = Boolean(
-        values.generate_kwargs_text?.trim(),
-      );
 
       // Validate connection before saving
       // For local providers, we might skip this or just check if models exist (which the backend does)
-      if (provider.support_connection_check) {
+      if (values.enabled !== false && provider.support_connection_check) {
         const testHeaders = customHeaders
           .filter((h) => h.key.trim())
           .reduce<Record<string, string>>((acc, h) => {
@@ -1040,11 +1066,12 @@ export function ProviderConfigModal({
         }, {});
 
       await api.configureProvider(provider.id, {
+        enabled: values.enabled,
         api_key: values.api_key,
         name: provider.is_custom ? values.name?.trim() : undefined,
         base_url: values.base_url,
         chat_model: values.chat_model,
-        generate_kwargs: hasGenerateConfigInput ? generateConfig : {},
+        generate_kwargs: provider.chat_model ? generateConfig ?? {} : undefined,
         custom_headers: headersObj,
         auth_mode: isAnthropicProvider ? authMode : undefined,
         fast_mode: isClaudeOAuth ? fastMode : undefined,
@@ -1115,6 +1142,7 @@ export function ProviderConfigModal({
       : t("models.revokeConfirmSimple", { name: provider.name });
 
     Modal.confirm({
+      className: styles.modelConfirmModal,
       title: t("models.revokeAuthorization"),
       content: confirmContent,
       okText: t("models.revokeAuthorization"),
@@ -1144,10 +1172,10 @@ export function ProviderConfigModal({
   };
 
   return (
-    <Modal
+    <SharedModal
       width={800}
       className={styles.modelManageModal}
-      title={t("models.configureProvider", { name: provider.name })}
+      title={t("models.configureProvider", { name: providerName })}
       open={open}
       onCancel={onClose}
       footer={
@@ -1161,7 +1189,7 @@ export function ProviderConfigModal({
             {provider.support_connection_check && (
               <Button
                 size="small"
-                icon={<ApiOutlined />}
+                icon={<ApiOutlined size="1em" />}
                 onClick={handleTest}
                 loading={testing}
               >
@@ -1188,9 +1216,10 @@ export function ProviderConfigModal({
         form={form}
         layout="vertical"
         initialValues={{
+          enabled: provider.enabled !== false,
           name: provider.name,
           base_url: provider.base_url || undefined,
-          chat_model: provider.chat_model || "OpenAIChatModel",
+          chat_model: defaultChatModel,
           generate_kwargs_text:
             provider.generate_kwargs &&
             Object.keys(provider.generate_kwargs).length > 0
@@ -1199,6 +1228,13 @@ export function ProviderConfigModal({
         }}
         onValuesChange={() => setFormDirty(true)}
       >
+        <Form.Item
+          name="enabled"
+          label={t("models.providerEnabled")}
+          valuePropName="checked"
+        >
+          <Switch />
+        </Form.Item>
         {provider.is_custom && (
           <Form.Item
             name="name"
@@ -1247,320 +1283,281 @@ export function ProviderConfigModal({
           </Form.Item>
         )}
 
-        {/* Base URL */}
-        <Form.Item
-          name="base_url"
-          label={t("models.baseURL")}
-          rules={
-            canEditBaseUrl
-              ? [
-                  ...(!provider.freeze_url
-                    ? [
-                        {
-                          required: true,
-                          message: t("models.pleaseEnterBaseURL"),
-                        },
-                      ]
-                    : []),
-                  {
-                    validator: (_: unknown, value: string) => {
-                      if (!value || !value.trim()) return Promise.resolve();
-                      try {
-                        const url = new URL(value.trim());
-                        if (!["http:", "https:"].includes(url.protocol)) {
-                          return Promise.reject(
-                            new Error(t("models.pleaseEnterValidURL")),
-                          );
-                        }
-                        return Promise.resolve();
-                      } catch {
-                        return Promise.reject(
-                          new Error(t("models.pleaseEnterValidURL")),
-                        );
-                      }
-                    },
-                  },
-                ]
-              : []
-          }
-          extra={baseUrlExtra}
-        >
-          {useBaseUrlSelect ? (
-            <Select
-              options={baseUrlOptions.map((option) => ({
-                label: `${option.label} — ${option.value}`,
-                value: option.value,
-              }))}
-              placeholder={t("models.selectBaseURL")}
-            />
-          ) : (
-            <Input
-              placeholder={baseUrlPlaceholder}
-              disabled={!canEditBaseUrl}
-            />
-          )}
-        </Form.Item>
-
-        {/* OAuth-provider login-status panel replaces the API key
-            input for claude-oauth / codex-oauth. */}
-        {isOAuthProvider && (
-          <Form.Item label={t("models.apiKey")} extra={apiKeyHint}>
-            {isClaudeOAuth && (
-              <OAuthLoginStatusPanel
-                status={claudeOAuthStatus}
-                loading={oauthLoading}
-                loginCommand="claude login"
-                extraBadges={
-                  claudeOAuthStatus?.subscription
-                    ? [
-                        {
-                          label: "plan",
-                          value: claudeOAuthStatus.subscription,
-                        },
-                      ]
-                    : []
-                }
-                onRefresh={refreshOAuthStatus}
-                onCopyLogin={() => {
-                  void navigator.clipboard.writeText("claude login");
-                  message.success("Copied");
-                }}
-              />
-            )}
-            {isCodexOAuth && (
-              <OAuthLoginStatusPanel
-                status={codexOAuthStatus}
-                loading={oauthLoading}
-                loginCommand="codex login"
-                extraBadges={(() => {
-                  const badges: { label: string; value: string }[] = [];
-                  if (codexOAuthStatus?.plan_type) {
-                    badges.push({
-                      label: "plan",
-                      value: codexOAuthStatus.plan_type,
-                    });
-                  }
-                  if (codexOAuthStatus?.email) {
-                    badges.push({
-                      label: "email",
-                      value: codexOAuthStatus.email,
-                    });
-                  }
-                  if (
-                    codexOAuthStatus?.auth_mode &&
-                    codexOAuthStatus.auth_mode !== "chatgpt"
-                  ) {
-                    // Only surface mode when it's noteworthy (apikey);
-                    // the common "chatgpt" case is implied by plan/email.
-                    badges.push({
-                      label: "mode",
-                      value: codexOAuthStatus.auth_mode,
-                    });
-                  }
-                  return badges;
-                })()}
-                onRefresh={refreshOAuthStatus}
-                onReload={reloadCodexOAuth}
-                onCopyLogin={() => {
-                  void navigator.clipboard.writeText("codex login");
-                  message.success("Copied");
-                }}
-              />
-            )}
-          </Form.Item>
-        )}
-
-        {/* API Key — replaced by the status panel above for OAuth
-            providers.  Other providers keep the input (optional for
-            opencode/ollama/lmstudio, required for the rest). */}
-        {!isOAuthProvider && (
-          <Form.Item
-            name="api_key"
-            label={apiKeyLabel}
-            extra={apiKeyHint}
-            rules={[
-              {
-                validator: (_, value) => {
-                  const result = validateApiKey(
-                    value,
-                    validApiKeyPrefixes,
-                    authMode,
-                  );
-                  if (!result.valid) {
-                    return Promise.reject(
-                      new Error(
-                        t("models.apiKeyShouldStart", {
-                          prefix: result.prefix,
-                        }),
-                      ),
-                    );
-                  }
-                  return Promise.resolve();
-                },
-              },
-            ]}
-          >
-            <Input.Password placeholder={apiKeyPlaceholder} />
-          </Form.Item>
-        )}
-
-        <div className={styles.advancedConfigSection}>
-          <button
-            type="button"
-            className={styles.advancedConfigToggle}
-            onClick={() => setAdvancedOpen((prev) => !prev)}
-          >
-            <span className={styles.advancedConfigToggleLabel}>
-              {advancedOpen ? <DownOutlined /> : <RightOutlined />}
-              {t("models.advancedConfig")}
+        <ProviderConnectionFields
+          canEditBaseUrl={canEditBaseUrl}
+          baseUrlOptions={baseUrlOptions}
+          baseUrlExtra={baseUrlExtra}
+          baseUrlPlaceholder={baseUrlPlaceholder}
+          apiKeyLabel={
+            <span>
+              {apiKeyLabel}
+              <ProviderApiKeyLink url={provider.meta?.api_key_url} />
             </span>
-          </button>
+          }
+          apiKeyPlaceholder={apiKeyPlaceholder}
+          validApiKeyPrefixes={validApiKeyPrefixes}
+          authMode={authMode}
+          apiKeyExtra={apiKeyHint}
+          credentialField={
+            subscription && open ? (
+              <ChatGPTAccountPanel provider={provider} onSaved={onSaved} />
+            ) : isOAuthProvider ? (
+              // OAuth-provider login-status panel replaces the API key
+              // input for claude-oauth / codex-oauth.
+              <Form.Item label={t("models.apiKey")} extra={apiKeyHint}>
+                {isClaudeOAuth && (
+                  <OAuthLoginStatusPanel
+                    status={claudeOAuthStatus}
+                    loading={oauthLoading}
+                    loginCommand="claude login"
+                    extraBadges={
+                      claudeOAuthStatus?.subscription
+                        ? [
+                            {
+                              label: "plan",
+                              value: claudeOAuthStatus.subscription,
+                            },
+                          ]
+                        : []
+                    }
+                    onRefresh={refreshOAuthStatus}
+                    onCopyLogin={() => {
+                      void navigator.clipboard.writeText("claude login");
+                      message.success("Copied");
+                    }}
+                  />
+                )}
+                {isCodexOAuth && (
+                  <OAuthLoginStatusPanel
+                    status={codexOAuthStatus}
+                    loading={oauthLoading}
+                    loginCommand="codex login"
+                    extraBadges={(() => {
+                      const badges: { label: string; value: string }[] = [];
+                      if (codexOAuthStatus?.plan_type) {
+                        badges.push({
+                          label: "plan",
+                          value: codexOAuthStatus.plan_type,
+                        });
+                      }
+                      if (codexOAuthStatus?.email) {
+                        badges.push({
+                          label: "email",
+                          value: codexOAuthStatus.email,
+                        });
+                      }
+                      if (
+                        codexOAuthStatus?.auth_mode &&
+                        codexOAuthStatus.auth_mode !== "chatgpt"
+                      ) {
+                        // Only surface mode when it's noteworthy (apikey);
+                        // the common "chatgpt" case is implied by plan/email.
+                        badges.push({
+                          label: "mode",
+                          value: codexOAuthStatus.auth_mode,
+                        });
+                      }
+                      return badges;
+                    })()}
+                    onRefresh={refreshOAuthStatus}
+                    onReload={reloadCodexOAuth}
+                    onCopyLogin={() => {
+                      void navigator.clipboard.writeText("codex login");
+                      message.success("Copied");
+                    }}
+                  />
+                )}
+              </Form.Item>
+            ) : undefined
+          }
+        />
+        {provider.supports_oauth && (
+          <Form.Item>
+            <Button onClick={() => setOAuthOpen(true)}>
+              {t("modelSelector.oauthTitle", { provider: providerName })}
+            </Button>
+          </Form.Item>
+        )}
 
-          {isAnthropicFamily && advancedOpen && (
-            <ReasoningSection
-              value={reasoning}
-              onChange={applyReasoningPatch}
-              // These bound-model hints are advisory — the real strip
-              // happens server-side.  We surface them so users know
-              // the provider-level default won't take effect on Haiku.
-              haikuInList={provider.id === "claude-oauth"}
-            />
-          )}
-
-          {isCodexOAuth && advancedOpen && (
-            <CodexReasoningSection
-              value={codexReasoning}
-              onChange={applyCodexReasoningPatch}
-            />
-          )}
-
-          {/* Anthropic auth mode selector */}
-          {isAnthropicProvider && advancedOpen && (
-            <Form.Item label={t("models.authMode")}>
-              <Radio.Group
-                value={authMode}
-                onChange={(e) => {
-                  setAuthMode(e.target.value);
-                  setFormDirty(true);
-                }}
-              >
-                <Radio value="api_key">{t("models.authModeApiKey")}</Radio>
-                <Radio value="auth_token">
-                  {t("models.authModeAuthToken")}
-                </Radio>
-              </Radio.Group>
-            </Form.Item>
-          )}
-
-          {/* Claude Code fast-mode toggle (claude-oauth only).  Server-side
-              gated to Opus 4.6/4.7; off by default because it requires
-              Extra usage on the Anthropic org and bills at ~6x. */}
-          {isClaudeOAuth && advancedOpen && (
-            <Form.Item
-              label={t("models.fastMode")}
-              extra={t("models.fastModeHint")}
+        {!subscription && (
+          <div className={styles.advancedConfigSection}>
+            <button
+              type="button"
+              className={styles.advancedConfigToggle}
+              onClick={() => setAdvancedOpen((prev) => !prev)}
             >
-              <Switch
-                checked={fastMode}
-                onChange={(checked) => {
-                  setFastMode(checked);
-                  setFormDirty(true);
-                }}
+              <span className={styles.advancedConfigToggleLabel}>
+                {advancedOpen ? (
+                  <DownOutlined size="1em" />
+                ) : (
+                  <RightOutlined size="1em" />
+                )}
+                {t("models.advancedConfig")}
+              </span>
+            </button>
+
+            {isAnthropicFamily && advancedOpen && (
+              <ReasoningSection
+                value={reasoning}
+                onChange={applyReasoningPatch}
+                // These bound-model hints are advisory — the real strip
+                // happens server-side.  We surface them so users know
+                // the provider-level default won't take effect on Haiku.
+                haikuInList={provider.id === "claude-oauth"}
               />
-            </Form.Item>
-          )}
+            )}
 
-          {/* Custom Headers editor */}
-          {advancedOpen && (
-            <Form.Item
-              label={t("models.customHeaders")}
-              extra={t("models.customHeadersHint")}
-            >
-              <div className={styles.customHeadersSection}>
-                {customHeaders.map((header, index) => (
-                  <div key={index} className={styles.customHeaderRow}>
-                    <Input
-                      className={styles.customHeaderKey}
-                      placeholder={t("models.customHeaderKey")}
-                      value={header.key}
-                      onChange={(e) => {
-                        const next = [...customHeaders];
-                        next[index] = { ...next[index], key: e.target.value };
-                        setCustomHeaders(next);
-                        setFormDirty(true);
-                      }}
-                    />
-                    <Input
-                      className={styles.customHeaderValue}
-                      placeholder={t("models.customHeaderValue")}
-                      value={header.value}
-                      onChange={(e) => {
-                        const next = [...customHeaders];
-                        next[index] = {
-                          ...next[index],
-                          value: e.target.value,
-                        };
-                        setCustomHeaders(next);
-                        setFormDirty(true);
-                      }}
-                    />
-                    <CloseOutlined
-                      className={styles.customHeaderDelete}
-                      onClick={() => {
-                        setCustomHeaders(
-                          customHeaders.filter((_, i) => i !== index),
-                        );
-                        setFormDirty(true);
-                      }}
-                    />
-                  </div>
-                ))}
-                <button
-                  type="button"
-                  className={styles.addHeaderBtn}
-                  onClick={() => {
-                    setCustomHeaders([
-                      ...customHeaders,
-                      { key: "", value: "" },
-                    ]);
+            {isCodexOAuth && advancedOpen && (
+              <CodexReasoningSection
+                value={codexReasoning}
+                onChange={applyCodexReasoningPatch}
+              />
+            )}
+
+            {/* Anthropic auth mode selector */}
+            {isAnthropicProvider && advancedOpen && (
+              <Form.Item label={t("models.authMode")}>
+                <Radio.Group
+                  value={authMode}
+                  onChange={(e) => {
+                    setAuthMode(e.target.value);
                     setFormDirty(true);
                   }}
                 >
-                  {t("models.addHeader")}
-                </button>
-              </div>
-            </Form.Item>
-          )}
+                  <Radio value="api_key">{t("models.authModeApiKey")}</Radio>
+                  <Radio value="auth_token">
+                    {t("models.authModeAuthToken")}
+                  </Radio>
+                </Radio.Group>
+              </Form.Item>
+            )}
 
-          <Form.Item
-            hidden={!advancedOpen}
-            name="generate_kwargs_text"
-            label={t("models.generateConfig")}
-            extra={t("models.generateConfigHint")}
-            rules={[
-              {
-                validator: (_: unknown, value?: string) => {
-                  try {
-                    parseGenerateConfig(value);
-                    return Promise.resolve();
-                  } catch (error) {
-                    return Promise.reject(
-                      error instanceof Error
-                        ? error
-                        : new Error(t("models.generateConfigInvalidJson")),
-                    );
-                  }
+            {/* Claude Code fast-mode toggle (claude-oauth only).  Server-side
+                gated to Opus 4.6/4.7; off by default because it requires
+                Extra usage on the Anthropic org and bills at ~6x. */}
+            {isClaudeOAuth && advancedOpen && (
+              <Form.Item
+                label={t("models.fastMode")}
+                extra={t("models.fastModeHint")}
+              >
+                <Switch
+                  checked={fastMode}
+                  onChange={(checked) => {
+                    setFastMode(checked);
+                    setFormDirty(true);
+                  }}
+                />
+              </Form.Item>
+            )}
+
+            {/* Custom Headers editor */}
+            {advancedOpen && (
+              <Form.Item
+                label={t("models.customHeaders")}
+                extra={t("models.customHeadersHint")}
+              >
+                <div className={styles.customHeadersSection}>
+                  {customHeaders.map((header, index) => (
+                    <div key={index} className={styles.customHeaderRow}>
+                      <Input
+                        className={styles.customHeaderKey}
+                        placeholder={t("models.customHeaderKey")}
+                        value={header.key}
+                        onChange={(e) => {
+                          const next = [...customHeaders];
+                          next[index] = {
+                            ...next[index],
+                            key: e.target.value,
+                          };
+                          setCustomHeaders(next);
+                          setFormDirty(true);
+                        }}
+                      />
+                      <Input
+                        className={styles.customHeaderValue}
+                        placeholder={t("models.customHeaderValue")}
+                        value={header.value}
+                        onChange={(e) => {
+                          const next = [...customHeaders];
+                          next[index] = {
+                            ...next[index],
+                            value: e.target.value,
+                          };
+                          setCustomHeaders(next);
+                          setFormDirty(true);
+                        }}
+                      />
+                      <CloseOutlined
+                        size="1em"
+                        className={styles.customHeaderDelete}
+                        onClick={() => {
+                          setCustomHeaders(
+                            customHeaders.filter((_, i) => i !== index),
+                          );
+                          setFormDirty(true);
+                        }}
+                      />
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    className={styles.addHeaderBtn}
+                    onClick={() => {
+                      setCustomHeaders([
+                        ...customHeaders,
+                        { key: "", value: "" },
+                      ]);
+                      setFormDirty(true);
+                    }}
+                  >
+                    {t("models.addHeader")}
+                  </button>
+                </div>
+              </Form.Item>
+            )}
+
+            <Form.Item
+              hidden={!advancedOpen || !provider.chat_model}
+              name="generate_kwargs_text"
+              label={t("models.generateConfig")}
+              extra={t("models.generateConfigHint")}
+              rules={[
+                {
+                  validator: (_: unknown, value?: string) => {
+                    try {
+                      parseGenerateConfig(value);
+                      return Promise.resolve();
+                    } catch (error) {
+                      return Promise.reject(
+                        error instanceof Error
+                          ? error
+                          : new Error(t("models.generateConfigInvalidJson")),
+                      );
+                    }
+                  },
                 },
-              },
-            ]}
-          >
-            <JsonCodeEditor
-              rows={8}
-              placeholder={`Example:\n{\n  "extra_body": {\n    "enable_thinking": false\n  },\n  "max_tokens": 2048\n}`}
-            />
-          </Form.Item>
-        </div>
+              ]}
+            >
+              <JsonCodeEditor
+                rows={8}
+                placeholder={`Example:\n{\n  "extra_body": {\n    "enable_thinking": false\n  },\n  "max_tokens": 2048\n}`}
+              />
+            </Form.Item>
+          </div>
+        )}
       </Form>
-    </Modal>
+      {provider.supports_oauth && (
+        <OAuthConfirmModal
+          open={open && oauthOpen}
+          providerId={provider.id}
+          providerName={providerName}
+          onCancel={() => setOAuthOpen(false)}
+          onSuccess={() => {
+            setOAuthOpen(false);
+            void onSaved();
+          }}
+        />
+      )}
+    </SharedModal>
   );
 }

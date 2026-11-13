@@ -22,6 +22,9 @@ import pytest
 
 from qwenpaw.providers import provider_manager as _provider_manager_module
 
+# Fixture data is loaded explicitly by tests, never collected as a suite.
+collect_ignore = ["fixtures"]
+
 
 def _refuse_real_whatsapp_login() -> None:
     """Make every neonize ``connect`` in the test process fail loudly.
@@ -130,6 +133,7 @@ def temp_copaw_home(
 
     # Set isolated environment
     monkeypatch.setenv("HOME", temp_dir)
+    monkeypatch.setenv("USERPROFILE", temp_dir)
     monkeypatch.setenv("COPAW_HOME", str(temp_path / ".copaw"))
 
     # Clear sensitive tokens to prevent accidental API calls
@@ -438,10 +442,10 @@ def mock_provider_factory():
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Configure pytest with custom markers."""
-    # Markers are already defined in pyproject.toml, but we can add
-    # additional configuration here if needed
-    pass
+    """Disable telemetry in tests and the real app subprocesses they spawn."""
+    patch = pytest.MonkeyPatch()
+    patch.setenv("QWENPAW_TELEMETRY_DISABLED", "1")
+    config.add_cleanup(patch.undo)
 
 
 def pytest_collection_modifyitems(
@@ -491,3 +495,24 @@ def isolated_secret_dir(monkeypatch, tmp_path):
         None,
     )
     return secret_dir
+
+
+@pytest.fixture
+def mock_typesafe(monkeypatch):
+    """Route TypeSafe SDK clients created by agentscope to a handler."""
+    import httpx2
+    import typesafe_sdk
+
+    def install(handler):
+        original_client = typesafe_sdk.AsyncTypeSafeClient
+        monkeypatch.setattr(
+            typesafe_sdk,
+            "AsyncTypeSafeClient",
+            lambda **kwargs: original_client(
+                transport=httpx2.MockTransport(handler),
+                compression=False,
+                **kwargs,
+            ),
+        )
+
+    return install

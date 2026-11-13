@@ -1144,6 +1144,46 @@ async def test_summary_fitting_loads_folded_results_only_once(
     assert "ORIGINAL-OUTCOME-7731" in prompt
 
 
+async def test_summary_retry_shares_configured_budget(
+    store: HistoryStore,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    old = [user("fix discovery"), assistant("DashScope passes")]
+    mgr = make_manager(store, summary_timeout_seconds=180)
+    agent = FakeAgent(old)
+    agent.model = PlainSummaryModel([900, 300], [_VALID_CONTINUATION_SUMMARY])
+    mgr._persist_new(agent)
+    now = 100.0
+    timeouts = []
+    original = mgr._validated_summary_attempt
+
+    async def slow_first_attempt(*args, **kwargs):
+        nonlocal now
+        timeouts.append(kwargs["timeout"])
+        if len(timeouts) == 1:
+            # A slow reasoning model exceeds the former 60s budget before
+            # producing a candidate that needs a quality repair.
+            now += 75
+            raise scroll_manager_module._SummaryCandidateError(
+                "missing headings",
+            )
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scroll_manager_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now),
+    )
+    monkeypatch.setattr(mgr, "_validated_summary_attempt", slow_first_attempt)
+
+    await mgr._update_continuation_summary(agent, old)
+
+    assert timeouts == pytest.approx([180, 105])
+    assert mgr._summary_update_failed is False
+    assert mgr._continuation_summary is not None
+    assert mgr.last_compress["summary_retries"] == 1
+
+
 async def test_summary_timeout_covers_prompt_fitting(
     store: HistoryStore,
     monkeypatch: pytest.MonkeyPatch,
@@ -1163,8 +1203,8 @@ async def test_summary_timeout_covers_prompt_fitting(
 
     monkeypatch.setattr(mgr, "_fit_summary_prompt", hanging_fit)
     monkeypatch.setattr(
-        scroll_manager_module,
-        "_SUMMARY_UPDATE_TIMEOUT_SECONDS",
+        mgr,
+        "_summary_timeout_seconds",
         0.01,
     )
 
@@ -1317,8 +1357,8 @@ async def test_summary_timeout_preserves_valid_previous_without_retry(
     # Leave enough headroom for those stages on slower Windows CI runners so
     # this test deterministically reaches the intentionally hanging model.
     monkeypatch.setattr(
-        scroll_manager_module,
-        "_SUMMARY_UPDATE_TIMEOUT_SECONDS",
+        mgr,
+        "_summary_timeout_seconds",
         1.0,
     )
 
@@ -1573,21 +1613,27 @@ async def test_manual_compact_skips_pretrim_and_performs_eviction(
 
 
 @pytest.mark.parametrize(
-    ("compress_stats", "expected"),
+    (f"compress_stats", f"tokens", f"expected"),
     [
-        ({"evicted": 1, "folded": 0}, True),
-        ({"evicted": 0, "folded": 1}, True),
-        ({"evicted": 0, "folded": 0}, False),
+        ({f"evicted": 1, f"folded": 0}, [900, 300], True),
+        ({f"evicted": 0, f"folded": 1}, [900, 300], True),
+        ({f"evicted": 0, f"folded": 0}, [900, 300], False),
+        ({f"evicted": 1, f"folded": 0}, [200, 200], False),
+        ({f"evicted": 0, f"folded": 1}, [200, 200], False),
+        ({f"evicted": 1, f"folded": 0}, [200, 300], False),
+        ({f"evicted": 1, f"folded": 0}, [900, 801], False),
+        ({f"evicted": 1, f"folded": 0}, [900, 800], True),
     ],
 )
 async def test_overflow_recovery_forces_compaction_and_reports_change(
     store: HistoryStore,
     compress_stats: dict[str, int],
+    tokens: list[int],
     expected: bool,
 ):
-    """Overflow recovery owns its force config and reports effective work."""
+    """Recovery requires actual token reduction and restored headroom."""
     mgr = make_manager(store)
-    agent = FakeAgent([user("current")])
+    agent = FakeAgent([user(f"current")], tokens=tokens)
     agent.context_config = _CopyableScrollConfig()
 
     async def fake_compress(actual_agent, context_config):
@@ -1602,6 +1648,64 @@ async def test_overflow_recovery_forces_compaction_and_reports_change(
     forced_config = mgr.compress.await_args.args[1]
     assert forced_config.trigger_ratio == pytest.approx(1e-6)
     assert forced_config.reserve_ratio == pytest.approx(0.1)
+    assert agent.context_config.trigger_ratio == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize(
+    ("before", "remaining"),
+    [(600, 400), (900, 200)],
+)
+async def test_overflow_recovery_preserves_conservative_token_baseline(
+    store: HistoryStore,
+    before: int,
+    remaining: int,
+):
+    mgr = make_manager(store)
+    agent = FakeAgent([user("current")], tokens=[before, 200, 200])
+    agent.context_config = _CopyableScrollConfig()
+
+    async def fake_compress(actual_agent, context_config):
+        mgr.last_compress["folded"] = 1
+
+    mgr.compress = AsyncMock(side_effect=fake_compress)
+    assert await mgr.recover_from_context_overflow(agent)
+    # Trigger = 800: a 600-token estimate needs a 200-token correction;
+    # a 900-token estimate needs none. Check both sides of the max formula.
+    assert await mgr._live_tokens(agent) == remaining
+
+
+@pytest.mark.parametrize(
+    ("model_key", "context_size", "expected"),
+    [
+        ("provider:model", 1000, 850),
+        ("provider:other-model", 1000, 650),
+        ("provider:model", 2000, 650),
+    ],
+)
+async def test_overflow_margin_survives_session_restore_for_same_model(
+    store: HistoryStore,
+    model_key: str,
+    context_size: int,
+    expected: int,
+):
+    mgr = make_manager(store)
+    agent = FakeAgent([user("current")], tokens=[600, 200])
+    agent.model.model_key = "provider:model"
+    agent.context_config = _CopyableScrollConfig()
+
+    async def fake_compress(actual_agent, context_config):
+        mgr.last_compress["folded"] = 1
+
+    mgr.compress = AsyncMock(side_effect=fake_compress)
+    assert await mgr.recover_from_context_overflow(agent)
+    checkpoint = json.loads(json.dumps(mgr.to_dict()))
+
+    restored = make_manager(store)
+    restored.load_state(checkpoint)
+    rebuilt_agent = FakeAgent([user("next request")], tokens=650)
+    rebuilt_agent.model.model_key = model_key
+    rebuilt_agent.model.context_size = context_size
+    assert await restored._live_tokens(rebuilt_agent) == expected
 
 
 async def test_fold_not_triggered_between_reserve_and_trigger(
@@ -2595,19 +2699,31 @@ async def test_hard_limit_keeps_unseen_active_image_results(
     assert all(block.output[0].type == "data" for block in results)
 
 
-async def test_pressure_does_not_fold_active_image_results(
+async def test_pressure_folds_only_seen_active_image_results(
     store: HistoryStore,
 ):
-    """Negative control: below the hard limit the active turn stays whole."""
+    """v2.3.0 reclaims acknowledged active-turn results under sustained
+    pressure, not only at the hard limit (#8193); image results follow the
+    same rule.  Unread ones stay whole, as do the five newest."""
     turn = _view_image_turn(8)
     ctx = [user("look at many images"), turn]
     mgr = make_manager(store)
     agent = FakeAgent(ctx, tokens=600)
     agent._split_return = (ctx, [])
-    mgr.acknowledge_model_input_tool_results({f"v{i}" for i in range(8)})
 
+    # Nothing acknowledged yet: the active turn stays whole.
     await mgr.compress(agent)
 
     results = [b for b in turn.content if b.type == "tool_result"]
     assert all(block.output[0].type == "data" for block in results)
     assert mgr.last_compress["folded"] == 0
+
+    mgr.acknowledge_model_input_tool_results({f"v{i}" for i in range(8)})
+    await mgr.compress(agent)
+
+    for block in results[:3]:
+        assert block.output[0].text.startswith("[scroll folded]")
+        assert "1 media block(s) omitted" in block.output[0].text
+    for block in results[3:]:
+        assert block.output[0].type == "data"
+    assert mgr.last_compress["active_folded"] == 3

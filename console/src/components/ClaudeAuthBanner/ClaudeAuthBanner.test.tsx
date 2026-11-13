@@ -33,7 +33,8 @@ function status(state: string, expiresInS = 0) {
     expires_in_s: expiresInS,
     scopes: [],
     subscription: "max",
-    borrowed_from: state === "borrowed" ? "/home/u/.claude/.credentials.json" : null,
+    borrowed_from:
+      state === "borrowed" ? "/home/u/.claude/.credentials.json" : null,
     error:
       state === "ok" || state === "expiring" ? null : "Refresh token expired",
   };
@@ -104,9 +105,7 @@ describe("ClaudeAuthBanner", () => {
     renderWithProviders(<ClaudeAuthBanner />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert.closest(".ant-alert")?.className).toContain(
-      "ant-alert-error",
-    );
+    expect(alert.closest(".ant-alert")?.className).toContain("ant-alert-error");
   });
 
   it("completes a pasted-code login and clears the banner", async () => {
@@ -122,7 +121,9 @@ describe("ClaudeAuthBanner", () => {
     mocks.completeOAuth.mockResolvedValue({ status: "completed" });
 
     renderWithProviders(<ClaudeAuthBanner />);
-    await user.click(await screen.findByRole("button", { name: "Log in again" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Log in again" }),
+    );
     await user.click(
       await screen.findByRole("button", { name: "Open Claude login page" }),
     );
@@ -159,7 +160,9 @@ describe("ClaudeAuthBanner", () => {
     );
 
     renderWithProviders(<ClaudeAuthBanner />);
-    await user.click(await screen.findByRole("button", { name: "Log in again" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Log in again" }),
+    );
     await user.click(
       await screen.findByRole("button", { name: "Open Claude login page" }),
     );

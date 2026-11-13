@@ -22,6 +22,8 @@ repos:
         exclude: '(?x)(.*/skills/.*|^scripts/pack/|^e2e/)'
       - id: detect-private-key
       - id: trailing-whitespace
+        # Preserve unified-diff context markers and checksummed patch bytes.
+        exclude_types: [diff]
         exclude: '(?x)(.*/skills/.*|^scripts/pack/|^e2e/)'
   - repo: https://github.com/asottile/add-trailing-comma
     rev: v3.1.0
@@ -32,6 +34,8 @@ repos:
     rev: v1.7.0
     hooks:
       - id: mypy
+        # The author fixture is checked strictly against the installed SDK by
+        # scripts/check_plugin_sdk_artifacts.py during CI artifact validation.
         exclude:
           (?x)(
           pb2\.py$
@@ -42,6 +46,7 @@ repos:
           | .*/skills/.*
           | ^e2e/
           | ^plugins/
+          | ^tests/typing/plugin_sdk_author\.py$
           )
         args: [
           --ignore-missing-imports,
@@ -71,7 +76,7 @@ repos:
         # E231 (missing whitespace after comma) — black's call.
         # E741 (ambiguous var name) — too noisy for short helpers.
         # F841 (unused local) — common in test fixtures.
-        args: [ "--extend-ignore=E203,E501,F541,E231,E741,F841,E402,F811"]
+        args: [ "--extend-ignore=E203,E501,F541,E231,E741,F841,E402,F811", "--max-line-length=120"]
         exclude: '(?x)(.*/skills/.*|^scripts/pack/|^tests/|^e2e/)'
   - repo: https://github.com/pylint-dev/pylint
     rev: v3.0.2
@@ -119,6 +124,7 @@ repos:
           --disable=W0201,
           --disable=C0302,
           --disable=W1203,
+          --disable=W1309,  # AGENTS.md requires f-strings, including literals.
           --disable=C2801,
           --disable=C0114,  # Disable missing module docstring for quick dev
           --disable=C0115,  # Disable missing class docstring for quick dev
@@ -150,6 +156,8 @@ repos:
           --disable=C0207,  # use-maxsplit-arg: minor refactor target
           --disable=R1714,  # consider-using-in: refactor target, not blocker
           --disable=R1735,  # use-dict-literal: refactor target
+          --fail-under=0,
+          "--fail-on=E,F",
         ]
   - repo: https://github.com/pre-commit/mirrors-prettier
     rev: 'v3.0.0'

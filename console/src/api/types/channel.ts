@@ -51,6 +51,7 @@ export interface FeishuConfig extends BaseChannelConfig {
   domain?: "feishu" | "lark";
   streaming_enabled?: boolean;
   share_session_in_group?: boolean;
+  auto_collapse_thinking?: boolean;
 }
 
 export interface QQConfig extends BaseChannelConfig {
@@ -193,10 +194,10 @@ export interface SignalConfig extends BaseChannelConfig {
   reply_to_trigger?: boolean;
 }
 
-export interface WeixinConfig extends BaseChannelConfig {
-  bot_token?: string;
-  bot_token_file?: string;
-  base_url?: string;
+export interface WeChatConfig extends BaseChannelConfig {
+  bot_token: string;
+  bot_token_file: string;
+  base_url: string;
   media_dir?: string;
   message_merge_enabled?: boolean;
   message_merge_delay_ms?: number;
@@ -239,8 +240,8 @@ export interface ChannelConfig {
   xiaoyi: XiaoYiConfig;
   whatsapp: WhatsAppConfig;
   signal: SignalConfig;
-  weixin: WeixinConfig;
   yuanbao: YuanbaoConfig;
+  wechat: WeChatConfig;
   onebot: OneBotConfig;
 }
 
@@ -262,6 +263,6 @@ export type SingleChannelConfig =
   | XiaoYiConfig
   | WhatsAppConfig
   | SignalConfig
-  | WeixinConfig
+  | WeChatConfig
   | YuanbaoConfig
   | OneBotConfig;

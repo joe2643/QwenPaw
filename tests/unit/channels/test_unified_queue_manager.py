@@ -20,13 +20,19 @@ async def test_same_key_can_process_in_parallel_when_configured():
         del channel_id, session_id, priority_level, max_concurrent
         while True:
             gate = await queue.get()
-            active += 1
-            started += 1
-            max_seen = max(max_seen, active)
-            if started == 2:
-                both_started.set()
-            await gate.wait()
-            active -= 1
+            try:
+                active += 1
+                started += 1
+                max_seen = max(max_seen, active)
+                if started == 2:
+                    both_started.set()
+                await gate.wait()
+                active -= 1
+            finally:
+                # v2.3.0 contract: the consumer settles what it dequeued
+                # (even when cancelled), or ``stop_all`` keeps the queue
+                # for a retry.
+                queue.task_done()
 
     manager = UnifiedQueueManager(
         consumer_fn=consumer,
@@ -61,13 +67,19 @@ async def test_same_key_stays_serial_by_default():
         del channel_id, session_id, priority_level, max_concurrent
         while True:
             gate = await queue.get()
-            active += 1
-            started += 1
-            max_seen = max(max_seen, active)
-            if started == 1:
-                first_started.set()
-            await gate.wait()
-            active -= 1
+            try:
+                active += 1
+                started += 1
+                max_seen = max(max_seen, active)
+                if started == 1:
+                    first_started.set()
+                await gate.wait()
+                active -= 1
+            finally:
+                # v2.3.0 contract: the consumer settles what it dequeued
+                # (even when cancelled), or ``stop_all`` keeps the queue
+                # for a retry.
+                queue.task_done()
 
     manager = UnifiedQueueManager(
         consumer_fn=consumer,

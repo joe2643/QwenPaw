@@ -80,7 +80,11 @@ export default function ClaudeAuthBanner({
           message={title}
           description={status?.error ?? undefined}
           action={
-            <Button size="small" type="primary" onClick={() => setLoginOpen(true)}>
+            <Button
+              size="small"
+              type="primary"
+              onClick={() => setLoginOpen(true)}
+            >
               {t("claudeAuth.loginAgain", "Log in again")}
             </Button>
           }

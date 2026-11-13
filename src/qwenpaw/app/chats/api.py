@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 from typing import Literal, Optional
 from uuid import uuid4
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from agentscope.message import Msg
@@ -26,23 +26,35 @@ from .models import (
     ChatUpdate,
     ChatHistory,
 )
-from .utils import agentscope_msg_to_message, parse_legacy_memory_state
-from ...services.project_directory import (
-    resolve_effective_project_dir,
-    session_project_dir,
+from .utils import (
+    _is_scroll_memory_placeholder,
+    agentscope_msg_to_message,
+    parse_legacy_memory_state,
 )
+from .resolver import (
+    ChatResolution,
+    find_chat_matches,
+    is_app_owned_chat as _is_app_owned_chat,
+)
+from ...config.utils import load_config
+from ...utils.io_utils import run_sync_io
+from ...services.project_directory import (
+    agent_project_dirs_from_config,
+    resolve_effective_project_dirs,
+    session_project_dirs_raw_from_meta,
+)
+from ...providers.thinking import ThinkingPreference
+from ...services.session_thinking import (
+    session_model,
+    thinking_view,
+)
+from ...config.config import ModelSlotConfig
 from ...checkpoints.runtime import RUNTIME as CHECKPOINT_RUNTIME
 
 logger = logging.getLogger(__name__)
 
 
 router = APIRouter(prefix="/chats", tags=["chats"])
-
-
-def _is_app_owned_chat(chat: ChatSpec) -> bool:
-    """Return whether a chat belongs to a PawApp-owned dialogue surface."""
-    owner = chat.meta.get("pawapp") if isinstance(chat.meta, dict) else None
-    return isinstance(owner, dict) and bool(owner.get("app_id"))
 
 
 async def get_workspace(request: Request):
@@ -204,17 +216,21 @@ async def _project_directory_response(chat: ChatSpec, workspace) -> dict:
 
     def _build() -> dict:
         try:
-            agent_dir = load_agent_config(workspace.agent_id).project_dir
+            config = load_agent_config(workspace.agent_id)
+            agent_dir = config.project_dir
+            agent_dirs = agent_project_dirs_from_config(config)
         except Exception:
-            agent_dir = None
-        project_dir, source = resolve_effective_project_dir(
+            agent_dir, agent_dirs = None, []
+        resolved = resolve_effective_project_dirs(
             workspace.workspace_dir,
             agent_project_dir=agent_dir,
-            session_override=session_project_dir(chat.meta),
+            agent_project_dirs=agent_dirs,
+            session_project_dirs=session_project_dirs_raw_from_meta(chat.meta),
         )
+        project_dir = resolved.primary_path
         return {
             "project_dir": str(project_dir),
-            "source": source,
+            "source": resolved.source,
             "agent_project_dir": agent_dir,
             "exists": project_dir.is_dir(),
         }
@@ -227,20 +243,20 @@ async def _project_dirs_response(chat: ChatSpec, workspace) -> dict:
     from ...config.config import load_agent_config
     from ...services.project_directory import (
         nested_root_pairs,
-        resolve_effective_project_dirs,
-        session_project_dirs_raw_from_meta,
     )
 
     def _build() -> dict:
         try:
             agent_config = load_agent_config(workspace.agent_id)
             agent_dir = agent_config.project_dir
+            agent_dirs = agent_project_dirs_from_config(agent_config)
         except Exception:
-            agent_dir = None
+            agent_dir, agent_dirs = None, []
 
         resolved = resolve_effective_project_dirs(
             workspace.workspace_dir,
             agent_project_dir=agent_dir,
+            agent_project_dirs=agent_dirs,
             session_project_dirs=session_project_dirs_raw_from_meta(chat.meta),
         )
         # Nearest covering ancestor per entry, for the UI hint. Fed the
@@ -274,6 +290,21 @@ async def _project_dirs_response(chat: ChatSpec, workspace) -> dict:
         }
 
     return await asyncio.to_thread(_build)
+
+
+@router.get(f"/resolve", response_model=ChatResolution)
+async def resolve_chat(
+    chat_id: str = Query(..., min_length=1),
+    current_agent_id: Optional[str] = Query(None),
+):
+    """Resolve a Console deep link using only persisted Chat metadata."""
+    config = await run_sync_io(load_config)
+    matches = await find_chat_matches(config, chat_id, current_agent_id)
+    if not matches:
+        raise HTTPException(404, f"Chat not found: {chat_id}")
+    if len(matches) != 1:
+        raise HTTPException(409, f"Chat reference is ambiguous: {chat_id}")
+    return matches[0]
 
 
 @router.get("", response_model=list[ChatSpec])
@@ -440,6 +471,10 @@ async def batch_delete_chats(
 
     """
     chats = {chat.id: chat for chat in await mgr.list_chats(archived=None)}
+    # Stop any live run first: a deleted chat must not leave a run behind
+    # in the tracker, or it inflates the aggregate running count forever.
+    for chat_id in chat_ids:
+        await workspace.task_tracker.request_stop(chat_id)
     deleted = await mgr.delete_chats(chat_ids=chat_ids)
     if deleted:
         await CHECKPOINT_RUNTIME.delete_session_checkpoints(
@@ -699,6 +734,96 @@ async def clear_chat_project_dirs(
     return await _project_dirs_response(updated, workspace)
 
 
+@router.get(f"/thinking-default")
+async def get_default_thinking(
+    provider_id: str | None = None,
+    model: str | None = None,
+    workspace=Depends(get_workspace),
+):
+    """Expose the agent default for a not-yet-created session."""
+    selected = (
+        ModelSlotConfig(provider_id=provider_id, model=model)
+        if provider_id and model
+        else None
+    )
+    return await thinking_view(workspace, model_override=selected)
+
+
+@router.get(f"/{{chat_id}}/thinking")
+async def get_chat_thinking(
+    chat_id: str,
+    mgr: ChatManager = Depends(get_chat_manager),
+    workspace=Depends(get_workspace),
+):
+    """Read the session override and effective model-specific setting."""
+    chat = await mgr.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, f"Chat not found")
+    return await thinking_view(
+        workspace,
+        model_override=session_model(chat.meta),
+        meta=chat.meta,
+    )
+
+
+@router.put(f"/{{chat_id}}/thinking")
+async def set_chat_thinking(
+    chat_id: str,
+    preference: ThinkingPreference,
+    mgr: ChatManager = Depends(get_chat_manager),
+    workspace=Depends(get_workspace),
+    model_key: str | None = None,
+):
+    """Persist a preference for subsequent turns of this session only."""
+    chat = await mgr.get_chat(chat_id)
+    if chat is None:
+        raise HTTPException(404, f"Chat not found")
+    view = await thinking_view(workspace, preference, session_model(chat.meta))
+    if model_key is not None and model_key != view[f"model_key"]:
+        raise HTTPException(409, f"Session model changed; reload its settings")
+    if preference.level != f"inherit" and view[f"reason"] is not None:
+        raise HTTPException(422, f"Thinking setting is invalid for this model")
+    chat = await mgr.set_session_thinking(
+        chat_id,
+        preference,
+        view[f"model_key"],
+    )
+    if chat is None:
+        raise HTTPException(404, f"Chat not found")
+    return await thinking_view(
+        workspace,
+        model_override=session_model(chat.meta),
+        meta=chat.meta,
+    )
+
+
+@router.put(f"/{{chat_id}}/model")
+async def set_chat_model(
+    chat_id: str,
+    model: ModelSlotConfig | None = Body(None),
+    mgr: ChatManager = Depends(get_chat_manager),
+    workspace=Depends(get_workspace),
+):
+    """Select the model for this conversation only."""
+    view = await thinking_view(workspace, model_override=model)
+    if model is not None and (view[f"provider_id"], view[f"model"]) != (
+        model.provider_id,
+        model.model,
+    ):
+        raise HTTPException(422, f"Model provider is unavailable")
+    chat = await mgr.set_session_model(
+        chat_id,
+        model.model_dump() if model else None,
+    )
+    if chat is None:
+        raise HTTPException(404, f"Chat not found")
+    return await thinking_view(
+        workspace,
+        model_override=session_model(chat.meta),
+        meta=chat.meta,
+    )
+
+
 # ----- Existing CRUD endpoints -----
 
 
@@ -752,13 +877,11 @@ async def get_chat(
             detail=f"Chat not found: {chat_id}",
         )
 
-    status = await workspace.task_tracker.get_status(chat_id)
-
-    # Prefer the append-only chat log when one exists — it carries the
-    # full conversation including turns evicted by memory compaction
-    # and turns lost between save_session_state calls.  Fall back to
-    # reading the agent's memory state from session.json for chats
-    # that predate ``agents/chat_log.py``.  Log files are keyed by
+    # The append-only chat log carries what the saved session no longer
+    # (or does not yet) hold: turns evicted by context compaction and turns
+    # written after the last session save.  It is read first, off the event
+    # loop (a long-lived group's log is tens of MB of JSON), and combined
+    # with the session state below.  Log files are keyed by
     # ``(session_id, user_id)`` (same scheme as session.json) so the
     # chat→session mapping the manager already does is enough.
     workspace_dir = getattr(workspace, "workspace_dir", None) or getattr(
@@ -766,15 +889,12 @@ async def get_chat(
         "_workspace_dir",
         None,
     )
-    # Off the event loop: a long-lived group's log is tens of MB of JSON.
-    log_messages = await asyncio.to_thread(
+    log_msgs = await asyncio.to_thread(
         _read_chat_log_messages,
         workspace_dir,
         chat_spec.session_id,
         chat_spec.user_id,
     )
-    if log_messages is not None:
-        return ChatHistory(messages=log_messages, status=status)
 
     state = await session.get_session_state_dict(
         chat_spec.session_id,
@@ -804,10 +924,10 @@ async def get_chat(
                 exc_info=True,
             )
     status = await workspace.task_tracker.get_status(chat_id)
-    if not state:
+    if not state and not log_msgs:
         return ChatHistory(messages=[], status=status)
 
-    agent_raw = state.get("agent", {})
+    agent_raw = (state or {}).get("agent", {})
     memories: list[Msg] = []
 
     state_raw = agent_raw.get("state")
@@ -827,21 +947,70 @@ async def get_chat(
         if memory_raw:
             memories, _summary = parse_legacy_memory_state(memory_raw)
 
-    messages = agentscope_msg_to_message(memories)
+    if log_msgs:
+        memories = _merge_chat_log_with_session(log_msgs, memories)
+
+    messages = agentscope_msg_to_message(
+        memories,
+        truncate_oversized_outputs=True,
+    )
     return ChatHistory(messages=messages, status=status)
+
+
+def _merge_chat_log_with_session(
+    log_msgs: list[Msg],
+    session_msgs: list[Msg],
+) -> list[Msg]:
+    """Combine the chat log with the saved session context, oldest first.
+
+    The session context is authoritative for every turn it still holds:
+    its messages carry what is stamped at save time and never reaches the
+    log (console turn status, repaired attachments), and a console
+    regeneration rewinds it, so a turn it dropped must not come back from
+    the log.  The log contributes only what the session cannot have:
+
+    * the turns before the session's oldest message — evicted by context
+      compaction (the live context is a compaction placeholder plus a
+      contiguous recent tail);
+    * the turns after its newest message — written since the last session
+      save (a run in progress, or one killed before it could save).
+
+    Messages are matched by id.  With nothing to align on (no saved session
+    yet, or a legacy session whose ids are minted on load) the log alone is
+    returned, as before.
+    """
+    session_ids = {
+        msg.id
+        for msg in session_msgs
+        if getattr(msg, "id", None) and not _is_scroll_memory_placeholder(msg)
+    }
+    anchors = [
+        index
+        for index, msg in enumerate(log_msgs)
+        if getattr(msg, "id", None) in session_ids
+    ]
+    if not anchors:
+        return list(log_msgs)
+    evicted = log_msgs[: anchors[0]]
+    unsaved = [
+        msg
+        for msg in log_msgs[anchors[-1] + 1 :]
+        if getattr(msg, "id", None) not in session_ids
+    ]
+    return [*evicted, *session_msgs, *unsaved]
 
 
 def _read_chat_log_messages(
     workspace_dir,
     session_id: str,
     user_id: str = "",
-):
+) -> list[Msg] | None:
     """Best-effort reader for the append-only JSONL log keyed by
     (session_id, user_id).
 
-    Returns a list of message dicts (already shaped for ChatHistory)
-    when a log exists for the given session, or ``None`` to signal the
-    caller should fall back to the legacy memory-based view.
+    Returns the logged messages, one per message id and oldest first, or
+    ``None`` when the session has no usable log (the caller then shows the
+    saved session alone).
 
     Skips HINT-marked entries (transient agentscope nudges).  Does
     NOT raise — any read error degrades gracefully to ``None``.
@@ -851,12 +1020,10 @@ def _read_chat_log_messages(
     try:
         from ...agents.chat_log import merge_entries, read_log
 
-        from agentscope.message import Msg
-
         entries = read_log(workspace_dir, session_id, user_id)
         if not entries:
             return None
-        msgs = []
+        msgs: list[Msg] = []
         # A message's later lines carry only its new blocks, and older logs
         # hold whole re-written copies; merge_entries folds both into one
         # message per id at the position of its first line.
@@ -866,20 +1033,17 @@ def _read_chat_log_messages(
                 if hasattr(Msg, "from_dict"):
                     msgs.append(Msg.from_dict(data))
                 else:
-                    msgs.append(
-                        Msg(
-                            name=data.get("name")
-                            or data.get("role")
-                            or "system",
-                            content=data.get("content") or [],
-                            role=data.get("role") or "system",
-                        ),
+                    msg = Msg(
+                        name=data.get("name") or data.get("role") or "system",
+                        content=data.get("content") or [],
+                        role=data.get("role") or "system",
                     )
+                    if data.get("id"):
+                        msg.id = data["id"]
+                    msgs.append(msg)
             except Exception:  # pylint: disable=broad-exception-caught
                 continue
-        if not msgs:
-            return None
-        return agentscope_msg_to_message(msgs)
+        return msgs or None
     except Exception:  # pylint: disable=broad-exception-caught
         return None
 
@@ -937,6 +1101,9 @@ async def delete_chat(
         HTTPException: If chat not found (404)
     """
     chat = await mgr.get_chat(chat_id)
+    # Stop any live run first: a deleted chat must not leave a run behind
+    # in the tracker, or it inflates the aggregate running count forever.
+    await workspace.task_tracker.request_stop(chat_id)
     deleted = await mgr.delete_chats(chat_ids=[chat_id])
     if not deleted:
         raise HTTPException(

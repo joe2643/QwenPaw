@@ -9,12 +9,18 @@ stored conversation state.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from copy import deepcopy
 from typing import Any
 
 from agentscope.message import Msg, TextBlock
 
-from ...constant import MEDIA_UNSUPPORTED_PLACEHOLDER
+from ...constant import (
+    MEDIA_UNSUPPORTED_PLACEHOLDER,
+    QWENPAW_MESSAGE_TAG_KEY,
+    SCROLL_MEMORY_MESSAGE_TAG,
+    SYNTHETIC_USER_MESSAGE_TAGS,
+)
 from .tool_message_utils import _sanitize_tool_messages
 
 # Formerly the all-or-nothing ``supports_multimodal`` decision
@@ -55,6 +61,132 @@ _GEMINI_NATIVE_FIELDS = frozenset({"extra_content"})
 # something for the model to look at or listen to.  The channel sends it
 # from the tool result; the provider request only needs to know it went.
 _OUTBOUND_MEDIA_TOOLS = frozenset({"send_file_to_user"})
+
+_OMITTED_MEDIA_IDS = "qwenpaw_omitted_media_ids"
+
+
+def _get(value: Any, key: str, default: Any = None) -> Any:
+    return (
+        value.get(key, default)
+        if isinstance(value, dict)
+        else getattr(value, key, default)
+    )
+
+
+def _omitted_ids(msg: Msg) -> set[str]:
+    metadata = getattr(msg, "metadata", None)
+    value = (
+        metadata.get(_OMITTED_MEDIA_IDS) if isinstance(metadata, dict) else []
+    )
+    return (
+        {item for item in value if isinstance(item, str) and item}
+        if isinstance(value, list)
+        else set()
+    )
+
+
+def _media_block_lists(msg: Msg) -> Iterator[list[Any]]:
+    """Yield top-level and nested media-bearing block lists."""
+    content = _get(msg, "content")
+    if not isinstance(content, list):
+        return
+    yield content
+    for block in content:
+        block_type = _get(block, "type")
+        field = {"tool_result": "output", "hint": "hint"}.get(block_type)
+        nested = _get(block, field) if field else None
+        if isinstance(nested, list):
+            yield nested
+
+
+def _historical_media(msgs: list[Msg]) -> Iterator[tuple[Msg, Any]]:
+    """Yield eligible media before the latest real user turn, oldest first."""
+    boundary = 0
+    for index, msg in enumerate(msgs):
+        metadata = getattr(msg, "metadata", None)
+        tag = (
+            metadata.get(QWENPAW_MESSAGE_TAG_KEY)
+            if isinstance(metadata, dict)
+            else None
+        )
+        if (
+            msg.role == "user"
+            and (
+                not isinstance(tag, str)
+                or tag not in SYNTHETIC_USER_MESSAGE_TAGS
+            )
+            and tag != SCROLL_MEMORY_MESSAGE_TAG
+        ):
+            boundary = index
+    for msg in msgs[:boundary]:
+        if not isinstance(getattr(msg, "metadata", None), dict):
+            continue
+        omitted = _omitted_ids(msg)
+        for blocks in _media_block_lists(msg):
+            for block in blocks:
+                block_id = _get(block, "id")
+                if (
+                    _is_media_block(block)
+                    and isinstance(block_id, str)
+                    and block_id
+                    and block_id not in omitted
+                ):
+                    omitted.add(block_id)
+                    yield msg, block
+
+
+def mark_media_omitted_after_overflow(msgs: list[Msg]) -> int:
+    """Mark historical omissions in memory while retaining original media.
+
+    Keep original assets and the active turn. Only mark historical media
+    after the provider has rejected the request body size. The next session
+    state save serializes these markers; this function does not write to
+    disk or update history.db.
+    """
+    count = 0
+    for msg, block in _historical_media(msgs):
+        block_id = _get(block, "id")
+        msg.metadata[_OMITTED_MEDIA_IDS] = sorted(
+            _omitted_ids(msg) | {block_id},
+        )
+        count += 1
+    return count
+
+
+def _media_placeholder(block: Any) -> str:
+    source = _get(block, "source")
+    media_type = _get(source, "media_type") or _get(block, "type", "media")
+    reference = (
+        _get(source, "path")
+        or _get(source, "url")
+        or _get(source, "name")
+        or _get(block, "name")
+    )
+    if not isinstance(reference, str) or reference.startswith("data:"):
+        reference = None
+    suffix = f": {reference}" if reference else ""
+    return f"[{media_type} omitted (body size limit){suffix}]"
+
+
+def _omit_rejected_media(msgs: list[Msg]) -> None:
+    """Replace rejected media only in request copies, before merging."""
+    for msg in msgs:
+        omitted = _omitted_ids(msg)
+        if not omitted:
+            continue
+        for blocks in _media_block_lists(msg):
+            for index, block in enumerate(blocks):
+                block_id = _get(block, "id")
+                if (
+                    _is_media_block(block)
+                    and isinstance(block_id, str)
+                    and block_id in omitted
+                ):
+                    blocks[index] = TextBlock(
+                        id=block_id,
+                        text=_media_placeholder(block),
+                    )
+
 
 
 def _clean_provider_specific_fields(
@@ -134,7 +266,14 @@ def _strip_unsigned_thinking_for_anthropic(msgs: list[Msg]) -> None:
 
 def _clone_msg(msg: Msg) -> Msg:
     """Return a deep copy of an AgentScope message."""
-    return Msg.model_validate(deepcopy(msg.model_dump(mode="json")))
+    payload = deepcopy(msg.model_dump(mode="json"))
+    if not isinstance(payload.get("metadata"), dict):
+        payload["metadata"] = {}
+    for blocks in _media_block_lists(payload):
+        for block in blocks:
+            if _is_media_block(block) and block.get("id") is None:
+                block.pop("id", None)
+    return Msg.model_validate(payload)
 
 
 def _clone_messages(msgs: list[Msg]) -> list[Msg]:
@@ -394,9 +533,15 @@ def _iter_text_fragments(value) -> list[str]:
             texts.append(value["text"])
         for child in value.values():
             texts.extend(_iter_text_fragments(child))
-    elif isinstance(value, list):
+    elif isinstance(value, (list, tuple)):
         for child in value:
             texts.extend(_iter_text_fragments(child))
+    elif getattr(value, "type", None) == "text" and isinstance(
+        getattr(value, "text", None),
+        str,
+    ):
+        # agentscope 2.0 content blocks are objects, not dicts.
+        texts.append(value.text)
     return texts
 
 
@@ -500,7 +645,13 @@ class _MediaSupport:
     yet.
     """
 
-    __slots__ = ("image", "video", "audio", "documents")
+    __slots__ = (
+        "image",
+        "video",
+        "audio",
+        "documents",
+        "tool_result_documents",
+    )
 
     def __init__(
         self,
@@ -510,12 +661,19 @@ class _MediaSupport:
         supports_video: bool | None = None,
         supports_audio: bool | None = None,
         supports_documents: bool | None = None,
+        supports_tool_result_documents: bool = True,
     ) -> None:
         fallback = supports_multimodal
         # Documents (PDF) follow the catch-all flag unless the caller
         # knows better — never the per-type image/video/audio probes.
         self.documents = (
             fallback if supports_documents is None else supports_documents
+        )
+        # A PDF a *tool* returned: the OpenAI chat family cannot carry it
+        # (see ``normalize_messages_for_model_request``), whatever the
+        # model itself can read.
+        self.tool_result_documents = (
+            self.documents and supports_tool_result_documents
         )
         self.image = fallback if supports_image is None else supports_image
         self.video = fallback if supports_video is None else supports_video
@@ -555,10 +713,12 @@ def _replace_media_in_tool_result_output(
                 )
                 replaced += 1
                 continue
-            if support is not None and _should_strip_block(
-                item,
-                block_type,
-                support,
+            if support is not None and (
+                _should_strip_block(item, block_type, support)
+                or (
+                    not support.tool_result_documents
+                    and _is_document_block(item)
+                )
             ):
                 new_output.append(
                     _path_preserving_placeholder(
@@ -645,6 +805,125 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
         msg.content = new_content
 
     return total_replaced
+
+
+def _is_document_block(block: Any) -> bool:
+    """Check if a block carries a PDF document payload.
+
+    ``application/pdf`` is rendered as an OpenAI ``file`` content part (or
+    ``input_file`` on the Responses API). OpenAI-compatible Chat Completions
+    servers (vLLM, DeepSeek, DashScope, ...) reject ``file`` parts, so
+    document blocks must be stripped at request time irrespective of the
+    model's multimodal support.
+    """
+    if isinstance(block, dict):
+        block_type = block.get("type")
+        if block_type == "file":
+            return True
+        if block_type == "data":
+            source = block.get("source")
+            media_type = (
+                source.get("media_type", "")
+                if isinstance(source, dict)
+                else ""
+            )
+            return media_type == "application/pdf"
+        return False
+
+    block_type = getattr(block, "type", None)
+    if block_type == "file":
+        return True
+    if block_type == "data":
+        source = getattr(block, "source", None)
+        media_type = getattr(source, "media_type", "") or ""
+        return media_type == "application/pdf"
+    return False
+
+
+def _is_empty_media_block(block: Any) -> bool:
+    """Check if a media block carries an empty payload.
+
+    A zero-length base64 payload is serialized by the formatters as an empty
+    data URI (``data:image/png;base64,``), which every provider rejects
+    (e.g. OpenAI's *"Image data cannot be empty"*). Such a block carries no
+    information and must be dropped before formatting. URL sources are left
+    alone: their emptiness cannot be determined without fetching them.
+    """
+    if not _is_media_block(block):
+        return False
+    source = (
+        block.get("source")
+        if isinstance(block, dict)
+        else getattr(block, "source", None)
+    )
+    if source is None:
+        return False
+    stype = (
+        source.get("type")
+        if isinstance(source, dict)
+        else getattr(source, "type", None)
+    )
+    if stype != "base64":
+        return False
+    data = (
+        source.get("data")
+        if isinstance(source, dict)
+        else getattr(source, "data", None)
+    )
+    return not data
+
+
+def _drop_empty_media_blocks_in_place(msgs: list[Msg]) -> int:
+    """Remove media blocks with a zero-length payload from request copies.
+
+    Top-level blocks are dropped; inside a tool result the output keeps
+    its remaining items, or becomes the unsupported-media placeholder when
+    nothing else is left.  A result that carried no empty media is not
+    touched, so an already-empty tool result stays empty.
+    """
+    total_stripped = 0
+    for msg in msgs:
+        if not isinstance(msg.content, list):
+            continue
+
+        new_content = []
+        stripped_this_message = 0
+        for block in msg.content:
+            if _is_empty_media_block(block):
+                total_stripped += 1
+                stripped_this_message += 1
+                continue
+
+            output = _get(block, "output")
+            if _block_type(block) == "tool_result" and isinstance(
+                output,
+                list,
+            ):
+                filtered = [
+                    item for item in output if not _is_empty_media_block(item)
+                ]
+                stripped_count = len(output) - len(filtered)
+                if stripped_count:
+                    total_stripped += stripped_count
+                    stripped_this_message += stripped_count
+                    replacement: Any = (
+                        filtered if filtered else MEDIA_UNSUPPORTED_PLACEHOLDER
+                    )
+                    if isinstance(block, dict):
+                        block["output"] = replacement
+                    else:
+                        block.output = replacement
+
+            new_content.append(block)
+
+        if not new_content and stripped_this_message > 0:
+            new_content.append(
+                TextBlock(type="text", text=MEDIA_UNSUPPORTED_PLACEHOLDER),
+            )
+
+        msg.content = new_content
+
+    return total_stripped
 
 
 def _strip_media_blocks_in_place(
@@ -791,6 +1070,7 @@ def normalize_messages_for_model_request(
     target_family: str = "openai",
     strip_audio: bool = False,
     supports_documents: bool | None = None,
+    strip_video: bool = False,
 ) -> list[Msg]:
     """Return a normalized copy for provider request formatting.
 
@@ -817,8 +1097,15 @@ def normalize_messages_for_model_request(
             The formatter passes an explicit value so a model whose
             capabilities are merely *unknown* keeps its PDFs, while a
             known text-only model (or a strip-media retry) loses them.
+        strip_video: Force video out of the request copy even when the
+            model otherwise takes it (upstream's rejected-video retry).
+            Like ``strip_audio`` it leaves a path-preserving note.
     """
     normalized = _clone_messages(msgs)
+    # Media the provider already rejected for body size (marked by
+    # ``mark_media_omitted_after_overflow``) goes first, before user
+    # messages are merged and their metadata is lost.
+    _omit_rejected_media(normalized)
     # Sanitize first: _repair_empty_tool_inputs needs raw_input to fix
     # empty input fields.  _clean_provider_specific_fields runs after so
     # that raw_input (and other provider artefacts) are stripped only once
@@ -830,6 +1117,11 @@ def normalize_messages_for_model_request(
     if target_family == "anthropic":
         _strip_unsigned_thinking_for_anthropic(normalized)
         _demote_mid_history_system_for_anthropic(normalized)
+    # Empty media blocks (e.g. a tool returning a zero-byte image) would be
+    # serialized as ``data:<mime>;base64,`` — an empty data URI every
+    # provider rejects.  Drop them unconditionally: no endpoint accepts
+    # one, and a placeholder for nothing would only mislead the model.
+    _drop_empty_media_blocks_in_place(normalized)
 
     # First enforce the turn boundary regardless of model capability:
     # historical media becomes path placeholders, while current-turn media
@@ -842,20 +1134,33 @@ def normalize_messages_for_model_request(
     support = _MediaSupport(
         supports_multimodal=supports_multimodal,
         supports_image=supports_image,
-        supports_video=supports_video,
+        supports_video=False if strip_video else supports_video,
         supports_audio=False if strip_audio else supports_audio,
         supports_documents=supports_documents,
+        # OpenAI-compatible Chat Completions servers (vLLM, DeepSeek,
+        # DashScope, ...) reject ``file`` content parts — that shape
+        # exists only in the Responses API.  A PDF returned by a tool
+        # would be serialized as ``{"type": "file"}`` and rejected with a
+        # 400 even by multimodal servers, so it is replaced for the
+        # OpenAI chat family whatever the model supports.  User-supplied
+        # documents keep the formatter's own path.
+        supports_tool_result_documents=target_family != "openai",
     )
     # Skip the capability walk when every media type is supported —
     # historical media was already handled above, and current-turn media
     # can safely stay native for multimodal-capable models.
     if not (
-        support.documents and support.image and support.video and support.audio
+        support.documents
+        and support.tool_result_documents
+        and support.image
+        and support.video
+        and support.audio
     ):
         _strip_media_blocks_in_place(normalized, support)
     return normalized
 
 
 __all__ = [
+    "mark_media_omitted_after_overflow",
     "normalize_messages_for_model_request",
 ]

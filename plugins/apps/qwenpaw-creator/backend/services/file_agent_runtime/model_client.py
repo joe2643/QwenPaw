@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import asyncio
 import inspect
 import json
 import os
 import re
+from time import monotonic
 
 from typing import Any, Protocol
 
@@ -34,6 +36,7 @@ from agentscope.model import ChatModelBase, DashScopeChatModel
 
 from models import config as model_config
 from models.concurrency import model_slot
+from models.output_budget import anthropic_output_limit
 from models.dashscope_multimodal import DashScopeNativeFormatter
 from models.native_content import native_content_blocks
 from services.media_files.transient_errors import is_transient_error_message
@@ -107,6 +110,55 @@ MAX_RATE_LIMIT_RETRIES = 5
 MAX_TRANSIENT_MODEL_RETRIES = 4
 
 
+class _ThinkingDeltaBuffer:
+    """Bound synchronous trace writes while keeping the full thinking text."""
+
+    def __init__(self, callback: AgentTextDeltaCallback | None):
+        self.callback = callback
+        self.parts: list[str] = []
+        self.size = 0
+        self.last_flush: float | None = None
+
+    async def feed(self, delta: str) -> None:
+        self.parts.append(delta)
+        self.size += len(delta)
+        if (
+            self.last_flush is None
+            or self.size >= 1024
+            or monotonic() - self.last_flush >= 0.5
+        ):
+            await self.flush()
+
+    async def flush(self) -> None:
+        if not self.parts:
+            return
+        delta = "".join(self.parts)
+        # A callback failure must not replay the same delta or model request.
+        self.parts.clear()
+        self.size = 0
+        if self.callback is not None:
+            await self.callback(delta)
+        self.last_flush = monotonic()
+
+
+@asynccontextmanager
+async def _buffered_thinking(callback: AgentTextDeltaCallback | None):
+    buffer = _ThinkingDeltaBuffer(callback)
+    try:
+        yield buffer
+    except (
+        asyncio.CancelledError,
+        AgentStreamCallbackError,
+        AgentStreamCallbackPassthrough,
+    ):
+        # Cancellation and persistence failures remain immediate boundaries.
+        raise
+    except Exception:
+        await buffer.flush()
+        raise
+    await buffer.flush()
+
+
 def is_rate_limit_error_text(exc_text: str) -> bool:
     match = _HTTP_STATUS_PATTERN.search(exc_text)
     if match is not None:
@@ -115,12 +167,6 @@ def is_rate_limit_error_text(exc_text: str) -> bool:
     return any(
         signature in lowered for signature in RATE_LIMIT_ERROR_SIGNATURES
     )
-
-
-def is_temperature_one_required_error_text(exc_text: str) -> bool:
-    """Providers such as Kimi/o-series reject any temperature but 1."""
-    lowered = exc_text.lower()
-    return "invalid temperature" in lowered and "only 1 is allowed" in lowered
 
 
 def _provider_http_status(exc: Exception) -> int | None:
@@ -303,9 +349,7 @@ def _parse_tool_arguments(
     else:
         preview = raw
     parse_error = (
-        "工具调用参数不是合法的 JSON 对象且无法自动修复（"
-        + strict_error
-        + "）。常见原因：花括号遗漏/错位或输出被截断。"
+        "工具调用参数不是合法的 JSON 对象且无法自动修复（" + strict_error + "）。常见原因：花括号遗漏/错位或输出被截断。"
         "请重新生成本次工具调用；若参数体量巨大，可拆分为少量几次较小的调用。"
         f"参数原文预览：{preview!r}"
     )
@@ -390,7 +434,8 @@ class AgentChatClient(Protocol):
         on_thinking_delta: AgentTextDeltaCallback | None = None,
         on_tool_call_delta: AgentToolDeltaCallback | None = None,
         on_rate_limit_retry: AgentRateLimitRetryCallback | None = None,
-    ) -> AgentModelTurn: ...
+    ) -> AgentModelTurn:
+        ...
 
 
 AgentModelCallback = Callable[
@@ -667,6 +712,19 @@ def _build_chat_model(
             formatter=formatter,
             client_kwargs=gemini_kwargs,
         )
+    # Drop the sampling temperature for models whose gateway rejects an
+    # explicit value (e.g. DashScope ``kimi-k3``); AgentScope omits a
+    # ``None`` temperature so the provider applies its own default. Only the
+    # OpenAI-compatible/DashScope path reaches here: Anthropic and Gemini
+    # return above and their ``Parameters`` differ.
+    parameters = parameters.model_copy(
+        update={
+            "temperature": model_config.chat_temperature(
+                model_name,
+                parameters.temperature,
+            ),
+        },
+    )
     return DashScopeChatModel(
         credential=DashScopeCredential(
             api_key=api_key,
@@ -718,15 +776,9 @@ class AgentScopeAgentChatClient:
         # Shares default_model_turn_timeout_seconds with the driver turn
         # budget so the transport timeout never undercuts it.
         timeout_seconds: float = DEFAULT_MODEL_TURN_TIMEOUT_SECONDS,
-        # ``None`` omits the parameter entirely so the provider/model keeps
-        # control over its own output budget.
-        max_tokens: int | None = None,
-        # ``None`` likewise leaves sampling to the provider: several gateways
-        # (Kimi, o-series) reject any explicit temperature other than 1.
-        temperature: float | None = None,
+        temperature: float = 0.2,
     ) -> None:
         self.timeout_seconds = timeout_seconds
-        self.max_tokens = max_tokens
         self.temperature = temperature
         self._injected = model is not None
         self._configuration: tuple[str, str, str, str] | None = None
@@ -771,7 +823,6 @@ class AgentScopeAgentChatClient:
                 from agentscope.model import AnthropicChatModel
 
                 parameters = AnthropicChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                 )
                 self.model = _build_chat_model(
@@ -786,7 +837,6 @@ class AgentScopeAgentChatClient:
                 from agentscope.model import GeminiChatModel
 
                 parameters = GeminiChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                 )
                 self.model = _build_chat_model(
@@ -799,7 +849,6 @@ class AgentScopeAgentChatClient:
                 )
             else:
                 parameters = DashScopeChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                     thinking_enable=True,
                     parallel_tool_calls=False,
@@ -815,21 +864,6 @@ class AgentScopeAgentChatClient:
                 )
             self._configuration = configuration
         return self.model
-
-    def _force_temperature_one_for_retry(self) -> float | None:
-        previous = self.temperature
-        self.temperature = 1.0
-        if self._injected:
-            parameters = getattr(self.model, "parameters", None)
-            if parameters is not None:
-                try:
-                    setattr(parameters, "temperature", 1.0)
-                except Exception:  # pylint: disable=broad-except
-                    pass
-        else:
-            self.model = None
-            self._configuration = None
-        return previous
 
     # Provider recovery paths return as soon as a complete turn is available.
     # pylint: disable-next=too-many-return-statements
@@ -848,7 +882,6 @@ class AgentScopeAgentChatClient:
         _markup_retries_remaining: int = 4,
         _context_retries_remaining: int = 1,
         _context_budget_bytes: int = MODEL_INPUT_BYTES,
-        _temperature_one_retries_remaining: int = 1,
     ) -> AgentModelTurn:
         try:
             messages = prepare_model_messages(
@@ -877,8 +910,29 @@ class AgentScopeAgentChatClient:
         provider_tool_chunk_counts: dict[str, int] = {}
 
         try:
-            async with model_slot("text"):
-                response = await self._configured_model()(
+            async with model_slot("text"), _buffered_thinking(
+                guarded_thinking_delta,
+            ) as thinking_buffer:
+                configured = self._configured_model()
+                if not self._injected and self._configuration is not None:
+                    (
+                        api_key,
+                        base_url,
+                        model_name,
+                        protocol,
+                    ) = self._configuration
+                    if (
+                        model_config.is_anthropic_protocol(protocol)
+                        and configured.parameters.max_tokens is None
+                    ):
+                        configured.parameters.max_tokens = (
+                            await anthropic_output_limit(
+                                model_name,
+                                base_url=base_url,
+                                api_key=api_key,
+                            )
+                        )
+                response = await configured(
                     native_messages,
                     tools=[dict(item) for item in tools] or None,
                 )
@@ -889,6 +943,8 @@ class AgentScopeAgentChatClient:
                             final = item
                             continue
                         for block in item.content:
+                            if not isinstance(block, ThinkingBlock):
+                                await thinking_buffer.flush()
                             if isinstance(block, TextBlock):
                                 if block.text:
                                     await text_stream.feed(block.text)
@@ -897,7 +953,7 @@ class AgentScopeAgentChatClient:
                                     block.thinking
                                     and guarded_thinking_delta is not None
                                 ):
-                                    await guarded_thinking_delta(
+                                    await thinking_buffer.feed(
                                         block.thinking,
                                     )
                                     streamed_thinking = True
@@ -998,9 +1054,6 @@ class AgentScopeAgentChatClient:
                     _markup_retries_remaining=_markup_retries_remaining - 1,
                     _context_retries_remaining=_context_retries_remaining,
                     _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=(
-                        _temperature_one_retries_remaining
-                    ),
                 )
             raise AgentModelError(
                 "Creator Agent returned textual tool-call markup instead of "
@@ -1020,41 +1073,21 @@ class AgentScopeAgentChatClient:
             raise
         except Exception as exc:
             exc_text = str(exc)
-            if (
-                is_temperature_one_required_error_text(exc_text)
-                and _temperature_one_retries_remaining > 0
-            ):
-                model_name = (
+            if model_config.is_temperature_unsupported_error(exc_text):
+                # The AgentScope SDK path cannot cheaply re-issue the turn
+                # here, so learn the refusal and drop the cached model. Its
+                # parameters still carry the rejected temperature, and
+                # _configured_model() rebuilds only when the configuration
+                # tuple changes, which the capability flip does not do; the
+                # next turn then rebuilds via _build_chat_model, which omits
+                # the field via chat_temperature.
+                model_config.learn_temperature_unsupported(
                     getattr(self.model, "model", "")
-                    or model_config.get_text_model_name()
+                    or model_config.get_text_model_name(),
                 )
-                previous_temperature = self._force_temperature_one_for_retry()
-                logger.warning(
-                    "Model rejected temperature=%r [model=%s], retrying "
-                    "with temperature=1: %s",
-                    previous_temperature,
-                    model_name,
-                    exc_text,
-                )
-                return await self.complete(
-                    messages=messages,
-                    tools=tools,
-                    on_text_delta=on_text_delta,
-                    on_thinking_delta=on_thinking_delta,
-                    on_tool_call_delta=on_tool_call_delta,
-                    on_rate_limit_retry=on_rate_limit_retry,
-                    _empty_retries_remaining=_empty_retries_remaining,
-                    _rate_limit_retries_remaining=(
-                        _rate_limit_retries_remaining
-                    ),
-                    _transient_retries_remaining=(
-                        _transient_retries_remaining
-                    ),
-                    _markup_retries_remaining=_markup_retries_remaining,
-                    _context_retries_remaining=_context_retries_remaining,
-                    _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=0,
-                )
+                if not self._injected:
+                    self.model = None
+                    self._configuration = None
             if is_context_length_error(exc) and _context_retries_remaining:
                 # A context 400 is deterministic. Retry only after producing
                 # a strictly smaller valid context, never as rate limiting.
@@ -1099,9 +1132,6 @@ class AgentScopeAgentChatClient:
                         _markup_retries_remaining=_markup_retries_remaining,
                         _context_retries_remaining=0,
                         _context_budget_bytes=smaller_budget,
-                        _temperature_one_retries_remaining=(
-                            _temperature_one_retries_remaining
-                        ),
                     )
             is_rate_limit = is_rate_limit_error(exc)
             if is_rate_limit and _rate_limit_retries_remaining > 0:
@@ -1148,9 +1178,6 @@ class AgentScopeAgentChatClient:
                     _markup_retries_remaining=_markup_retries_remaining,
                     _context_retries_remaining=_context_retries_remaining,
                     _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=(
-                        _temperature_one_retries_remaining
-                    ),
                 )
             if is_rate_limit:
                 model_name = (
@@ -1227,9 +1254,6 @@ class AgentScopeAgentChatClient:
                     _markup_retries_remaining=_markup_retries_remaining,
                     _context_retries_remaining=_context_retries_remaining,
                     _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=(
-                        _temperature_one_retries_remaining
-                    ),
                 )
             logger.error(
                 "Model request failed with unexpected error: %s: %s",
@@ -1347,9 +1371,6 @@ class AgentScopeAgentChatClient:
                     _markup_retries_remaining=_markup_retries_remaining - 1,
                     _context_retries_remaining=_context_retries_remaining,
                     _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=(
-                        _temperature_one_retries_remaining
-                    ),
                 )
             raise AgentModelError(
                 "Creator Agent returned textual tool-call markup instead of an "
@@ -1383,9 +1404,6 @@ class AgentScopeAgentChatClient:
                     _markup_retries_remaining=_markup_retries_remaining,
                     _context_retries_remaining=_context_retries_remaining,
                     _context_budget_bytes=_context_budget_bytes,
-                    _temperature_one_retries_remaining=(
-                        _temperature_one_retries_remaining
-                    ),
                 )
             raise AgentModelError(
                 "Creator AgentScope model returned empty text and no ToolCallBlock",
@@ -1474,7 +1492,6 @@ class AgentScopeVlmChatClient(AgentScopeAgentChatClient):
                 from agentscope.model import AnthropicChatModel
 
                 parameters = AnthropicChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                 )
                 self.model = _build_chat_model(
@@ -1489,7 +1506,6 @@ class AgentScopeVlmChatClient(AgentScopeAgentChatClient):
                 from agentscope.model import GeminiChatModel
 
                 parameters = GeminiChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                 )
                 self.model = _build_chat_model(
@@ -1502,7 +1518,6 @@ class AgentScopeVlmChatClient(AgentScopeAgentChatClient):
                 )
             else:
                 parameters = DashScopeChatModel.Parameters(
-                    max_tokens=self.max_tokens,
                     temperature=self.temperature,
                     thinking_enable=True,
                     parallel_tool_calls=False,

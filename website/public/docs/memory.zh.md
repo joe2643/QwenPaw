@@ -243,6 +243,35 @@ Auto Fin 会拉取一个滚动时间窗口内的财联社电报（默认最近 2
 
 Auto Fin 没有可靠行情数据，不计算收益、目标价或买卖点，也不提供投资建议。任意文件仅仅放进 `resource/` 仍不会被自动处理，因此不应把 Auto Resource 理解成一个通用的文件导入器。完整流程与边界见 [ReMe Auto Fin 指南](https://github.com/agentscope-ai/ReMe/blob/main/plugins/auto-fin/README_ZH.md)。
 
+这两个生成能力也可以在对话中手动运行：
+
+```text
+/reme daily_paper topics="智能体,记忆" force=true
+/reme auto_fin topics="黄金,机器人" window_hours=12
+```
+
+手动执行不要求开启 `daily_paper_cron_enabled` 或 `auto_fin_cron_enabled`；这两个
+开关只控制定时调度。命令需要审批，之后会等待生成 action 执行完成。当前安装
+插件实际开放且允许从聊天调用的参数以 `/reme help` 为准。聊天审批仅能由发起
+请求的同一用户、频道和会话处理；经过身份验证的控制台可作为管理员审批。
+
+数组和对象参数应写成用单引号包裹的 JSON，以保留 JSON 中的双引号，例如
+`tags='["赵六","Project_A"]'` 或 `filter='{"kind":"decision"}'`。
+只使用 `/reme help` 中列出的参数，具体字段以对应 action 的 schema 为准。
+
+记忆设置中的**生成记忆标签**默认关闭。开启后，Auto-Memory 保存笔记后会追加
+ReMe 标签生成步骤。启用记忆搜索时，`memory_list_tags` 工具可列出已有实体标签及文件数，
+`memory_search` 可选传入 `tags` 数组；不填时仍搜索全部记忆。
+也可以使用 `/reme list_tags` 查看已有标签。记忆文件的 `memory_tags` 列表会显示在
+前端文件预览的元数据区，关闭生成开关不会删除已有标签。
+
+开启会话图片记忆后，消息快照会保留不超过 50 MB 的本地图片原图。
+发送给记忆模型的静态图片会按需缩小，以满足该模型的内联字节限制，已保存的原图不变。
+无法缩小到限制以内的大图片会明确报记忆任务错误，避免在该请求中静默丢失。
+使用图片的记忆任务只会切换到已确认支持图片的备用模型，并按每个模型的限制缩小图片。
+纯文本任务仍使用原有备用模型策略。需要语言模型的记忆任务依次执行，避免运行中被其他任务
+替换模型；记忆搜索仍可同时执行。
+
 ### 4. Auto-Dream 把每日记录整理成长期经验
 
 只有 daily note 还不够。随着记录越来越多，Auto-Dream 会扫描近期发生变化的每日记忆，把可复用内容整合到 `digest/`。
@@ -293,7 +322,7 @@ Auto-Link 是 Auto-Dream 构建文档图谱的关键。它不是等整理结束�
   <img src="https://img.alicdn.com/imgextra/i1/O1CN01ddkg0rN9DXK49o5c_!!6000000001181-0-tps-2048-796.jpg" alt="Auto-Dream 完成后推送到 Inbox 的任务摘要" />
 </p>
 
-Auto-Dream 还会生成 `interests.yaml`。它与 QwenPaw 当前的 `/proactive` mode 是独立能力；当前 `/proactive` 不读取该文件。
+Auto-Dream 只负责整合 `digest/` 中的长期知识。主动交互使用现有的 `/proactive` 命令，独立运行。
 
 ### 5. Memory Search 在需要时找回正确的记忆
 
@@ -442,13 +471,17 @@ BM25 擅长“宁德时代”“CATL”“碳酸锂”这类明确名称；向�
 长期记忆页面可以查看后台任务、等待队列、资源占用和索引组件状态。
 
 每个 Agent 的对话记忆沉淀由一个 FIFO Auto-Memory worker 统一处理。周期触发、
-`/memorize`、上下文压缩和 `/new` 都会向同一队列提交任务；每条状态记录会标明
-`periodic`、`manual`、`compact` 或 `new` 触发来源。可在对话中使用
-`/auto_memory_status` 查看这些任务。关闭时会用同一个五秒 deadline 停止 worker、
+`/reme auto_memory`、上下文压缩和 `/new` 都会向同一队列提交任务；每条状态记录
+会标明 `periodic`、`manual`、`compact` 或 `new` 触发来源。可在对话中使用
+`/auto_memory_status` 查看这些任务，使用 `/reme help` 查看运行时、聊天安全的 ReMe
+action 目录。QwenPaw 明确允许 `status`、`search`、`proactive`、`auto_memory`、
+`auto_dream`、`daily_paper` 和 `auto_fin`；原始 vault 与索引维护 action 不能从
+聊天调用。关闭时会用同一个五秒 deadline 停止 worker、
 等待正在执行的 ReMe job 退出并关闭 ReMe；如果无法按时完成，则返回失败，而不会
-无限等待或替换仍在使用的 backend。ReMe 的状态查询、图谱快照、索引重建和
-Embedding 配置撤销统一通过 memory action 接口执行，参数会按照每个 action 的完整
-JSON Schema 校验，且不会进入 Auto-Memory 队列。
+无限等待或替换仍在使用的 backend。ReMe 的图谱快照、索引重建和 Embedding 配置
+撤销统一通过 memory action 接口执行，参数会按照每个 action 的完整 JSON Schema
+校验，且不会进入 Auto-Memory 队列。这些维护操作应通过经过身份验证的控制台或维护
+API 执行，而不是 `/reme`。
 
 <p align="center">
   <img src="https://img.alicdn.com/imgextra/i3/O1CN01hrPfLUAdE1C2Fz5c_!!6000000006909-0-tps-1112-1312.jpg" alt="ReMe 后台活动、资源占用和索引组件状态" />

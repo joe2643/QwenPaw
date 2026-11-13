@@ -20,8 +20,18 @@ from qwenpaw.schemas import (
     TextContent,
     VideoContent,
 )
+from qwenpaw.utils.markdown_cjk import normalize_cjk_emphasis
 
 logger = logging.getLogger(__name__)
+
+# The fixed sentence the pre-2.3.0 auto-memory recall injected as a visible
+# TextBlock.  v2.3.0 carries the recall in a single ``HintBlock`` (no text)
+# and dropped the constant from ``qwenpaw.constant``, but persisted session
+# histories still contain the old sentence and a model can echo it back as
+# its whole reply — keep dropping it so it never reaches a channel.
+_LEGACY_AUTO_MEMORY_SEARCH_TEXT = (
+    "I'll check memory for relevant context before answering."
+)
 
 # Same union as base.OutgoingContentPart (renderer must not import base).
 _OutgoingPart = Union[
@@ -32,6 +42,14 @@ _OutgoingPart = Union[
     FileContent,
     RefusalContent,
 ]
+
+
+@dataclass(frozen=True)
+class SemanticContentPart:
+    """A rendered part and its neutral completed-message provenance."""
+
+    part: _OutgoingPart
+    role: str
 
 
 @dataclass
@@ -162,11 +180,29 @@ class MessageRenderer:
 
     def message_to_parts(self, message: Any) -> List[_OutgoingPart]:
         """Convert Message to list of sendable parts (runtime Content)."""
+        return [
+            item.part
+            for item in self._message_to_presented_parts(
+                message,
+                semantic=False,
+            )
+        ]
+
+    def message_to_semantic_parts(
+        self,
+        message: Any,
+    ) -> List[SemanticContentPart]:
+        """Preserve semantic roles without adding a platform's native layout."""
+        return self._message_to_presented_parts(message, semantic=True)
+
+    def _message_to_presented_parts(
+        self,
+        message: Any,
+        *,
+        semantic: bool,
+    ) -> List[SemanticContentPart]:
         from qwenpaw.agents.context.scroll.serialize import strip_headline
-        from qwenpaw.constant import (
-            AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY,
-            AUTO_MEMORY_SEARCH_TEXT,
-        )
+        from qwenpaw.constant import AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY
         from qwenpaw.schemas import MessageType
 
         msg_type = getattr(message, "type", None)
@@ -203,6 +239,13 @@ class MessageRenderer:
                 "renderer: suppress auto_memory_search synthetic message",
             )
             return []
+
+        if semantic and msg_type == MessageType.REASONING:
+            return [
+                SemanticContentPart(TextContent(text=text), "reasoning")
+                for item in content
+                if (text := strip_headline(getattr(item, "text", None)))
+            ]
 
         logger.debug(
             "renderer message_to_parts: msg_type=%s content_len=%s",
@@ -409,7 +452,7 @@ class MessageRenderer:
             parts = _parts_for_tool_call(content)
             if not parts and s.display_config.show_tool_calls:
                 parts = [TextContent(text=f"[{msg_type}]")]
-            return parts
+            return [SemanticContentPart(part, "rendered") for part in parts]
 
         if msg_type in (
             MessageType.FUNCTION_CALL_OUTPUT,
@@ -419,9 +462,13 @@ class MessageRenderer:
             parts = _parts_for_tool_output(content)
             if not parts and s.display_config.show_tool_results:
                 parts = [TextContent(text=f"[{msg_type}]")]
-            return parts
+            return [SemanticContentPart(part, "rendered") for part in parts]
 
-        result: List[_OutgoingPart] = []
+        result: List[SemanticContentPart] = []
+
+        def append(part: _OutgoingPart, role: str = "message") -> None:
+            result.append(SemanticContentPart(part, role))
+
         suppressed_tool_data = False
         for c in content:
             ctype = getattr(c, "type", None)
@@ -431,26 +478,31 @@ class MessageRenderer:
                 text = strip_headline(c.text)
                 # Defense: never send the synthetic auto-memory fixed sentence
                 # even if a model echoes it as the whole reply.
-                if text and text.strip() == AUTO_MEMORY_SEARCH_TEXT:
+                if text and text.strip() == _LEGACY_AUTO_MEMORY_SEARCH_TEXT:
                     logger.debug(
-                        "renderer: drop AUTO_MEMORY_SEARCH_TEXT echo",
+                        "renderer: drop legacy auto-memory sentence echo",
                     )
                     continue
                 if text:
-                    result.append(TextContent(text=text))
+                    if s.supports_markdown:
+                        # Repair CJK emphasis boundaries (e.g. ``**中文。**后``)
+                        # so channels that render Markdown do not leak the raw
+                        # ``**`` markers.
+                        text = normalize_cjk_emphasis(text)
+                    append(TextContent(text=text))
             elif ctype == ContentType.REFUSAL and getattr(c, "refusal", None):
-                result.append(RefusalContent(refusal=c.refusal))
+                append(RefusalContent(refusal=c.refusal), "refusal")
             elif ctype == ContentType.IMAGE and getattr(c, "image_url", None):
-                result.append(ImageContent(image_url=c.image_url))
+                append(ImageContent(image_url=c.image_url))
             elif ctype == ContentType.VIDEO and getattr(c, "video_url", None):
-                result.append(VideoContent(video_url=c.video_url))
+                append(VideoContent(video_url=c.video_url))
             elif ctype == ContentType.AUDIO:
                 data = getattr(c, "data", None)
                 fmt = getattr(c, "format", None)
                 if data:
-                    result.append(AudioContent(data=data, format=fmt))
+                    append(AudioContent(data=data, format=fmt))
             elif ctype == ContentType.FILE:
-                result.append(
+                append(
                     FileContent(
                         file_url=getattr(c, "file_url", None),
                         file_id=getattr(c, "file_id", None),
@@ -461,6 +513,21 @@ class MessageRenderer:
             elif ctype == ContentType.DATA and getattr(c, "data", None):
                 data = c.data
                 if isinstance(data, dict):
+                    if semantic and s.display_config.show_thinking:
+                        blocks = data.get("blocks", [])
+                        for block in (
+                            blocks if isinstance(blocks, list) else []
+                        ):
+                            if (
+                                isinstance(block, dict)
+                                and block.get("type") == "thinking"
+                                and (
+                                    text := strip_headline(
+                                        block.get("thinking", ""),
+                                    )
+                                )
+                            ):
+                                append(TextContent(text=text), "reasoning")
                     name = data.get("name")
                     output = data.get("output")
                     args = data.get("arguments")
@@ -489,11 +556,12 @@ class MessageRenderer:
                                 preview_limit,
                             )
                         )
-                        result.append(
+                        append(
                             TextContent(
                                 text=_fmt_tool_output_label(name, s)
                                 + _fmt_code_block(preview, s),
                             ),
+                            "rendered",
                         )
         if not result and msg_type and not suppressed_tool_data:
             # Intentional silence: every text block was emptied by
@@ -524,12 +592,12 @@ class MessageRenderer:
                         ).strip()
                         return (
                             not stripped
-                            or stripped == AUTO_MEMORY_SEARCH_TEXT
+                            or stripped == _LEGACY_AUTO_MEMORY_SEARCH_TEXT
                         )
 
                     if all(_is_silent_text(c) for c in text_blocks):
                         return []
-            result = [TextContent(text=f"[Message type: {msg_type}]")]
+            append(TextContent(text=f"[Message type: {msg_type}]"), "rendered")
         return result
 
     def parts_to_text(

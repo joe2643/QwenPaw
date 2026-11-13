@@ -4,10 +4,10 @@
  * because the two serdes write into different generate_kwargs keys
  * and should never leak into each other.
  *
- *   $ cd console && bun test src/pages/Settings/Models/components/modals/__tests__/codexReasoningConfig.test.ts
+ *   $ cd console && npx vitest run src/pages/Settings/Models/components/modals/__tests__/codexReasoningConfig.test.ts
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import {
   CODEX_EFFORT_LEVELS,
   DEFAULT_CODEX_REASONING_FORM,

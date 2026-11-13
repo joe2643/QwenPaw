@@ -1,7 +1,27 @@
 import type { ProviderInfo } from "../../../api/types/provider";
 
+/**
+ * Fork providers whose credentials live outside the console (a CLI login or
+ * a local agent process). Their ``api_key`` is a sentinel such as "oauth",
+ * so the provider cards must not offer the inline API-key editor for them.
+ */
+const EXTERNAL_CREDENTIAL_PROVIDER_IDS = new Set([
+  "claude-oauth",
+  "codex-oauth",
+  "xai-oauth",
+  "claude-acpx",
+]);
+
+export function usesExternalCredentials(
+  provider: Pick<ProviderInfo, "id">,
+): boolean {
+  return EXTERNAL_CREDENTIAL_PROVIDER_IDS.has(provider.id);
+}
+
 /** Determine if a provider has valid credentials configured. */
 export function getIsConfigured(provider: ProviderInfo): boolean {
+  if (provider.enabled === false) return false;
+  if (provider.id === "openai-chatgpt") return !!provider.oauth_connected;
   if (provider.id === "qwenpaw-local") return true;
   if (provider.is_custom && provider.base_url) return true;
   if (provider.require_api_key === false) return true;

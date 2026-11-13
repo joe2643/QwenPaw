@@ -1,11 +1,11 @@
 /**
- * Unit tests for the reasoning-config serde.  Runs with ``bun test``
- * (Jest-compatible API, no config needed).
+ * Unit tests for the reasoning-config serde.  Runs with the console's
+ * vitest runner.
  *
- *   $ cd console && bun test src/pages/Settings/Models/components/modals/__tests__/
+ *   $ cd console && npx vitest run src/pages/Settings/Models/components/modals/__tests__/
  */
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "vitest";
 import {
   DEFAULT_REASONING_FORM,
   EFFORT_LEVELS,

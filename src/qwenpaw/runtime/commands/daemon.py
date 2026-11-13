@@ -9,6 +9,7 @@ cron and MCP (no process exit); works on Mac/Windows without a process manager.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, TYPE_CHECKING
@@ -17,6 +18,7 @@ from agentscope.message import Msg, TextBlock
 
 from ...constant import WORKING_DIR
 from ...config import load_config
+from ...utils.io_utils import run_sync_io
 from ...utils.logging import LOG_NAMESPACE, LOG_FILE_PATH
 
 if TYPE_CHECKING:
@@ -140,29 +142,71 @@ def run_daemon_status(context: DaemonContext) -> str:
     return "\n".join(parts)
 
 
+def _reload_cooldown_remaining(manager: Any, agent_id: str) -> float:
+    """Seconds left in the manager's reload cooldown for ``agent_id``.
+
+    Best-effort and duck-typed: the fork's ``MultiAgentManager`` skips a
+    reload that follows another within ``RELOAD_COOLDOWN_SECONDS``; a
+    manager without that guard (upstream) simply reports ``0``.
+    """
+    try:
+        cooldown = float(getattr(manager, "RELOAD_COOLDOWN_SECONDS", 0) or 0)
+        last_reload_at = getattr(manager, "_last_reload_at", None)
+        if cooldown <= 0 or not isinstance(last_reload_at, dict):
+            return 0.0
+        last_at = last_reload_at.get(agent_id)
+        if last_at is None:
+            return 0.0
+        return max(0.0, cooldown - (time.monotonic() - float(last_at)))
+    except Exception:  # pylint: disable=broad-exception-caught
+        return 0.0
+
+
 async def run_daemon_restart(context: DaemonContext) -> str:
     """Trigger zero-downtime agent reload or instruct user."""
     if context.manager is not None and context.agent_id is not None:
         try:
-            from ..multi_agent_manager import ReloadResult
+            manager = context.manager
+            schedule = getattr(manager, "schedule_reload", None)
+            if callable(schedule):
+                # Upstream path: an in-request restart must return before
+                # the reload drains this request's own history writer, so
+                # the reload runs in the background and its outcome is not
+                # known here.
+                schedule(context.agent_id)
+                lines = [
+                    "**Restart scheduled**\n",
+                    "- The agent will reload after any outgoing history "
+                    "writers finish saving.",
+                ]
+                wait = _reload_cooldown_remaining(manager, context.agent_id)
+                if wait > 0:
+                    lines.append(
+                        "- A reload ran moments ago; this one may be "
+                        f"skipped by the reload cooldown ({wait:.0f}s left). "
+                        "Try again after that if nothing changes.",
+                    )
+                return "\n".join(lines)
 
-            result = await context.manager.reload_agent(context.agent_id)
-            if result is ReloadResult.RELOADED:
-                return (
-                    "**Restart completed**\n\n"
-                    "- Agent reloaded with zero-downtime "
-                    "(channels, cron, MCP)."
-                )
-            if result is ReloadResult.SKIPPED_COOLDOWN:
-                cooldown = getattr(
-                    context.manager,
-                    "RELOAD_COOLDOWN_SECONDS",
-                    0,
+            # Manager without background scheduling: wait for the result.
+            # ``reload_agent`` returns either a bool or the fork's
+            # ``ReloadResult`` str-enum, whose value tells a cooldown skip
+            # apart from "not running".
+            result = await manager.reload_agent(context.agent_id)
+            if str(getattr(result, "value", "")) == "skipped_cooldown":
+                cooldown = float(
+                    getattr(manager, "RELOAD_COOLDOWN_SECONDS", 0) or 0,
                 )
                 return (
                     "**Restart skipped (cooldown)**\n\n"
                     f"- Another reload completed within the last "
                     f"{cooldown:.0f}s. Try again in a moment."
+                )
+            if result:
+                return (
+                    "**Restart completed**\n\n"
+                    "- Agent reloaded with zero-downtime "
+                    "(channels, cron, MCP)."
                 )
             return (
                 "**Restart skipped**\n\n"
@@ -265,7 +309,7 @@ class DaemonCommandHandlerMixin:
             )
         sub, args = parsed
         if sub == "status":
-            text = run_daemon_status(context)
+            text = await run_sync_io(run_daemon_status, context)
         elif sub == "restart":
             text = await run_daemon_restart(context)
         elif sub == "reload-config":

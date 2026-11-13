@@ -15,6 +15,7 @@ open `http://127.0.0.1:8088/` in your browser to enter the Console.
 - Manage MCP clients
 - Modify runtime configuration
 - Manage multiple agents
+- Import conversations and tool settings from Codex and Qoder
 - Connect mailboxes and review automatic new-mail processing
 - Configure LLM providers and select models
 - Manage environment variables required by tools
@@ -29,6 +30,58 @@ walk through each feature in order.
 > **Not seeing the Console?** Make sure the frontend has been built. See
 > [CLI](./cli).
 
+## Reverse-proxy subpath deployment
+
+To serve the Console at a path such as `https://example.com/qwenpaw/`, set
+the build-time variables in `console/.env.production.local`:
+
+```dotenv
+VITE_CONSOLE_BASENAME=/qwenpaw
+VITE_API_BASE_URL=/qwenpaw
+```
+
+Build from the repository root:
+
+```bash
+cd console
+npm install
+npm run build
+```
+
+`VITE_CONSOLE_BASENAME` sets the router prefix and the asset URL prefix
+(for example, `/qwenpaw/assets/`). Leading and trailing slashes are normalized;
+nested prefixes such as `/apps/qwenpaw` are supported. If it is unset or empty,
+the existing root and `/console` routes remain available and assets stay at
+`/assets/`. Set it to `/` for an explicitly root-only router.
+
+`VITE_API_BASE_URL` independently sets the backend URL before `/api`. Use
+`/qwenpaw` when the proxy also exposes the API at `/qwenpaw/api/`; leave it empty
+when the API is served at `/api/`, or set it to the backend's external origin.
+These variables are embedded during the build. Changing the server environment
+afterward requires rebuilding the frontend.
+
+Point `QWENPAW_CONSOLE_STATIC_DIR` to the absolute path of the resulting
+`console/dist` directory in the environment that runs `qwenpaw app`. This also
+lets a pip/uv installation serve the custom build without replacing package
+files. For Docker, include the custom build in the image or mount it and set
+`QWENPAW_CONSOLE_STATIC_DIR` to its path inside the container.
+
+Configure the proxy to strip `/qwenpaw` before forwarding every request,
+including SPA deep links, assets, API requests, and WebSockets. For example,
+with Caddy:
+
+```caddyfile
+example.com {
+    redir /qwenpaw /qwenpaw/ 308
+    handle_path /qwenpaw/* {
+        reverse_proxy 127.0.0.1:8088
+    }
+}
+```
+
+Open `https://example.com/qwenpaw/`. Forwarding the prefix unchanged would make
+asset requests reach the SPA fallback and return HTML instead of JavaScript.
+
 ---
 
 ## Chat
@@ -41,7 +94,15 @@ This is where you talk to QwenPaw. It is the default page when the Console opens
 
 **Choose a model:**
 Use the control at the **top-right** of the chat page to pick the model for the
-current agent.
+current conversation. This selection is saved with the conversation and leaves
+the agent default unchanged. Clear the conversation override in the selector to
+inherit the agent default again.
+
+Normal replies, manual `/compact`, `/history` context limits, and automatic
+chat-title generation follow this selection. Reasoning preferences are stored
+separately for each provider/model in the conversation. Image/video capability
+checks and on-demand probes follow the model executing the turn, including a
+configured fallback model when one is used.
 
 **Send a message:**
 Type in the input box at the bottom, then press **Enter** or click the send
@@ -253,12 +314,26 @@ Edit files that define QwenPaw's persona and behavior — `SOUL.md`, `AGENTS.md`
 If `MEMORY.md` exists, click the **▶** arrow to expand date-based entries. Click a
 date to view or edit that day's memory.
 
-**Download workspace:**
-Click **Download** to export the entire workspace as a `.zip` to your machine.
+**Browse memory tags:**
+With ReMe Light, select **Tags** beside Workspace, Profile, Daily and Knowledge
+Base to see tags and their file counts. Select a tag to browse matching files,
+or click a tag in a memory file's preview to open the same list. Results are
+paginated, and opening a result reuses the existing file editor.
+Tag browsing searches the existing memory index, which automatically indexes
+the configured daily and digest directories. A preview tag can find related
+indexed memories even when the current workspace file is outside those
+directories; that file will not appear unless it has been indexed. Other
+memory backends do not expose the Tags tab or clickable preview tags.
 
-**Upload/restore workspace:**
-Click **Upload** → choose a `.zip` (max 100 MB). Existing workspace files will be
-replaced. Useful for migration and backup restore.
+**Workspace backup and restore:**
+Use **Settings → Backup** to create, export, import, and restore backups.
+See [Backup & Restore](./backup).
+
+The legacy `GET /api/workspace/download` and `POST /api/workspace/upload`
+endpoints, including their `/api/agents/{agentId}/workspace/...` variants,
+have been removed. API clients must migrate to the `/api/backups` APIs.
+Legacy workspace ZIPs are not compatible with the backup format; extract
+individual files locally and upload them through Files if needed.
 
 ---
 
@@ -468,6 +543,19 @@ Select rows → click **Delete** in the toolbar → confirm.
 
 ---
 
+## Import
+
+The **Import** page brings supported local Codex and Qoder conversations, memory,
+Skills, MCP, plugins, and scheduled tasks into the selected QwenPaw agent.
+
+Select a destination agent using the native QwenPaw backend, then follow
+**Applications → Choose content → Import**. Plugins are not selected by default.
+Afterwards, check Skill/MCP activation and review imported schedules separately.
+Import endpoints allow local access only. See [Import](./import) for the
+complete workflow.
+
+---
+
 ## Tool Offload
 
 > Sidebar: **Settings → Tool Offload**
@@ -583,6 +671,18 @@ python -c "import whisper; print('openai-whisper installed')"
 | Security              | Settings → Security            | Tool guard, skill scan, file guard             |
 | Token Usage           | Settings → Token Usage         | Usage by date/model                            |
 | Voice transcription   | Settings → Voice transcription | Audio mode, Whisper API/local                  |
+
+---
+
+## Community account connection
+
+Under **Settings → Community & Messages**, enter your Platform account and password and select **Save and connect**. Replacement credentials are validated before changing the existing connection. Leaving the password blank reuses the saved password only for the same account. Disconnecting pauses automatic login; **Forget saved credentials** removes the stored account and password.
+
+Credentials are encrypted in `SECRET_DIR/community_credentials.json`. They are not exported to tool process environments or exposed in general environment settings. The credential file and encryption key reside in the private directory protected by File Guard; POSIX permissions are `0600` for the file and `0700` for the directory. File Guard does not provide OS-level isolation against arbitrary code running as the same user. Keep it enabled and use an appropriate sandbox for untrusted tools.
+
+Persist the private directory and its key when recreating Docker containers, and retain the working directory to preserve the existing connection state. Save and update community credentials through the settings page; deployment environment variables are not used for login.
+
+Remote login requires an authenticated owner and an HTTPS entry point. For standalone TLS-terminating proxies, configure their IP/CIDR in `security.trusted_proxies`, preserve the public Host, and send `X-Forwarded-Proto: https`. For Hub, set `control_plane.public_base_url`; TLS-terminating proxies must also be listed in `control_plane.security.trusted_proxy_ips`. Hub validates the entry protocol and supplies a trusted public origin to the personal runtime, stripping client-supplied internal origin headers.
 
 ---
 

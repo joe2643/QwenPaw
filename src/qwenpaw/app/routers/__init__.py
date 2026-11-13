@@ -6,6 +6,7 @@ from fastapi import APIRouter
 from .agent import router as agent_router
 from .agents import router as agents_router
 from .config import router as config_router
+from .chatgpt import router as chatgpt_router
 from .local_models import router as local_models_router
 from .providers import router as providers_router
 from .market import router as market_router
@@ -21,6 +22,7 @@ from ..chats.api import router as runner_router
 from .console import router as console_router
 from .fork import router as fork_router
 from .token_usage import router as token_usage_router
+from .avatars import router as avatars_router
 from .agent_stats import router as agent_stats_router
 from .auth import router as auth_router
 from .messages import router as messages_router
@@ -38,8 +40,16 @@ from .plan import router as plan_router
 from .pawapps import router as pawapps_router
 from .harnesses import router as harnesses_router
 from .checkpoints import router as checkpoints_router
+from .community import router as community_router
+from .community_connection import router as community_connection_router
+from .community_report import router as community_report_router
+from .terminal import router as terminal_router
 
 router = APIRouter()
+router.include_router(community_router)
+router.include_router(community_connection_router)
+router.include_router(community_report_router)
+router.include_router(chatgpt_router)
 
 router.include_router(agents_router)
 router.include_router(agent_router)
@@ -60,6 +70,7 @@ router.include_router(tools_router)
 router.include_router(workspace_router)
 router.include_router(envs_router)
 router.include_router(token_usage_router)
+router.include_router(avatars_router)
 router.include_router(agent_stats_router)
 router.include_router(auth_router)
 router.include_router(files_router)
@@ -76,6 +87,7 @@ router.include_router(plan_router)
 router.include_router(pawapps_router)
 router.include_router(harnesses_router)
 router.include_router(checkpoints_router)
+router.include_router(terminal_router)
 
 
 def create_agent_scoped_router() -> APIRouter:
