@@ -127,6 +127,41 @@ def known_context_size(model_id: str) -> int | None:
     return None
 
 
+def explain_context_window(
+    model_id: str,
+    *,
+    configured: int | None = None,
+    configured_is_explicit: bool = False,
+    use_catalog: bool = True,
+    auto_detected: int | None = None,
+) -> tuple[int, str]:
+    """Resolve a model's input-context window and name the rule that decided.
+
+    Resolution order is an explicit user value (``"configured"``),
+    API-detected metadata (``"auto_detected"``), a positive non-default
+    provider value (``"provider"``), the static pattern catalog when enabled
+    (``"catalog"``), and finally :data:`DEFAULT_CONTEXT_WINDOW`
+    (``"default"``). An explicit value equal to the default still wins.
+    ``use_catalog`` should be false for local-serving providers whose actual
+    runtime context is deployment specific.
+    """
+    if configured is not None and configured_is_explicit:
+        return configured, "configured"
+    if auto_detected is not None and auto_detected > 0:
+        return auto_detected, "auto_detected"
+    if (
+        configured is not None
+        and configured > 0
+        and configured != DEFAULT_CONTEXT_WINDOW
+    ):
+        return configured, "provider"
+    if use_catalog:
+        known = known_context_size(model_id)
+        if known is not None:
+            return known, "catalog"
+    return DEFAULT_CONTEXT_WINDOW, "default"
+
+
 def resolve_context_window(
     model_id: str,
     *,
@@ -137,25 +172,12 @@ def resolve_context_window(
 ) -> int:
     """Resolve a model's input-context window by the canonical precedence.
 
-    Resolution order is an explicit user value, API-detected metadata, a
-    positive non-default provider value, the static pattern catalog when
-    enabled, and finally :data:`DEFAULT_CONTEXT_WINDOW`. An explicit value
-    equal to the default still wins. ``use_catalog`` should be false for
-    local-serving providers whose actual runtime context is deployment
-    specific.
+    See :func:`explain_context_window` for the order.
     """
-    if configured is not None and configured_is_explicit:
-        return configured
-    if auto_detected is not None and auto_detected > 0:
-        return auto_detected
-    if (
-        configured is not None
-        and configured > 0
-        and configured != DEFAULT_CONTEXT_WINDOW
-    ):
-        return configured
-    if use_catalog:
-        known = known_context_size(model_id)
-        if known is not None:
-            return known
-    return DEFAULT_CONTEXT_WINDOW
+    return explain_context_window(
+        model_id,
+        configured=configured,
+        configured_is_explicit=configured_is_explicit,
+        use_catalog=use_catalog,
+        auto_detected=auto_detected,
+    )[0]

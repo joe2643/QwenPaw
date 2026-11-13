@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from qwenpaw.exceptions import ProviderError
 
-from .context_windows import DEFAULT_CONTEXT_WINDOW, resolve_context_window
+from .context_windows import DEFAULT_CONTEXT_WINDOW, explain_context_window
 
 if TYPE_CHECKING:
     from .multimodal_prober import ProbeResult
@@ -269,6 +269,23 @@ class ModelInfo(BaseModel):
         description=(
             "Whether the provider can apply an agent-level thinking override "
             "to this model. Derived in ProviderInfo responses."
+        ),
+    )
+    effective_max_input_length: int | None = Field(
+        default=None,
+        description=(
+            "Context window that compaction actually uses for this model. "
+            "Derived in ProviderInfo responses."
+        ),
+    )
+    max_input_length_source: (
+        Literal["configured", "auto_detected", "provider", "catalog", "default"]
+        | None
+    ) = Field(
+        default=None,
+        description=(
+            "Which rule decided effective_max_input_length. Derived in "
+            "ProviderInfo responses."
         ),
     )
 
@@ -984,6 +1001,16 @@ class Provider(ProviderInfo, ABC):  # pylint: disable=too-many-public-methods
                         changed_fields.append("generate_kwargs")
                 if (
                     "max_input_length" in config
+                    and config["max_input_length"] is None
+                    and model.max_input_length_configured
+                ):
+                    model.max_input_length = DEFAULT_CONTEXT_WINDOW
+                    model.max_input_length_configured = False
+                    changed_fields.extend(
+                        ["max_input_length", "max_input_length_configured"],
+                    )
+                if (
+                    "max_input_length" in config
                     and config["max_input_length"] is not None
                 ):
                     max_input_length = int(config["max_input_length"])
@@ -1121,6 +1148,15 @@ class Provider(ProviderInfo, ABC):  # pylint: disable=too-many-public-methods
         > non-default provider/catalog value > static pattern catalog
         (unless :meth:`_context_catalog_enabled` opts out) > 128k default.
         """
+        return self.explain_context_size(model_id)[0]
+
+    def explain_context_size(self, model_id: str) -> tuple[int, str]:
+        """Resolve the context window for *model_id* and name the deciding rule.
+
+        The rule is one of ``"configured"``, ``"auto_detected"``,
+        ``"provider"``, ``"catalog"`` or ``"default"``; see
+        :func:`.context_windows.explain_context_window`.
+        """
         model_info = self.get_model_info(model_id)
         discovered_info = self.get_discovered_model_info(model_id)
         configured_info = model_info or discovered_info
@@ -1135,13 +1171,9 @@ class Provider(ProviderInfo, ABC):  # pylint: disable=too-many-public-methods
                 "max_input_length_auto_detected",
                 None,
             )
-        return resolve_context_window(
+        return explain_context_window(
             model_id,
-            configured=(
-                configured_info.max_input_length
-                if configured_info is not None
-                else None
-            ),
+            configured=getattr(configured_info, "max_input_length", None),
             configured_is_explicit=(
                 getattr(
                     configured_info,
@@ -1213,6 +1245,10 @@ class Provider(ProviderInfo, ABC):  # pylint: disable=too-many-public-methods
             payload["supports_agent_thinking"] = self.supports_agent_thinking(
                 model.id,
             )
+            (
+                payload["effective_max_input_length"],
+                payload["max_input_length_source"],
+            ) = self.explain_context_size(model.id)
             return payload
 
         # Serialize models/extra_models to plain dicts so that

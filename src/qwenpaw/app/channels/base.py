@@ -551,7 +551,9 @@ class BaseChannel(ABC):
         if not is_group or not self.require_mention:
             return True
         return bool(
-            meta.get("bot_mentioned") or meta.get("has_bot_command"),
+            meta.get("bot_mentioned")
+            or meta.get("has_bot_command")
+            or meta.get("clef_triggered"),
         )
 
     def _get_acl_store(self):

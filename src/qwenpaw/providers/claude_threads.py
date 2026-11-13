@@ -26,7 +26,10 @@ platform.claude.com/docs/en/build-with-claude/message-threads):
 * ``system`` / ``tools`` only on create; fixed fields identical on every
   request; at most 4 ``cache_control`` breakpoints per request;
 * refusals, fallback-model replies and tool calls cut by ``max_tokens``
-  are not stored; replaying the full conversation is always safe.
+  are not stored; replaying the full conversation is always safe;
+* a continue that still gets ``thread_not_found`` right after a replay
+  means the API might not be able to store that conversation (a very
+  large one, say): send it without a thread.
 
 Set ``QWENPAW_CLAUDE_MESSAGE_THREADS=0`` to turn threads off.
 """
@@ -56,6 +59,10 @@ LOCAL_TTL_S = 280.0
 # A model is taken off threads for this long after the API says the
 # request shape or the organisation cannot use them.
 DISABLE_S = 30 * 60.0
+
+# A conversation the API did not keep even after a replay goes out
+# without a thread for this long after its latest request.
+UNSTORABLE_TTL_S = 60 * 60.0
 
 MAX_STATES = 256
 
@@ -240,6 +247,9 @@ class ThreadState:
     fingerprint: dict[str, str]
     signature: str
     expires_at: float
+    # Recorded from a replay: if continuing it fails with
+    # ``thread_not_found`` again, the API did not keep the conversation.
+    replayed: bool = False
 
 
 class ThreadStore:
@@ -252,12 +262,14 @@ class ThreadStore:
         self._states: "OrderedDict[str, ThreadState]" = OrderedDict()
         self._recent: deque[tuple[str, ...]] = deque(maxlen=32)
         self._disabled: dict[str, float] = {}
+        self._unstorable: "OrderedDict[str, float]" = OrderedDict()
 
     def clear(self) -> None:
         with self._lock:
             self._states.clear()
             self._recent.clear()
             self._disabled.clear()
+            self._unstorable.clear()
 
     def put(
         self,
@@ -319,6 +331,34 @@ class ThreadStore:
         if best >= best_len:
             return "no continuable reply"
         return f"history changed at message {best + 1} of {best_len}"
+
+    def mark_unstorable(self, key: str) -> None:
+        """Send the conversation whose request was *key*, and every later
+        turn of it, without a thread."""
+        with self._lock:
+            self._unstorable[key] = _now() + UNSTORABLE_TTL_S
+            self._unstorable.move_to_end(key)
+            while len(self._unstorable) > MAX_STATES:
+                self._unstorable.popitem(last=False)
+
+    def is_unstorable(self, chain: list[str]) -> bool:
+        """Whether a marked request is a prefix of this one.  A match
+        keeps the mark alive while the conversation goes on."""
+        with self._lock:
+            if not self._unstorable:
+                return False
+            now = _now()
+            for key in chain:
+                until = self._unstorable.get(key)
+                if until is None:
+                    continue
+                if until <= now:
+                    del self._unstorable[key]
+                    continue
+                self._unstorable[key] = now + UNSTORABLE_TTL_S
+                self._unstorable.move_to_end(key)
+                return True
+            return False
 
     def disable(self, model: Any) -> None:
         with self._lock:
@@ -407,13 +447,15 @@ class ThreadPlan:
     total_messages: int
     sent_bytes: int
     total_bytes: int
+    replayed: bool = False  # a create replaying a failed continue
+    after_replay: bool = False  # a continue from a replay's reply
     _source: dict = field(repr=False, default_factory=dict)
     _clean_messages: list = field(repr=False, default_factory=list)
     _betas: list = field(repr=False, default_factory=list)
 
     def replay(self, reason: str) -> "ThreadPlan":
         """The same request as a full ``create``."""
-        return _build_plan(
+        plan = _build_plan(
             self._source,
             self._clean_messages,
             list(self.message_digests),
@@ -424,6 +466,18 @@ class ThreadPlan:
             reason,
             self.total_bytes,
             [],
+        )
+        plan.replayed = True
+        return plan
+
+    def not_kept(self, code: Optional[str]) -> bool:
+        """Whether *code* on this request means the API did not keep the
+        conversation: ``thread_not_found`` on the first continue after a
+        replay.  Replaying again would only fail the same way."""
+        return (
+            self.mode == "continue"
+            and self.after_replay
+            and code == "thread_not_found"
         )
 
     def recorder(self) -> "TurnRecorder":
@@ -476,6 +530,14 @@ def plan_request(
     per_message = [_digest(t) for t in texts]
     sizes = [len(t) for t in texts]
     chain = _chain(per_message)
+    if store.is_unstorable(chain):
+        logger.info(
+            "Claude thread off for this conversation (not kept by the "
+            "API): %d messages (~%d KB)",
+            len(clean),
+            sum(sizes) // 1024,
+        )
+        return None
     betas = _merged_betas(base_betas, call_kwargs)
     fingerprint = _fingerprint(call_kwargs, betas)
 
@@ -514,7 +576,7 @@ def plan_request(
         len(_canonical(call_kwargs.get(name) or []))
         for name in ("system", "tools")
     )
-    return _build_plan(
+    plan = _build_plan(
         call_kwargs,
         clean,
         per_message,
@@ -527,6 +589,8 @@ def plan_request(
         sizes,
         chain_key=chain[-1],
     )
+    plan.after_replay = state is not None and state.replayed
+    return plan
 
 
 def _build_plan(
@@ -723,6 +787,7 @@ class TurnRecorder:
                 fingerprint=self._plan.fingerprint,
                 signature=_signature(blocks),
                 expires_at=_now() + LOCAL_TTL_S,
+                replayed=self._plan.replayed,
             ),
             self._plan.message_digests,
         )

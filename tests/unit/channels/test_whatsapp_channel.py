@@ -1673,6 +1673,102 @@ class TestSend:
         assert args[1] == text
 
 
+# ===================================================================
+# DM replies go to the contact's LID (2026-11-12)
+# ===================================================================
+
+
+def _sent_jid(mock_call) -> str:
+    jid = mock_call.call_args[0][0]
+    return f"{jid.User}@{jid.Server}"
+
+
+class TestDmSendsPreferLid:
+    """WhatsApp moved 1:1 chats to LID addressing. Once the bot's Signal
+    sessions exist only under a contact's LID, a send to
+    ``<phone>@s.whatsapp.net`` is acked but never reaches the phone, so
+    DM sends must target the LID whenever the mapping is known."""
+
+    async def test_phone_handle_sends_to_cached_lid(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._lid_cache["10000000000001@lid"] = {
+            "phone": "85200000001",
+            "name": "Bob",
+        }
+        await ch.send("+85200000001", "hi", {})
+        assert _sent_jid(ch._client.send_message) == "10000000000001@lid"
+
+    async def test_inbound_reply_meta_phone_jid_sends_to_lid(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._lid_cache["10000000000001@lid"] = {"phone": "85200000001"}
+        await ch.send(
+            "+85200000001",
+            "hi",
+            {"chat_jid": "85200000001@s.whatsapp.net"},
+        )
+        assert _sent_jid(ch._client.send_message) == "10000000000001@lid"
+
+    async def test_store_lookup_when_cache_misses(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._client.get_lid_from_pn = AsyncMock(
+            return_value=MagicMock(User="777", Server="lid"),
+        )
+        await ch.send("+85299990000", "hi", {})
+        assert _sent_jid(ch._client.send_message) == "777@lid"
+        # Cached: the second send does not hit the store again.
+        await ch.send("+85299990000", "again", {})
+        ch._client.get_lid_from_pn.assert_awaited_once()
+
+    async def test_unknown_mapping_keeps_phone_jid(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._client.get_lid_from_pn = AsyncMock(
+            return_value=MagicMock(User="", Server=""),
+        )
+        await ch.send("+85200000000", "hi", {})
+        assert (
+            _sent_jid(ch._client.send_message)
+            == "85200000000@s.whatsapp.net"
+        )
+
+    async def test_store_lookup_error_keeps_phone_jid(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._client.get_lid_from_pn = AsyncMock(side_effect=RuntimeError("x"))
+        await ch.send("+85200000000", "hi", {})
+        assert (
+            _sent_jid(ch._client.send_message)
+            == "85200000000@s.whatsapp.net"
+        )
+
+    async def test_group_and_lid_targets_unchanged(self):
+        ch = _make_channel()
+        ch._client.send_message = AsyncMock()
+        ch._client.get_lid_from_pn = AsyncMock()
+        ch._get_group_participant_phones = AsyncMock(return_value=set())
+        await ch.send("group:120363000000000001@g.us", "hi", {})
+        assert (
+            _sent_jid(ch._client.send_message)
+            == "120363000000000001@g.us"
+        )
+        await ch.send("10000000000001@lid", "hi", {})
+        assert _sent_jid(ch._client.send_message) == "10000000000001@lid"
+        ch._client.get_lid_from_pn.assert_not_awaited()
+
+    async def test_media_send_goes_to_lid(self, tmp_path):
+        ch = _make_channel()
+        ch._client.send_image = AsyncMock()
+        ch._lid_cache["10000000000001@lid"] = {"phone": "85200000001"}
+        img = tmp_path / "pic.png"
+        img.write_bytes(b"\x89PNG")
+        part = ImageContent(type=ContentType.IMAGE, image_url=str(img))
+        await ch.send_media("+85200000001", part, {})
+        assert _sent_jid(ch._client.send_image) == "10000000000001@lid"
+
+
 class TestParticipantMentionRewrite:
     """Outbound auto-tagging — convert ``+<digits>`` to ``@<digits>`` only
     for digits that match a real group participant.  Pure unit tests against

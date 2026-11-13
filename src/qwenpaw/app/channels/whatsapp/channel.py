@@ -53,6 +53,13 @@ from ....schemas import (
 )
 
 from ....config.config import WhatsAppConfig
+from ..clef_group_gate import (
+    DEFAULT_CLEF_MODEL,
+    DEFAULT_CLEF_THRESHOLD,
+    DEFAULT_CLEF_URL,
+    evaluate_group_message_with_clef,
+    record_clef_group_turn,
+)
 from ..media_utils import resolve_media_url
 from ..base import (
     BaseChannel,
@@ -503,6 +510,16 @@ class WhatsAppChannel(BaseChannel):
             kwargs.get("group_allow_from") or []
         )
         self._reply_to_trigger: bool = kwargs.get("reply_to_trigger", True)
+        self._clef_group_gate: bool = bool(
+            kwargs.get("clef_group_gate", False),
+        )
+        self._clef_model: str = (
+            kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
+        )
+        self._clef_threshold: float = float(
+            kwargs.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+        )
+        self._clef_url: str = kwargs.get("clef_url") or DEFAULT_CLEF_URL
         self._pending_quote_msgs: Dict[
             str,
             Any,
@@ -513,6 +530,9 @@ class WhatsAppChannel(BaseChannel):
             str,
             Dict[str, str],
         ] = {}  # lid -> {"phone": "+852...", "name": "Bob"}
+        # phone digits -> "<lid>@lid", filled from the device store when
+        # the inbound LID cache has no entry (see _prefer_lid_jid).
+        self._pn_lid_cache: Dict[str, str] = {}
         self._connected = False
         self._stopping = False  # set by stop() so DisconnectedEv handlers don't auto-reconnect during shutdown
         self._reconnect_lock: Optional[
@@ -680,6 +700,10 @@ class WhatsAppChannel(BaseChannel):
             groups=c.get("groups") or [],
             group_allow_from=c.get("group_allow_from") or [],
             reply_to_trigger=c.get("reply_to_trigger", True),
+            clef_group_gate=bool(c.get("clef_group_gate", False)),
+            clef_model=c.get("clef_model") or DEFAULT_CLEF_MODEL,
+            clef_threshold=c.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+            clef_url=c.get("clef_url") or DEFAULT_CLEF_URL,
         )
 
     async def update_config(self, config) -> bool:
@@ -757,6 +781,12 @@ class WhatsAppChannel(BaseChannel):
         self._groups = c.get("groups") or []
         self._group_allow_from = c.get("group_allow_from") or []
         self._reply_to_trigger = c.get("reply_to_trigger", True)
+        self._clef_group_gate = bool(c.get("clef_group_gate", False))
+        self._clef_model = c.get("clef_model") or DEFAULT_CLEF_MODEL
+        self._clef_threshold = float(
+            c.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+        )
+        self._clef_url = c.get("clef_url") or DEFAULT_CLEF_URL
 
         # BaseChannel fields
         self.dm_policy = c.get("dm_policy") or "open"
@@ -2025,20 +2055,57 @@ class WhatsAppChannel(BaseChannel):
             bot_mentioned_actual = (
                 self._is_bot_mentioned(msg, body) if is_group else True
             )
+            clef_decision = None
             if is_group and self.require_mention and not is_slash_command:
                 if not bot_mentioned_actual:
-                    # Buffer for later context injection when bot IS mentioned
-                    await self._record_group_history(
-                        client,
-                        chat_str,
-                        sender_str,
-                        sender_jid,
-                        body,
-                        content_parts,
-                        media_local_paths,
-                        timestamp,
-                    )
-                    return
+                    if sender_str.endswith("@lid"):
+                        await self._resolve_lid(client, sender_str, sender_jid)
+                    clef_sender = self._format_sender(sender_str)
+                    if self._clef_group_gate:
+                        clef_decision = await evaluate_group_message_with_clef(
+                            channel="whatsapp",
+                            group_id=chat_str,
+                            sender=clef_sender,
+                            body=body,
+                            recent_history=self._group_history.get(
+                                chat_str,
+                                [],
+                            ),
+                            has_media=bool(media_local_paths),
+                            enabled=self._clef_group_gate,
+                            model=self._clef_model,
+                            threshold=self._clef_threshold,
+                            endpoint_url=self._clef_url,
+                        )
+                    if not (clef_decision and clef_decision.should_reply):
+                        if clef_decision and clef_decision.reaction:
+                            asyncio.create_task(
+                                self._send_reaction(
+                                    client,
+                                    chat_jid,
+                                    sender_jid,
+                                    msg_id,
+                                    clef_decision.reaction,
+                                ),
+                            )
+                        # Buffer for later context injection when bot IS mentioned
+                        await self._record_group_history(
+                            client,
+                            chat_str,
+                            sender_str,
+                            sender_jid,
+                            body,
+                            content_parts,
+                            media_local_paths,
+                            timestamp,
+                        )
+                        record_clef_group_turn(
+                            "whatsapp",
+                            chat_str,
+                            clef_sender,
+                            body,
+                        )
+                        return
 
             # Access control whitelist (access_control.json). Groups listed
             # in `groups` answer everyone; in any other group only
@@ -2110,6 +2177,13 @@ class WhatsAppChannel(BaseChannel):
                 await self._resolve_lid(client, sender_str, sender_jid)
             display_sender = self._format_sender(sender_str)
 
+            if is_group:
+                record_clef_group_turn(
+                    "whatsapp",
+                    chat_str,
+                    display_sender,
+                    body,
+                )
             logger.info(
                 "whatsapp: from %s%s: %s",
                 display_sender[:30],
@@ -2273,6 +2347,12 @@ class WhatsAppChannel(BaseChannel):
                 # DMs are True (implicitly addressed to bot); groups
                 # reflect the real _is_bot_mentioned() result.
                 "bot_mentioned": bot_mentioned_actual,
+                "clef_triggered": bool(
+                    clef_decision and clef_decision.should_reply,
+                ),
+                "clef_score": (
+                    round(clef_decision.score, 4) if clef_decision else None
+                ),
             }
             session_id = self.resolve_session_id(
                 effective_sender,
@@ -2823,6 +2903,50 @@ class WhatsAppChannel(BaseChannel):
         self._lid_cache[lid_str] = result
         return result
 
+    async def _prefer_lid_jid(self, target: str) -> str:
+        """Return the contact's ``<lid>@lid`` for a phone-number DM target.
+
+        WhatsApp moved 1:1 chats to LID addressing. Once the bot's Signal
+        sessions for a contact exist only under the LID (seen 2026-11-12),
+        a message to ``<phone>@s.whatsapp.net`` is acked by the server and
+        raises nothing, but never reaches the phone. Sending to the LID the
+        contact writes from is delivered. Groups, LIDs, device JIDs and
+        phones with no known LID come back unchanged.
+        """
+        s = (target or "").strip()
+        if s.startswith("dm:"):
+            s = s[len("dm:"):]
+        user, _, server = s.partition("@")
+        if server and server != "s.whatsapp.net":
+            return target
+        phone = user.lstrip("+")
+        if not phone.isdigit():
+            return target
+        for lid_str, info in self._lid_cache.items():
+            if lid_str.endswith("@lid") and (
+                str(info.get("phone", "")).lstrip("+") == phone
+            ):
+                return lid_str
+        cached = self._pn_lid_cache.get(phone)
+        if cached:
+            return cached
+        if self._client is None:
+            return target
+        try:
+            lid_jid = await self._client.get_lid_from_pn(
+                build_jid(phone, "s.whatsapp.net"),
+            )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            logger.debug("whatsapp: get_lid_from_pn failed for %s: %s", phone, e)
+            return target
+        lid_user = getattr(lid_jid, "User", "")
+        if not (isinstance(lid_user, str) and lid_user.isdigit()):
+            return target
+        lid_str = f"{lid_user}@lid"
+        self._pn_lid_cache[phone] = lid_str
+        logger.info("whatsapp: DM to phone %s goes to %s", phone, lid_str)
+        return lid_str
+
     def _format_sender(self, lid_str: str) -> str:
         """Format sender for display: +85200000001 (Bob) or fallback to LID.
 
@@ -3166,7 +3290,7 @@ class WhatsAppChannel(BaseChannel):
 
         meta = meta or {}
         chat_jid_str = meta.get("chat_jid") or to_handle
-        jid = _str_to_jid(chat_jid_str)
+        jid = _str_to_jid(await self._prefer_lid_jid(chat_jid_str))
 
         # Auto-tag bare ``+<digits>`` references that match a real group
         # participant.  Runs only for groups (DMs have nothing to mention)
@@ -3251,6 +3375,17 @@ class WhatsAppChannel(BaseChannel):
                 else:
                     resp = await self._client.send_message(jid, chunk)
                 self._remember_sent_id(resp)
+                target_jid_str = _jid_to_str(jid)
+                if target_jid_str.endswith("@g.us"):
+                    record_clef_group_turn(
+                        "whatsapp",
+                        target_jid_str,
+                        "BotA (BotA1)",
+                        chunk,
+                        role="assistant",
+                        addressed_to=(meta or {}).get("sender_phone")
+                        or (meta or {}).get("sender_jid"),
+                    )
             except Exception as e:
                 logger.error("whatsapp: send failed: %s", e)
 
@@ -3340,7 +3475,7 @@ class WhatsAppChannel(BaseChannel):
             return
         meta = meta or {}
         chat_jid_str = meta.get("chat_jid") or to_handle
-        jid = _str_to_jid(chat_jid_str)
+        jid = _str_to_jid(await self._prefer_lid_jid(chat_jid_str))
 
         # Extract the local file path from the content part
         raw_path = None

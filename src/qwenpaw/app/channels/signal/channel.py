@@ -44,6 +44,13 @@ from ..base import (
     OutgoingContentPart,
     ProcessHandler,
 )
+from ..clef_group_gate import (
+    DEFAULT_CLEF_MODEL,
+    DEFAULT_CLEF_THRESHOLD,
+    DEFAULT_CLEF_URL,
+    evaluate_group_message_with_clef,
+    record_clef_group_turn,
+)
 from ..media_utils import resolve_media_url
 from ..renderer import ChannelDisplayConfig
 from .._format import format_local_timestamp as _format_local_timestamp
@@ -267,6 +274,16 @@ class SignalChannel(BaseChannel):
             kwargs.get("group_allow_from") or []
         )
         self._reply_to_trigger: bool = kwargs.get("reply_to_trigger", True)
+        self._clef_group_gate: bool = bool(
+            kwargs.get("clef_group_gate", False),
+        )
+        self._clef_model: str = (
+            kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
+        )
+        self._clef_threshold: float = float(
+            kwargs.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+        )
+        self._clef_url: str = kwargs.get("clef_url") or DEFAULT_CLEF_URL
         self._account_uuid: str = kwargs.get("account_uuid") or ""
         self._media_dir = _MEDIA_DIR
         self._group_history: Dict[str, list] = {}
@@ -439,6 +456,10 @@ class SignalChannel(BaseChannel):
             group_allow_from=c.get("group_allow_from") or [],
             account_uuid=c.get("account_uuid") or c.get("accountUuid") or "",
             reply_to_trigger=c.get("reply_to_trigger", True),
+            clef_group_gate=bool(c.get("clef_group_gate", False)),
+            clef_model=c.get("clef_model") or DEFAULT_CLEF_MODEL,
+            clef_threshold=c.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+            clef_url=c.get("clef_url") or DEFAULT_CLEF_URL,
         )
 
     async def update_config(self, config) -> bool:
@@ -536,6 +557,12 @@ class SignalChannel(BaseChannel):
         self._groups = list(c.get("groups") or [])
         self._group_allow_from = list(c.get("group_allow_from") or [])
         self._reply_to_trigger = c.get("reply_to_trigger", True)
+        self._clef_group_gate = bool(c.get("clef_group_gate", False))
+        self._clef_model = c.get("clef_model") or DEFAULT_CLEF_MODEL
+        self._clef_threshold = float(
+            c.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
+        )
+        self._clef_url = c.get("clef_url") or DEFAULT_CLEF_URL
         new_uuid = c.get("account_uuid") or c.get("accountUuid") or ""
         if new_uuid:
             self._account_uuid = new_uuid
@@ -723,39 +750,79 @@ class SignalChannel(BaseChannel):
                     data_message,
                     body,
                 )
+                clef_decision = None
                 if self.require_mention:
                     if not bot_mentioned_actual:
-                        # Silent-drop until now.  Log what we know so
-                        # the operator can tell whether the structured
-                        # picker-mention reached us at all.
-                        mentions_raw = data_message.get("mentions") or []
-                        mention_summary = [
-                            {
-                                "uuid": (m.get("uuid") or "")[:8],
-                                "number": m.get("number"),
-                            }
-                            for m in mentions_raw
-                        ]
-                        logger.info(
-                            "signal: require_mention drop (group %s, "
-                            "sender %s) — my_uuid=%s my_phone=%s "
-                            "body=%r mentions=%s",
-                            group_id[:20],
-                            (source or source_uuid)[:16],
-                            (self._account_uuid or "")[:8],
-                            self._account,
-                            body[:80],
-                            mention_summary,
-                        )
-                        self._record_group_history(
-                            group_id,
+                        clef_sender = self._format_sender_display(
                             source,
                             source_uuid,
-                            body,
-                            downloaded_media,
-                            timestamp,
                         )
-                        return
+                        if self._clef_group_gate:
+                            clef_decision = (
+                                await evaluate_group_message_with_clef(
+                                    channel="signal",
+                                    group_id=group_id,
+                                    sender=clef_sender,
+                                    body=body,
+                                    recent_history=self._group_history.get(
+                                        group_id,
+                                        [],
+                                    ),
+                                    has_media=bool(downloaded_media),
+                                    enabled=self._clef_group_gate,
+                                    model=self._clef_model,
+                                    threshold=self._clef_threshold,
+                                    endpoint_url=self._clef_url,
+                                )
+                            )
+                        if not (clef_decision and clef_decision.should_reply):
+                            if clef_decision and clef_decision.reaction:
+                                asyncio.create_task(
+                                    self.client.send_reaction(
+                                        group_id,
+                                        clef_decision.reaction,
+                                        target_author=source or source_uuid,
+                                        target_timestamp=timestamp,
+                                        is_group=True,
+                                    ),
+                                )
+                            # Silent-drop until now.  Log what we know so
+                            # the operator can tell whether the structured
+                            # picker-mention reached us at all.
+                            mentions_raw = data_message.get("mentions") or []
+                            mention_summary = [
+                                {
+                                    "uuid": (m.get("uuid") or "")[:8],
+                                    "number": m.get("number"),
+                                }
+                                for m in mentions_raw
+                            ]
+                            logger.info(
+                                "signal: require_mention drop (group %s, "
+                                "sender %s) — my_uuid=%s my_phone=%s "
+                                "body=%r mentions=%s",
+                                group_id[:20],
+                                (source or source_uuid)[:16],
+                                (self._account_uuid or "")[:8],
+                                self._account,
+                                body[:80],
+                                mention_summary,
+                            )
+                            self._record_group_history(
+                                group_id,
+                                source,
+                                source_uuid,
+                                body,
+                                downloaded_media,
+                                timestamp,
+                            )
+                            record_clef_group_turn(
+                                "signal",
+                                group_id,
+                                clef_sender,
+                                body,
+                            )
+                            return
 
                 # Access control whitelist (access_control.json).
                 # Groups listed in `groups` answer everyone; in any
@@ -784,6 +851,7 @@ class SignalChannel(BaseChannel):
             else:
                 # DM: implicitly addressed to the bot.
                 bot_mentioned_actual = True
+                clef_decision = None
                 if self.dm_policy == "allowlist":
                     # Empty allowlist in allowlist mode ⇒ reject everyone.
                     # (Dropping the `and self.allow_from` guard that previously
@@ -820,6 +888,13 @@ class SignalChannel(BaseChannel):
                         downloaded_media,
                     )
 
+            if group_id:
+                record_clef_group_turn(
+                    "signal",
+                    group_id,
+                    source or source_uuid,
+                    body,
+                )
             logger.info(
                 "signal: from %s%s: %s",
                 source or source_uuid[:12],
@@ -1036,6 +1111,12 @@ class SignalChannel(BaseChannel):
                 # _is_bot_mentioned(). Avoids the round-8 WhatsApp bug
                 # where downstream consumers got hard-coded True.
                 "bot_mentioned": bot_mentioned_actual,
+                "clef_triggered": bool(
+                    clef_decision and clef_decision.should_reply,
+                ),
+                "clef_score": (
+                    round(clef_decision.score, 4) if clef_decision else None
+                ),
             }
             session_id = self.resolve_session_id(
                 source or source_uuid,
@@ -1823,6 +1904,15 @@ class SignalChannel(BaseChannel):
             entry["start"] = pos
             mention_dicts.append(entry)
         text = plain_text
+        if is_group and to_handle:
+            record_clef_group_turn(
+                "signal",
+                to_handle,
+                "BotA (BotA1)",
+                text,
+                role="assistant",
+                addressed_to=meta.get("source") or meta.get("source_uuid"),
+            )
 
         chunks = self._chunk_text(text) if text.strip() else [""]
         for i, chunk in enumerate(chunks):

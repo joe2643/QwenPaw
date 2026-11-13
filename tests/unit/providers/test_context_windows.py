@@ -15,6 +15,7 @@ import pytest
 
 from qwenpaw.providers.context_windows import (
     DEFAULT_CONTEXT_WINDOW,
+    explain_context_window,
     known_context_size,
     resolve_context_window,
 )
@@ -171,6 +172,7 @@ class _CatalogProvider:
         return None
 
     get_context_size = Provider.get_context_size
+    explain_context_size = Provider.explain_context_size
     _get_context_size = Provider._get_context_size
     _context_catalog_enabled = Provider._context_catalog_enabled
 
@@ -433,3 +435,90 @@ def test_get_model_max_input_length_uses_provider_resolution(monkeypatch):
         ),
     )
     assert config_mod.get_model_max_input_length(agent_config) == 200_000
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        (
+            {"configured": 500_000, "configured_is_explicit": True},
+            (500_000, "configured"),
+        ),
+        (
+            {"configured": DEFAULT_CONTEXT_WINDOW, "auto_detected": 1_000_000},
+            (1_000_000, "auto_detected"),
+        ),
+        ({"configured": 32_768}, (32_768, "provider")),
+        ({"configured": DEFAULT_CONTEXT_WINDOW}, (200_000, "catalog")),
+        (
+            {"configured": DEFAULT_CONTEXT_WINDOW, "use_catalog": False},
+            (DEFAULT_CONTEXT_WINDOW, "default"),
+        ),
+    ],
+)
+def test_explain_names_the_rule_that_decided(kwargs, expected):
+    assert explain_context_window("claude-sonnet-4-5", **kwargs) == expected
+    assert resolve_context_window("claude-sonnet-4-5", **kwargs) == expected[0]
+
+
+def test_explain_unknown_model_is_the_default():
+    assert explain_context_window("no-such-model-xyz") == (
+        DEFAULT_CONTEXT_WINDOW,
+        "default",
+    )
+
+
+def test_clearing_max_input_length_returns_to_auto():
+    p = _MutableCatalogProvider()
+    model = ModelInfo(
+        id="claude-sonnet-4-5",
+        name="x",
+        max_input_length=500_000,
+        max_input_length_configured=True,
+    )
+    p.models = [model]
+    p.extra_models = []
+
+    assert p.update_model_config(model.id, {"max_input_length": None})
+    assert model.max_input_length_configured is False
+    p._info = model
+    assert p.get_context_size(model.id) == 200_000
+
+
+@pytest.mark.asyncio
+async def test_provider_info_reports_effective_window_and_source():
+    from qwenpaw.providers.openai_provider import OpenAIProvider
+
+    provider = OpenAIProvider(
+        id="t",
+        name="t",
+        base_url="http://127.0.0.1:9/v1",
+        api_key="k",
+        extra_models=[
+            ModelInfo(id="claude-sonnet-4-5", name="catalog"),
+            ModelInfo(
+                id="gemini-4-carbon",
+                name="configured",
+                max_input_length=500_000,
+                max_input_length_configured=True,
+            ),
+            ModelInfo(
+                id="claude-opus-5-5",
+                name="detected",
+                max_input_length_auto_detected=1_000_000,
+            ),
+            ModelInfo(id="no-such-model-xyz", name="default"),
+        ],
+    )
+    info = await provider.get_info()
+    got = {
+        m.id: (m.effective_max_input_length, m.max_input_length_source)
+        for m in info.extra_models
+    }
+    assert got == {
+        "claude-sonnet-4-5": (200_000, "catalog"),
+        "gemini-4-carbon": (500_000, "configured"),
+        "claude-opus-5-5": (1_000_000, "auto_detected"),
+        "no-such-model-xyz": (DEFAULT_CONTEXT_WINDOW, "default"),
+    }
+

@@ -675,6 +675,113 @@ class TestSwitches:
 
 
 # ------------------------------------------------------------------ #
+# Conversations the API will not keep                                 #
+# ------------------------------------------------------------------ #
+
+A2 = {
+    "role": "assistant",
+    "content": [{"type": "text", "text": "Found a.txt."}],
+}
+U2 = {"role": "user", "content": [{"type": "text", "text": "thanks"}]}
+
+
+class TestUnstorableConversations:
+    """The docs: a continue that still gets ``thread_not_found`` right
+    after a replay means the API might not be able to store that
+    conversation (a very large one, say) — send it without a thread."""
+
+    def _marked_turn_two(self) -> None:
+        _register_turn_one()
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "continue"
+        claude_threads.STORE.mark_unstorable(plan.request_key)
+
+    def test_later_turns_of_a_marked_conversation_get_no_plan(self):
+        self._marked_turn_two()
+        assert (
+            claude_threads.plan_request(
+                _kwargs([U1, A1, R1, A2, U2]),
+                base_betas=BASE_BETAS,
+            )
+            is None
+        )
+
+    def test_other_conversations_still_use_threads(self):
+        self._marked_turn_two()
+        other = {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+        plan = claude_threads.plan_request(
+            _kwargs([other]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan is not None and plan.mode == "create"
+
+    def test_rewritten_history_tries_threads_again(self):
+        # A compaction can shrink the conversation below the limit.
+        self._marked_turn_two()
+        summary = {
+            "role": "user",
+            "content": [{"type": "text", "text": "summary: listed files"}],
+        }
+        plan = claude_threads.plan_request(
+            _kwargs([summary, A2, U2]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan is not None and plan.mode == "create"
+
+    def test_mark_expires(self, monkeypatch):
+        self._marked_turn_two()
+        later = claude_threads._now() + claude_threads.UNSTORABLE_TTL_S + 1
+        monkeypatch.setattr(claude_threads, "_now", lambda: later)
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1, A2, U2]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan is not None
+
+    def test_ongoing_conversation_keeps_its_mark(self, monkeypatch):
+        self._marked_turn_two()
+        step = claude_threads.UNSTORABLE_TTL_S * 0.75
+        start = claude_threads._now()
+        history = [U1, A1, R1, A2, U2]
+        for n in (1, 2, 3):
+            now = start + n * step
+            monkeypatch.setattr(claude_threads, "_now", lambda t=now: t)
+            history = history + [A2, U2]
+            assert (
+                claude_threads.plan_request(
+                    _kwargs(history),
+                    base_betas=BASE_BETAS,
+                )
+                is None
+            )
+
+    def test_continue_after_a_replay_is_flagged(self):
+        create = claude_threads.plan_request(
+            _kwargs([U1]),
+            base_betas=BASE_BETAS,
+        )
+        create.replay("thread_not_found").recorder().finish_message(
+            _response(),
+        )
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "continue" and plan.after_replay
+
+    def test_continue_after_a_plain_create_is_not_flagged(self):
+        _register_turn_one()
+        plan = claude_threads.plan_request(
+            _kwargs([U1, A1, R1]),
+            base_betas=BASE_BETAS,
+        )
+        assert plan.mode == "continue" and not plan.after_replay
+
+
+# ------------------------------------------------------------------ #
 # End to end through ClaudeOAuthChatModel._call_api                   #
 # ------------------------------------------------------------------ #
 
@@ -899,3 +1006,138 @@ async def test_call_api_env_switch_keeps_legacy_request(monkeypatch):
     assert "cache_control" not in sent
     # Legacy rolling breakpoint on the last message is still placed.
     assert "cache_control" in sent["messages"][-1]["content"][-1]
+
+
+# Multi-round agent loop: round i is one tool call and its result.
+
+
+def _round(i: int) -> Msg:
+    return Msg(
+        name="bot",
+        role="assistant",
+        content=[
+            TextBlock(text=f"Step {i}."),
+            ToolCallBlock(id=f"toolu_{i:02d}", name="bash", input="{}"),
+            ToolResultBlock(
+                id=f"toolu_{i:02d}",
+                name="bash",
+                output=f"out {i}",
+                state="success",
+            ),
+        ],
+    )
+
+
+def _round_reply(msg_id: str, i: int) -> SimpleNamespace:
+    """The API response that :func:`_round` *i* records locally."""
+    return _response(
+        msg_id,
+        content=[
+            SimpleNamespace(type="text", text=f"Step {i}."),
+            SimpleNamespace(
+                type="tool_use",
+                id=f"toolu_{i:02d}",
+                name="mcp_Bash",
+                input={},
+            ),
+        ],
+    )
+
+
+def _loop_history(rounds: int) -> list[Msg]:
+    return [
+        Msg(name="system", role="system", content=[TextBlock(text="sys")]),
+        Msg(name="user", role="user", content=[TextBlock(text="go")]),
+        *(_round(i) for i in range(1, rounds + 1)),
+    ]
+
+
+async def _run_turns(model, turns: int) -> None:
+    for turn in range(1, turns + 1):
+        await model._call_api(
+            MODEL,
+            _loop_history(turn - 1),
+            tools=_AGENT_TOOLS,
+        )
+
+
+def _thread(kw: dict) -> Any:
+    return (kw.get("extra_body") or {}).get("thread")
+
+
+def _not_found():
+    return _api_error(anthropic.NotFoundError, 404, "thread_not_found")
+
+
+@pytest.mark.asyncio
+async def test_call_api_sends_without_thread_when_replay_is_not_kept():
+    create_mock = AsyncMock(
+        side_effect=[
+            _round_reply("msg_1", 1),  # turn 1: create
+            _not_found(),  # turn 2: continue
+            _round_reply("msg_2", 2),  # turn 2: replay
+            _not_found(),  # turn 3: continue right after the replay
+            _round_reply("msg_3", 3),  # turn 3: without a thread
+            _round_reply("msg_4", 4),  # turn 4: without a thread
+        ],
+    )
+    model = _oauth_model(create_mock)
+    await _run_turns(model, 4)
+
+    calls = [c.kwargs for c in create_mock.await_args_list]
+    assert len(calls) == 6
+    assert _thread(calls[3])["type"] == "continue"
+    for plain, n_messages in ((calls[4], 5), (calls[5], 7)):
+        assert _thread(plain) is None
+        assert BETA not in (plain.get("extra_headers") or {}).get(
+            "anthropic-beta",
+            "",
+        )
+        assert plain["system"][0]["text"] == CLAUDE_CODE_IDENTITY
+        assert len(plain["messages"]) == n_messages
+
+
+@pytest.mark.asyncio
+async def test_call_api_keeps_threads_when_continue_after_replay_works():
+    create_mock = AsyncMock(
+        side_effect=[
+            _round_reply("msg_1", 1),  # turn 1: create
+            _not_found(),  # turn 2: continue
+            _round_reply("msg_2", 2),  # turn 2: replay
+            _round_reply("msg_3", 3),  # turn 3: continue works
+            _not_found(),  # turn 4: continue (thread expired, say)
+            _round_reply("msg_4", 4),  # turn 4: replay, not plain
+        ],
+    )
+    model = _oauth_model(create_mock)
+    await _run_turns(model, 4)
+
+    calls = [c.kwargs for c in create_mock.await_args_list]
+    assert len(calls) == 6
+    assert _thread(calls[3]) == {
+        "type": "continue",
+        "previous_message_id": "msg_2",
+    }
+    assert _thread(calls[5]) == {"type": "create"}
+
+
+@pytest.mark.asyncio
+async def test_call_api_other_conflict_after_replay_still_replays():
+    create_mock = AsyncMock(
+        side_effect=[
+            _round_reply("msg_1", 1),
+            _not_found(),
+            _round_reply("msg_2", 2),
+            _api_error(
+                anthropic.BadRequestError,
+                400,
+                "thread_already_continued",
+            ),
+            _round_reply("msg_3", 3),
+        ],
+    )
+    model = _oauth_model(create_mock)
+    await _run_turns(model, 3)
+
+    calls = [c.kwargs for c in create_mock.await_args_list]
+    assert _thread(calls[4]) == {"type": "create"}

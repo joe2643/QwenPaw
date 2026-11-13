@@ -331,6 +331,10 @@ class BaseChannelConfig(BaseModel):
     allow_from: List[str] = Field(default_factory=list)
     deny_message: str = ""
     require_mention: bool = False
+    clef_group_gate: bool = False
+    clef_model: str = "clef-flash"
+    clef_threshold: float = Field(default=0.65, ge=0.0, le=1.0)
+    clef_url: str = "http://127.0.0.1:8787/v1/systemone"
     # Buffer media-only messages until a text message arrives, then merge.
     # Disable to process all messages immediately.
     no_text_debounce: bool = True

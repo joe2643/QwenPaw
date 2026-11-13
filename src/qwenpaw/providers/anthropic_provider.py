@@ -938,7 +938,9 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
         went out without a thread.  A continue the API can no longer
         serve is replayed once as a full create; a request shape threads
         do not support goes out exactly as it would without threads, and
-        that model stays off threads for a while.
+        that model stays off threads for a while.  A conversation the API
+        does not keep even after a replay (a very large one, say) goes
+        out without a thread from then on.
         """
         from . import claude_threads
 
@@ -960,6 +962,16 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                         sanitize_log_value(str(exc)),
                     )
                     claude_threads.STORE.disable(plan.model)
+                    plan = None
+                elif plan.not_kept(code):
+                    logger.info(
+                        "Claude thread not kept by the API even after a "
+                        "replay (%d messages, ~%d KB); sending this "
+                        "conversation without a thread",
+                        plan.total_messages,
+                        plan.total_bytes // 1024,
+                    )
+                    claude_threads.STORE.mark_unstorable(plan.request_key)
                     plan = None
                 elif (
                     plan.mode == "continue"
