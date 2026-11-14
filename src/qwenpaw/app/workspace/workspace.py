@@ -483,6 +483,11 @@ class Workspace:  # pylint: disable=too-many-public-methods
                 "user_id": getattr(request, "user_id", None),
                 "channel": getattr(request, "channel", None) or "console",
             }
+            channel_meta = getattr(request, "channel_meta", None)
+            if channel_meta:
+                # Which chat this is on its channel: a background task the
+                # backend submits answers into it when it finishes.
+                settings["_request_context"]["channel_meta"] = channel_meta
             stream = self.harness_runtime.stream(
                 backend=backend,
                 request=request,

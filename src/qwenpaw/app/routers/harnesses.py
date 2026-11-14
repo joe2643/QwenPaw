@@ -4,14 +4,18 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..agent_context import get_agent_for_request
+from ...harnesses import host_tools
 from ...harnesses.base import HarnessAdapter, HarnessOperationNotSupportedError
 from ...harnesses.registry import get_provider
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/harnesses", tags=["harnesses"])
 
@@ -27,6 +31,63 @@ class HarnessStatusRequest(BaseModel):
     """Provider settings used for one live status probe."""
 
     settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class HostToolCall(BaseModel):
+    """One host tool call forwarded by a backend session's bridge."""
+
+    name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+def _host_tool_context(request: Request):
+    """The backend session a bridge speaks for, from its token alone."""
+    context = host_tools.context_for(
+        request.headers.get(host_tools.TOKEN_HEADER, ""),
+    )
+    if context is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Unknown or expired host tools token",
+        )
+    return context
+
+
+@router.get("/host-tools")
+async def get_host_tools(request: Request) -> dict:
+    """List QwenPaw's own tools offered to one backend session."""
+    context = _host_tool_context(request)
+    agent_config, agent_ids = await host_tools.load_agent(context.agent_id)
+    return {"tools": host_tools.tool_specs(agent_config, agent_ids)}
+
+
+@router.post("/host-tools/call")
+async def post_host_tool_call(body: HostToolCall, request: Request) -> dict:
+    """Run one of QwenPaw's own tools for a backend session.
+
+    A tool that fails, or may not be used, answers with ``is_error`` set:
+    the model is to read why, as it does for any other tool.
+    """
+    context = _host_tool_context(request)
+    manager = getattr(request.app.state, "multi_agent_manager", None)
+    try:
+        text = await host_tools.call_tool(
+            manager,
+            context,
+            body.name,
+            body.arguments,
+        )
+    except (PermissionError, ValueError) as exc:
+        return {"text": str(exc), "is_error": True}
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "host tool %s failed for agent %s",
+            body.name,
+            context.agent_id,
+            exc_info=True,
+        )
+        return {"text": f"{body.name} failed: {exc}", "is_error": True}
+    return {"text": text, "is_error": False}
 
 
 @router.get("")
