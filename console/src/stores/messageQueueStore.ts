@@ -802,6 +802,19 @@ export const useMessageQueueStore = create<MessageQueueStore>((set, get) => ({
   },
 }));
 
+/** Client ids of a session's queued messages: the queue in memory or, before
+ * it was loaded, the persisted one. This is the queue `reconcileHistory`
+ * works on, so callers can ask the backend about exactly these ids. */
+export function queuedClientMessageIds(sessionId: string): string[] {
+  const items =
+    useMessageQueueStore.getState().queues[sessionId] ??
+    readQueueFromStorage(sessionId)?.items ??
+    [];
+  return items.flatMap((item) =>
+    item.clientMessageId ? [item.clientMessageId] : [],
+  );
+}
+
 /** Recover legacy drafts before acquiring foreground ownership. A separate
  * exclusive lock serializes the shared legacy read/partition/write across tabs. */
 export async function recoverLegacyDraftQueue(

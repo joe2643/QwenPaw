@@ -31,10 +31,13 @@ except ImportError:  # pragma: no cover - orjson is a declared dependency
 
 logger = logging.getLogger(__name__)
 
-# Indexes kept in memory, least recently used dropped first.  An index takes
-# about 200 bytes per message (mostly its id), so a 20,000-message chat is
-# around 4 MB.
-_MAX_CACHED_INDEXES = 16
+# Indexes kept in memory, least recently used dropped first, bounded by the
+# messages they hold together and not by their number: an index takes about
+# 200 bytes per message (mostly its id), so this is around 100 MB at most,
+# and reading many small chats in a row (the search panel) does not push
+# out the index of the long chat that is open, whose log is the costly one
+# to scan again.
+_MAX_CACHED_MESSAGES = 500_000
 # Bytes just before the scanned position, compared on every refresh: if they
 # changed, the file was rewritten in place and the index is stale.
 _SIGNATURE_BYTES = 64
@@ -96,7 +99,10 @@ class ChatLogIndex:
                     self._reset()
                 if stat.st_size != self._scanned:
                     self._scan()
-            except OSError as e:
+            except Exception as e:  # pylint: disable=broad-except
+                # A scan that stopped half way has indexed some lines
+                # without recording how far it got; start over next time
+                # instead of indexing them again on top.
                 logger.warning(
                     "chat_log_index: scan failed for %s: %s",
                     self.path,
@@ -131,42 +137,53 @@ class ChatLogIndex:
         line = raw.strip()
         if not line:
             return False
+        # Everything is read from the line before anything is recorded, so
+        # a malformed line is skipped whole.
         try:
             entry = _loads(line)
-        except ValueError:
+            if not isinstance(entry, dict) or _is_hint(entry):
+                return True
+            data = entry.get("msg")
+            if not isinstance(data, dict):
+                return True
+            mid = data.get("id")
+            # A message without an id is its own message, as in
+            # merge_entries.
+            key = str(mid) if mid else f"#{offset}"
+            role = data.get("role")
+            metadata = data.get("metadata")
+            client_id = (
+                metadata.get(QWENPAW_CLIENT_MESSAGE_ID_KEY)
+                if isinstance(metadata, dict)
+                else None
+            )
+        except Exception:  # pylint: disable=broad-except
             return False
-        if not isinstance(entry, dict) or _is_hint(entry):
-            return True
-        data = entry.get("msg")
-        if not isinstance(data, dict):
-            return True
-        mid = data.get("id")
-        # A message without an id is its own message, as in merge_entries.
-        key = str(mid) if mid else f"#{offset}"
+
         line_no = len(self._line_offset)
         self._line_offset.append(offset)
         self._line_length.append(len(raw))
         self._line_next.append(-1)
         slot = self._slot.get(key)
         if slot is None:
-            slot = self._slot[key] = len(self._keys)
+            slot = len(self._keys)
             self._keys.append(key)
             self._sizes.append(0)
             self._user.append(0)
             self._first_line.append(line_no)
             self._last_line.append(line_no)
+            # Published last: a view shares these arrays, and may look a
+            # key up as soon as it is here.
+            self._slot[key] = slot
         else:
             self._line_next[self._last_line[slot]] = line_no
             self._last_line[slot] = line_no
         self._sizes[slot] += len(raw)
         # Later lines of a message may carry only its new blocks.
-        if "role" in data:
-            self._user[slot] = data["role"] == "user"
-        metadata = data.get("metadata")
-        if isinstance(metadata, dict):
-            client_id = metadata.get(QWENPAW_CLIENT_MESSAGE_ID_KEY)
-            if isinstance(client_id, str) and client_id:
-                self._client_ids.add(client_id)
+        if role is not None:
+            self._user[slot] = role == "user"
+        if isinstance(client_id, str) and client_id:
+            self._client_ids.add(client_id)
         return True
 
     def view(self) -> "ChatLogView":
@@ -176,12 +193,13 @@ class ChatLogIndex:
 
 
 class ChatLogView:
-    """The index as it was at one moment.
+    """The messages the index held at one moment.
 
-    A refresh only appends to the index's arrays, or replaces them all
-    when the file was rewritten, so a view keeps a fixed list of messages
-    and its own references: it never mixes the old file's messages with
-    the new file's positions.
+    The list of messages is a copy and stays fixed.  The positions behind
+    it are shared with the index, which is safe to read meanwhile: a
+    refresh only appends to them (a message is complete before its key can
+    be looked up), and a rewritten file gets new ones, so a view never
+    mixes the old file's messages with the new file's positions.
     """
 
     def __init__(self, index: ChatLogIndex) -> None:
@@ -291,8 +309,11 @@ def get_chat_log_index(path: str | Path) -> Optional[ChatLogView]:
         if index is None:
             index = _indexes[name] = ChatLogIndex(path)
         _indexes.move_to_end(name)
-        while len(_indexes) > _MAX_CACHED_INDEXES:
-            _indexes.popitem(last=False)
     index.refresh()
     view = index.view()
+    with _indexes_lock:
+        held = sum(len(cached._keys) for cached in _indexes.values())
+        while len(_indexes) > 1 and held > _MAX_CACHED_MESSAGES:
+            _, dropped = _indexes.popitem(last=False)
+            held -= len(dropped._keys)
     return view if len(view) else None

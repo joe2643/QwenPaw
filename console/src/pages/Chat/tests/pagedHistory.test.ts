@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatHistory, ChatSpec, Message } from "../../../api";
 import api from "../../../api";
 import sessionApi from "../sessionApi";
+import { useMessageQueueStore } from "../../../stores/messageQueueStore";
 import {
   HISTORY_PAGE_LIMIT,
   readHistoryCursor,
@@ -169,6 +170,31 @@ describe("paged chat history", () => {
     // Confirmed by the backend: not shown again below the newer turn.
     expect(session.messages).toHaveLength(2);
     expect(lastUserText(session.messages)).toBeUndefined();
+  });
+
+  it("asks about queued messages that are only persisted so far", async () => {
+    // The queue store is filled from storage after the first history load.
+    const store = useMessageQueueStore.getState();
+    store.enqueue(CHAT, { text: "queued", agentId: "agent-paged" });
+    const queued = store.getQueue(CHAT)[0];
+    store.persistToStorage(CHAT);
+    useMessageQueueStore.setState({ queues: {}, runStates: {} });
+    const getChat = vi.spyOn(api, "getChat").mockResolvedValue(
+      page([userMessage("m8", "later"), reply("m9", "ok")], {
+        known_client_message_ids: [String(queued.clientMessageId)],
+      }),
+    );
+
+    await sessionApi.getSession(CHAT);
+
+    expect(getChat).toHaveBeenCalledWith(
+      CHAT,
+      expect.objectContaining({
+        client_message_ids: [queued.clientMessageId],
+      }),
+    );
+    // Delivered already: it must not be sent again.
+    expect(useMessageQueueStore.getState().getQueue(CHAT)).toEqual([]);
   });
 
   it("keeps showing a sent message the history does not hold yet", async () => {

@@ -4,6 +4,7 @@ import type { IAgentScopeRuntimeWebUIMessage } from "@agentscope-ai/chat";
 vi.mock("@agentscope-ai/chat", () => ({}));
 
 import {
+  keepLoadedHistory,
   prependOlderHistory,
   readHistoryCursor,
   receivedUserMessages,
@@ -35,6 +36,126 @@ describe("the history cursor on a message list", () => {
     expect(
       readHistoryCursor(stampHistoryCursor(cards("a"), null, true)),
     ).toBeNull();
+  });
+});
+
+describe("a list edited after it was loaded", () => {
+  it("still says where it continues when its first card is removed", () => {
+    const list = stampHistoryCursor(cards("a", "b", "c"), "cursor-a", true);
+
+    expect(readHistoryCursor(list.slice(1))).toEqual({
+      before: "cursor-a",
+      hasMore: true,
+    });
+  });
+
+  it("continues where its oldest loaded page does", () => {
+    const newest = stampHistoryCursor(cards("c", "d"), "cursor-c", true);
+    const list = prependOlderHistory(
+      newest,
+      { messages: cards("a", "b"), cursor: "cursor-a", hasMore: true },
+      "cursor-c",
+    );
+
+    // Without the older page's first card the rest of that page answers.
+    expect(readHistoryCursor(list.slice(1))?.before).toBe("cursor-a");
+    // Only once the whole older page is gone does the newer one.
+    expect(readHistoryCursor(list.slice(2))?.before).toBe("cursor-c");
+  });
+});
+
+/** A request card as built from the backend user message `id`. */
+const userCard = (id: string) =>
+  ({
+    id: `card-${id}`,
+    role: "user",
+    cards: [{ data: { input: [{ metadata: { original_id: id } }] } }],
+  }) as unknown as IAgentScopeRuntimeWebUIMessage;
+
+const replyCard = (id: string) =>
+  ({ id: `card-${id}`, role: "assistant" }) as IAgentScopeRuntimeWebUIMessage;
+
+describe("keepLoadedHistory", () => {
+  // Two pages on screen: an older one the reader scrolled up to, then the
+  // page the chat opened with, then a turn streamed since.
+  const older = stampHistoryCursor(
+    [userCard("u1"), replyCard("r1")],
+    "u1",
+    true,
+  );
+  const opened = stampHistoryCursor(
+    [userCard("u2"), replyCard("r2")],
+    "u2",
+    true,
+  );
+  const live = [userCard("u3"), replyCard("r3")];
+  const onScreen = [...older, ...opened, ...live];
+
+  it("keeps the pages above where the fresh page begins", () => {
+    const fresh = stampHistoryCursor(
+      [userCard("u2"), replyCard("r2"), userCard("u3"), replyCard("r3+")],
+      "u2",
+      true,
+    );
+
+    const list = keepLoadedHistory(onScreen, fresh);
+
+    expect(ids(list)).toEqual([
+      "card-u1",
+      "card-r1",
+      "card-u2",
+      "card-r2",
+      "card-u3",
+      "card-r3+",
+    ]);
+    expect(readHistoryCursor(list)?.before).toBe("u1");
+  });
+
+  it("keeps them when the fresh page begins at a turn streamed since", () => {
+    const fresh = stampHistoryCursor(
+      [userCard("u3"), replyCard("r3+")],
+      "u3",
+      true,
+    );
+
+    expect(ids(keepLoadedHistory(onScreen, fresh))).toEqual([
+      "card-u1",
+      "card-r1",
+      "card-u2",
+      "card-r2",
+      "card-u3",
+      "card-r3+",
+    ]);
+  });
+
+  it("takes the fresh page alone when it does not join the list", () => {
+    const moved = stampHistoryCursor(
+      [userCard("u9"), replyCard("r9")],
+      "u9",
+      true,
+    );
+    const sameStart = stampHistoryCursor([userCard("u1")], "u1", false);
+    const unstamped = [userCard("u2")];
+
+    // The chat moved on by more than a page: a gap would be left.
+    expect(keepLoadedHistory(onScreen, moved)).toBe(moved);
+    // It begins where the list does: nothing above to keep.
+    expect(keepLoadedHistory(onScreen, sameStart)).toBe(sameStart);
+    // Not a page of history at all.
+    expect(keepLoadedHistory(onScreen, unstamped)).toBe(unstamped);
+  });
+
+  it("does not keep cards that were never loaded from history", () => {
+    // A list of live turns only: what is above the fresh page's start has
+    // no cursor, so older history would be loaded on top of it again.
+    const fresh = stampHistoryCursor(
+      [userCard("u3"), replyCard("r3+")],
+      "u3",
+      true,
+    );
+    const liveOnly = [userCard("u2"), replyCard("r2"), ...live];
+
+    expect(keepLoadedHistory(liveOnly, fresh)).toBe(fresh);
   });
 });
 

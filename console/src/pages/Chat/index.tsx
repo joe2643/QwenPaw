@@ -195,6 +195,7 @@ import { LongTextPasteInput, LongTextPasteProvider } from "./LongTextPaste";
 import type { ParsedFileReference } from "./fileReferenceFormatting";
 import { scrollReverseMessageList } from "./messageScroll";
 import { useOlderHistory } from "./hooks/useOlderHistory";
+import { keepLoadedHistory } from "./sessionApi/historyPaging";
 import { LONG_CHAT_USER_MESSAGE_ANCHORS } from "./longChatPerformance";
 import { isApprovalInCurrentScope } from "./approvalScope";
 import { buildSubmissionBizParams } from "./submissionBizParams";
@@ -1623,7 +1624,7 @@ export default function ChatPage() {
             if (!canSend() || !recovered || recovered.generating) return false;
             chatRef.current?.messages.setSessionMessages(
               queueSessionId,
-              recovered.messages,
+              (previous) => keepLoadedHistory(previous, recovered.messages),
             );
             if (!locateQueue()) return true;
           }
@@ -1993,9 +1994,8 @@ export default function ChatPage() {
         return;
       // Update only this Chat through the SDK's public message API. Do not
       // remount the input or write session selection while handing over.
-      chatRef.current?.messages.setSessionMessages(
-        queueSessionId,
-        session.messages,
+      chatRef.current?.messages.setSessionMessages(queueSessionId, (previous) =>
+        keepLoadedHistory(previous, session.messages),
       );
       pendingHandoffRefreshRef.current = null;
     }).finally(() => {
@@ -2723,7 +2723,7 @@ export default function ChatPage() {
             if (recovered && !recovered.generating) {
               chatRef.current?.messages.setSessionMessages(
                 queueSessionId,
-                recovered.messages,
+                (previous) => keepLoadedHistory(previous, recovered.messages),
               );
             }
           }

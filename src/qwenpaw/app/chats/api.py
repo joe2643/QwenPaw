@@ -855,13 +855,16 @@ async def get_chat_status(
     client_message_ids: Optional[str] = _CLIENT_MESSAGE_IDS_QUERY,
     workspace=Depends(get_workspace),
     mgr: ChatManager = Depends(get_chat_manager),
+    session: SafeJSONSession = Depends(get_session),
 ) -> ChatStatusResponse:
     """Return agent-scoped run status.
 
     Without ``client_message_ids`` no chat persistence is read, and an
     unknown chat is simply idle.  With it (even empty) the chat must exist
     (404 otherwise), and the response says which of the ids its history
-    holds; only the log index is read for that, never the messages.
+    holds.  That is answered from the log index; the saved session is read
+    only for an id the log does not have (a message that never reached
+    it), and no message is built either way.
     """
     status = await workspace.task_tracker.get_status(chat_id)
     # A direct call (not through FastAPI) leaves the Query default in place.
@@ -879,14 +882,37 @@ async def get_chat_status(
         chat_spec.session_id,
         chat_spec.user_id,
     )
-    return ChatStatusResponse(
-        status=status,
-        known_client_message_ids=known_client_message_ids(
+    asked = _split_client_message_ids(client_message_ids)
+    known = known_client_message_ids(log_index, [], asked)
+    if len(known) < len(asked):
+        state = await session.get_session_state_dict(
+            chat_spec.session_id,
+            chat_spec.user_id,
+            chat_spec.channel,
+        )
+        known = known_client_message_ids(
             log_index,
-            [],
-            _split_client_message_ids(client_message_ids),
-        ),
-    )
+            _saved_context(state),
+            asked,
+        )
+    return ChatStatusResponse(status=status, known_client_message_ids=known)
+
+
+def _saved_context(state) -> list:
+    """The session's saved messages as plain dicts, current or 1.x layout."""
+    agent = (state or {}).get("agent") or {}
+    context = (agent.get("state") or {}).get("context")
+    if not isinstance(context, list):
+        memory = agent.get("memory") or {}
+        context = memory.get("content") if isinstance(memory, dict) else None
+    out = []
+    for item in context or []:
+        # 1.x stores ``[message, marks]`` pairs.
+        if isinstance(item, (list, tuple)) and item:
+            item = item[0]
+        if isinstance(item, dict):
+            out.append(item)
+    return out
 
 
 @router.get("/{chat_id}", response_model=ChatHistory)

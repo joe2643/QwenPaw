@@ -47,6 +47,8 @@ DEFAULT_PAGE_LIMIT = 30
 PAGE_BYTE_BUDGET = 8 * 1024 * 1024
 # Assumed size of a session message the log does not hold.
 _UNKNOWN_MESSAGE_BYTES = 4096
+# Logged user messages read together when looking for a turn start.
+_CANDIDATE_BATCH = 32
 
 _LOG = 0
 _SESSION = 1
@@ -88,11 +90,16 @@ class _History:
         self._session = session_msgs
         self._built: dict[str, Optional[Msg]] = {}
         log_keys = index.keys() if index is not None else []
+        # A compaction placeholder is logged too, but says nothing about
+        # where the session sits in the log.
         session_ids = {
             msg.id
             for msg in session_msgs
             if getattr(msg, "id", None)
             and not _is_scroll_memory_placeholder(msg)
+        }
+        held_by_session = {
+            msg.id for msg in session_msgs if getattr(msg, "id", None)
         }
         anchors = [
             i for i, key in enumerate(log_keys) if key in session_ids
@@ -107,10 +114,16 @@ class _History:
             self.refs = [
                 *((_LOG, key) for key in log_keys[: anchors[0]]),
                 *session_refs,
+                # After the session's newest message, what the session
+                # does not hold.  That leaves out the logged copy of its
+                # own placeholder (written last when the context was
+                # compacted mid-turn): the same message twice would look
+                # like a reply split in two, and no page could start
+                # between its copies.
                 *(
                     (_LOG, key)
                     for key in log_keys[anchors[-1] + 1 :]
-                    if key not in session_ids
+                    if key not in held_by_session
                 ),
             ]
         self._first: dict[str, int] = {}
@@ -181,32 +194,40 @@ class _History:
                 return False
         elif self._session[value].role != "user":
             return False
-        return (
-            self.is_cursor(position)
-            and self._keeps_messages_whole(position)
-            and _is_turn_start(self.msg_at(position))
-        )
+        if not (
+            self.is_cursor(position) and self._keeps_messages_whole(position)
+        ):
+            return False
+        if kind == _LOG and value not in self._built:
+            self._build_candidates(position)
+        return _is_turn_start(self.msg_at(position))
+
+    def _build_candidates(self, position: int) -> None:
+        """Read the logged user message here together with the ones just
+        before it.  The search for a turn start usually walks back, and a
+        looping agent leaves runs of injected user stubs to get past; one
+        read of several beats opening the log for each."""
+        keys = []
+        for kind, value in reversed(self.refs[: position + 1]):
+            if (
+                kind == _LOG
+                and value not in self._built
+                and self._index.is_user(value)
+            ):
+                keys.append(value)
+                if len(keys) == _CANDIDATE_BATCH:
+                    break
+        self._read_log(keys)
 
     def build(self, start: int, end: int) -> list[Msg]:
         """Messages at positions ``start`` to ``end``, oldest first."""
-        missing = [
-            value
-            for kind, value in self.refs[start:end]
-            if kind == _LOG and value not in self._built
-        ]
-        if missing and self._index is not None:
-            read = self._index.read(missing)
-            for key in missing:
-                data = read.get(key)
-                msg = None
-                if data is not None:
-                    try:
-                        msg = _deserialise_msg(data)
-                        if data.get("id"):
-                            msg.id = data["id"]
-                    except Exception:  # pylint: disable=broad-except
-                        msg = None
-                self._built[key] = msg
+        self._read_log(
+            [
+                value
+                for kind, value in self.refs[start:end]
+                if kind == _LOG and value not in self._built
+            ],
+        )
         out: list[Msg] = []
         for kind, value in self.refs[start:end]:
             msg = (
@@ -217,6 +238,22 @@ class _History:
             if msg is not None:
                 out.append(msg)
         return out
+
+    def _read_log(self, keys: list[str]) -> None:
+        if not keys or self._index is None:
+            return
+        read = self._index.read(keys)
+        for key in keys:
+            data = read.get(key)
+            msg = None
+            if data is not None:
+                try:
+                    msg = _deserialise_msg(data)
+                    if data.get("id"):
+                        msg.id = data["id"]
+                except Exception:  # pylint: disable=broad-except
+                    msg = None
+            self._built[key] = msg
 
     def msg_at(self, position: int) -> Optional[Msg]:
         built = self.build(position, position + 1)
@@ -246,6 +283,9 @@ def _page_start(history: _History, end: int, limit: int) -> int:
     extra = sum(history.size_at(i) for i in range(back, start))
     if start - back <= limit and total + extra <= PAGE_BYTE_BUDGET:
         return back
+    # The candidates ahead are all in the page picked by count: read it
+    # once instead of a message at a time.
+    history.build(start, end)
     for forward in range(start + 1, end):
         if history.can_start_page(forward):
             return forward
@@ -266,22 +306,26 @@ def read_whole_history(
 
 def known_client_message_ids(
     index: Optional[ChatLogView],
-    session_msgs: list[Msg],
+    session_msgs: list[Any],
     client_ids: list[str],
 ) -> list[str]:
     """Which of the console's message ids are in the history.
 
     The console asks about messages it sent and has not seen confirmed.
     A page holds only the newest turns, so their presence in it says
-    nothing about an older one; the log index knows every id.
+    nothing about an older one; the log index knows every id, and the
+    session covers a message that never reached the log.  ``session_msgs``
+    may be messages or their saved dicts.
     """
-    in_session = {
-        (getattr(msg, "metadata", None) or {}).get(
-            QWENPAW_CLIENT_MESSAGE_ID_KEY,
+    in_session = set()
+    for msg in session_msgs:
+        metadata = (
+            msg.get("metadata")
+            if isinstance(msg, dict)
+            else getattr(msg, "metadata", None)
         )
-        for msg in session_msgs
-        if msg.role == "user"
-    }
+        if isinstance(metadata, dict):
+            in_session.add(metadata.get(QWENPAW_CLIENT_MESSAGE_ID_KEY))
     return [
         client_id
         for client_id in client_ids

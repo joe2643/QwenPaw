@@ -6,6 +6,7 @@ import os
 from agentscope.message import Msg, TextBlock
 
 from qwenpaw.agents import chat_log
+from qwenpaw.agents import chat_log_index
 from qwenpaw.agents.chat_log_index import ChatLogIndex, get_chat_log_index
 from qwenpaw.constant import QWENPAW_CLIENT_MESSAGE_ID_KEY
 
@@ -193,3 +194,66 @@ def test_index_knows_the_client_ids_of_user_messages(tmp_path):
 
     assert view.has_client_message("client-1")
     assert not view.has_client_message("client-2")
+
+
+def test_a_malformed_line_is_skipped_without_indexing_others_twice(tmp_path):
+    """``marks`` that is not a list used to raise mid-scan: the lines before
+    it were indexed, the position was not saved, and every retry indexed
+    them again."""
+    _append(tmp_path, _msg("u1", "user", "hi"))
+    with _path(tmp_path).open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": "t", "marks": 5, "msg": {"id": "bad"}}))
+        f.write("\n")
+    _append(tmp_path, _msg("r1", "assistant", "a"))
+
+    for _ in range(3):
+        view = get_chat_log_index(_path(tmp_path))
+
+    assert view.keys() == ["u1", "r1"]
+    assert view.size("u1") < 1000
+
+
+def test_a_failed_scan_starts_over(tmp_path, monkeypatch):
+    _append(tmp_path, _msg("u1", "user", "hi"), _msg("r1", "assistant", "a"))
+    index = ChatLogIndex(_path(tmp_path))
+    original = index._index_line
+    calls = []
+
+    def failing(raw, offset):
+        calls.append(offset)
+        if len(calls) == 2:
+            raise MemoryError("out of memory")
+        return original(raw, offset)
+
+    index._index_line = failing
+    index.refresh()
+    assert index.view().keys() == []
+
+    index.refresh()
+    assert index.view().keys() == ["u1", "r1"]
+    assert len(index._line_offset) == 2
+
+
+def test_cache_is_bounded_by_messages_held(tmp_path, monkeypatch):
+    """Many small chats must not push out the index of a long one."""
+    monkeypatch.setattr(chat_log_index, "_MAX_CACHED_MESSAGES", 12)
+    chat_log_index._indexes.clear()
+
+    def log(name, count):
+        chat_log.append_serialised(
+            str(tmp_path),
+            name,
+            [_msg(f"{name}-{i}", "user", "x") for i in range(count)],
+        )
+        return chat_log.chat_log_path(str(tmp_path), name)
+
+    long_chat = log("long", 8)
+    get_chat_log_index(long_chat)
+    for i in range(3):
+        get_chat_log_index(log(f"small{i}", 1))
+    assert str(long_chat) in chat_log_index._indexes
+
+    get_chat_log_index(log("big", 6))
+    assert str(long_chat) not in chat_log_index._indexes
+    assert len(chat_log_index._indexes) >= 1
+    chat_log_index._indexes.clear()

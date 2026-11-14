@@ -423,6 +423,27 @@ describe("persisted sending recovery", () => {
     );
     expect(options).toMatchObject({ headers: { "X-Agent-Id": "agent-a" } });
   });
+  it("asks about a queue that is persisted but not loaded yet", async () => {
+    const head = sendingHead();
+    // A fresh page: the queue is in storage only.
+    useMessageQueueStore.setState({ queues: {}, runStates: {} });
+    vi.mocked(request).mockResolvedValue({
+      status: "idle",
+      known_client_message_ids: [head.clientMessageId],
+    });
+
+    await waitForChatIdle(key, new AbortController().signal, "agent-a", key);
+
+    expect(
+      decodeURIComponent(String(vi.mocked(request).mock.calls[0][0])),
+    ).toContain(String(head.clientMessageId));
+    expect(
+      useMessageQueueStore
+        .getState()
+        .getQueue(key)
+        .map((item) => item.text),
+    ).toEqual(["second"]);
+  });
   it("makes an unknown receipt explicitly retryable instead of silently resending", async () => {
     sendingHead();
     vi.mocked(request).mockResolvedValue({

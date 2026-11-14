@@ -18,7 +18,10 @@ import {
 } from "../turnUsage";
 import { useTurnUsageStore } from "../turnUsageStore";
 import { extractClientMessageId } from "../../../utils/clientMessageId";
-import { useMessageQueueStore } from "../../../stores/messageQueueStore";
+import {
+  queuedClientMessageIds,
+  useMessageQueueStore,
+} from "../../../stores/messageQueueStore";
 import { syncSessionsGlobal } from "../../../stores/sessionListStore";
 import {
   HISTORY_PAGE_LIMIT,
@@ -702,9 +705,10 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
   }
 
   /** Client ids of messages this browser sent to the chat and has not seen
-   *  confirmed: the pending user message and queued items. The history
-   *  request asks the backend about them, since the newest page alone
-   *  cannot tell whether an older one arrived. */
+   *  confirmed: the pending user message and the queued items (also the
+   *  persisted queue, which is loaded after the first history request).
+   *  The history request asks the backend about them, since the newest
+   *  page alone cannot tell whether an older one arrived. */
   private unconfirmedClientMessageIds(
     sessionIds: readonly (string | null | undefined)[],
   ): string[] {
@@ -712,9 +716,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     for (const sessionId of normalizePendingUserMessageIds(sessionIds)) {
       const pending = loadPendingUserMessage(sessionId)?.clientMessageId;
       if (pending) ids.add(pending);
-      for (const item of useMessageQueueStore.getState().getQueue(sessionId)) {
-        if (item.clientMessageId) ids.add(item.clientMessageId);
-      }
+      queuedClientMessageIds(sessionId).forEach((id) => ids.add(id));
     }
     return [...ids];
   }

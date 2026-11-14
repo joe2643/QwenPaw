@@ -1,6 +1,8 @@
-import { request } from "../../api/request";
-import { useMessageQueueStore } from "../../stores/messageQueueStore";
-import type { ChatStatusResponse } from "../../api/modules/chat";
+import { chatApi } from "../../api/modules/chat";
+import {
+  queuedClientMessageIds,
+  useMessageQueueStore,
+} from "../../stores/messageQueueStore";
 import { receivedUserMessages } from "./sessionApi/historyPaging";
 import type { IAgentScopeRuntimeWebUIRunHandle } from "@agentscope-ai/chat";
 
@@ -72,18 +74,11 @@ export async function waitForChatIdle(
       // are all that is needed: reading the chat's messages for it took
       // many seconds on a long chat, once a second. Asking about ids (even
       // none) also keeps a deleted chat an error instead of "idle".
-      const queued = useMessageQueueStore
-        .getState()
-        .getQueue(queueKey)
-        .flatMap((item) =>
-          item.clientMessageId ? [item.clientMessageId] : [],
-        );
-      const chat = await request<ChatStatusResponse>(
-        `/chats/${encodeURIComponent(
-          chatId,
-        )}/status?client_message_ids=${encodeURIComponent(queued.join(","))}`,
-        { headers: { "X-Agent-Id": agentId }, signal },
-      );
+      const chat = await chatApi.getChatStatus(chatId, {
+        agentId,
+        signal,
+        clientMessageIds: queuedClientMessageIds(queueKey),
+      });
       if (signal.aborted) return false;
       useMessageQueueStore
         .getState()

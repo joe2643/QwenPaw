@@ -24,6 +24,7 @@ from qwenpaw.constant import (
     QWENPAW_CLIENT_MESSAGE_ID_KEY,
     QWENPAW_MESSAGE_TAG_KEY,
     SCROLL_MEMORY_MESSAGE_TAG,
+    SYNTHETIC_USER_MESSAGE_TAGS,
 )
 from qwenpaw.utils.tool_call_extra import TOOL_CALL_EXTRAS_METADATA_KEY
 
@@ -105,9 +106,8 @@ def _reference_history(workspace, session):
     anchors = [i for i, msg in enumerate(log) if msg.id in session_ids]
     if not anchors:
         return log
-    unsaved = [
-        msg for msg in log[anchors[-1] + 1 :] if msg.id not in session_ids
-    ]
+    held = {msg.id for msg in session}
+    unsaved = [msg for msg in log[anchors[-1] + 1 :] if msg.id not in held]
     return [*log[: anchors[0]], *session, *unsaved]
 
 
@@ -243,9 +243,10 @@ def test_a_very_long_turn_is_one_page_starting_at_its_user_message(tmp_path):
     page = build_history_page(index, [], limit=30)
 
     assert page.msgs[0].id == "ask" and len(page.msgs) == 601
-    # Finding the turn start reads only the candidate user message.
-    assert sum(len(keys) for keys in reads) <= 602
-    assert len(reads) <= 3
+    # Finding the turn start reads the few user messages before it, not
+    # every message on the way.
+    assert sum(len(keys) for keys in reads) <= 601 + 5
+    assert len(reads) <= 4
 
 
 def test_unstable_ids_get_one_whole_page():
@@ -363,6 +364,7 @@ async def test_endpoints_confirm_a_sent_message_older_than_the_page(tmp_path):
         client_message_ids="c-old,c-never",
         workspace=args["workspace"],
         mgr=args["mgr"],
+        session=args["session"],
     )
     plain = await get_chat_status(chat_id="c1", workspace=args["workspace"])
 
@@ -395,3 +397,79 @@ async def test_status_with_ids_needs_the_chat_to_exist(tmp_path):
         mgr=args["mgr"],
     )
     assert found.status == "idle" and found.known_client_message_ids == []
+
+
+@pytest.mark.asyncio
+async def test_status_confirms_a_message_only_the_session_holds(tmp_path):
+    """A message that never reached the log (another backend, a failed
+    append) is still confirmed, from the saved session."""
+    _log(tmp_path, _turns(2))
+    args = _endpoint_args(tmp_path)
+    saved = {
+        "agent": {
+            "state": {"context": [_sent("s1", "c-session").to_dict()]},
+        },
+    }
+    args["session"].get_session_state_dict = AsyncMock(return_value=saved)
+
+    status = await get_chat_status(
+        chat_id="c1",
+        client_message_ids="c-session,c-never",
+        workspace=args["workspace"],
+        mgr=args["mgr"],
+        session=args["session"],
+    )
+
+    assert status.known_client_message_ids == ["c-session"]
+
+
+def test_a_placeholder_logged_after_the_session_tail_does_not_stop_paging(
+    tmp_path,
+):
+    """Compaction in the middle of a turn logs its placeholder last, while
+    the session keeps it first.  Counted twice, it looked like a message
+    split around the whole session, and the newest page became the whole
+    live context."""
+    msgs = _turns(40)
+    _log(tmp_path, msgs)
+    _log(tmp_path, [_placeholder("ph-now")])
+    session = [_placeholder("ph-now"), *msgs[20:]]
+
+    page = build_history_page(_index(tmp_path), session, limit=6)
+
+    assert _ids(page.msgs) == ["u37", "r37.0", "u38", "r38.0", "u39", "r39.0"]
+    whole = read_whole_history(_index(tmp_path), session)
+    assert _ids(whole).count("ph-now") == 1
+    assert [i for i in _ids(whole) if i != "ph-now"] == _ids(msgs)
+
+
+def test_runs_of_injected_user_stubs_are_read_together(tmp_path):
+    """A looping agent leaves many injected user messages between real
+    requests; finding the turn start must not open the log for each."""
+    stubs = [
+        _msg(
+            f"stub{i}",
+            "user",
+            "keep going",
+            metadata={
+                QWENPAW_MESSAGE_TAG_KEY: next(iter(SYNTHETIC_USER_MESSAGE_TAGS)),
+            },
+        )
+        for i in range(90)
+    ]
+    _log(tmp_path, [_msg("ask", "user", "loop"), *stubs])
+    index = _index(tmp_path)
+    reads = []
+    original = index.read
+
+    def counting_read(keys):
+        keys = list(keys)
+        reads.append(keys)
+        return original(keys)
+
+    index.read = counting_read
+
+    page = build_history_page(index, [], limit=5)
+
+    assert page.msgs[0].id == "ask" and len(page.msgs) == 91
+    assert len(reads) <= 5
