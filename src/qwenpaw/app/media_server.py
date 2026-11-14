@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Embedded media file server for QwenPaw.
+"""Media file server for QwenPaw.
 
-Runs as a process-level service — starts/stops with the qwenpaw daemon.
-Single shared secret, no per-agent complexity.
+Starts and stops with the qwenpaw daemon, but serves from a child process.
+On the daemon's own event loop a blocking download of one of its URLs from
+that loop could never be answered (2026-11-14: a model fallback timed out
+after 30 s on a screenshot it had just taken).  The daemon keeps the tunnel
+and supervises the child; it falls back to serving in-process when the
+child cannot be started.  Single shared secret, no per-agent complexity.
 """
 
 import asyncio
@@ -13,6 +17,8 @@ import logging
 import mimetypes
 import os
 import secrets
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -68,6 +74,11 @@ class MediaServer:
         self._tunnel_driver = None  # CloudflareTunnelDriver, lazily created
         self._server_task: Optional[asyncio.Task] = None
         self._app: Optional[FastAPI] = None
+        self._child: Optional[asyncio.subprocess.Process] = None
+        self._child_settings_sent: Optional[dict[str, Any]] = None
+        self._child_wanted = False
+        self._child_lock = asyncio.Lock()
+        self._child_watchers: set[asyncio.Task] = set()
         # Token store is disk-backed so it survives copaw restarts.
         # Without persistence, a restart wipes every token — any
         # signed URL still inside an active conversation history
@@ -345,6 +356,21 @@ class MediaServer:
                 self.port,
             )
             return
+        self._child_wanted = True
+        if not await self._start_child():
+            self._child_wanted = False
+            logger.warning(
+                "media-server: no child process; serving on the main "
+                "event loop instead",
+            )
+            self._start_in_process()
+        logger.info("media-server: started on %s:%s", self.host, self.port)
+
+        if self.tunnel_mode in ("quick", "named"):
+            await self._start_tunnel()
+            await self.refresh()
+
+    def _start_in_process(self) -> None:
         self._app = self._create_app()
         config = uvicorn.Config(
             self._app,
@@ -357,14 +383,183 @@ class MediaServer:
             server.serve(),
             name="media-server",
         )
-        logger.info("media-server: started on %s:%s", self.host, self.port)
 
-        if self.tunnel_mode in ("quick", "named"):
-            await self._start_tunnel()
+    @property
+    def is_running(self) -> bool:
+        """Whether the child or the in-process server is serving."""
+        child = self._child
+        if child is not None and child.returncode is None:
+            return True
+        task = self._server_task
+        return task is not None and not task.done()
+
+    @property
+    def child_pid(self) -> Optional[int]:
+        """The serving child's pid, or ``None`` when serving in-process."""
+        child = self._child
+        if child is None or child.returncode is not None:
+            return None
+        return child.pid
+
+    def _child_settings(self) -> dict[str, Any]:
+        return {
+            "host": self.host,
+            "port": self.port,
+            "secret": self.secret,
+            "allowed_dirs": [str(d) for d in self.allowed_dirs],
+            "max_size": self.max_size,
+            "tunnel_domain": self.tunnel_domain,
+            "token_store_path": str(self._token_store_path),
+        }
+
+    def _child_command(self) -> list[str]:
+        # NOTE: run by file path, not ``-m``: importing the qwenpaw package
+        # costs seconds and 180 MB, and takes the plugin environment lease.
+        return [
+            sys.executable,
+            "-c",
+            "import runpy, sys; "
+            "runpy.run_path(sys.argv[1], run_name='__main__')",
+            str(Path(__file__).resolve()),
+        ]
+
+    async def _start_child(self) -> bool:
+        """Spawn the serving child; ``False`` when it did not come up."""
+        async with self._child_lock:
+            return await self._spawn_child()
+
+    async def _spawn_child(self) -> bool:
+        settings = self._child_settings()
+        try:
+            child = await asyncio.create_subprocess_exec(
+                *self._child_command(),
+                stdin=asyncio.subprocess.PIPE,
+            )
+        except (OSError, ValueError, NotImplementedError) as exc:
+            # NotImplementedError: an event loop without subprocess support.
+            logger.warning("media-server: cannot spawn child: %r", exc)
+            return False
+        try:
+            # The pipe stays open: the child serves until it reads EOF, so
+            # it never outlives this process.
+            child.stdin.write(json.dumps(settings).encode("utf-8") + b"\n")
+            await child.stdin.drain()
+        except (OSError, ConnectionError) as exc:
+            logger.warning("media-server: child refused settings: %s", exc)
+            await self._end_child(child)
+            return False
+        if not await self._child_is_healthy(child):
+            logger.warning("media-server: child did not become healthy")
+            await self._end_child(child)
+            return False
+        self._child = child
+        self._child_settings_sent = settings
+        self._watch(child)
+        logger.info("media-server: serving from child pid %s", child.pid)
+        return True
+
+    def _watch(self, child: asyncio.subprocess.Process) -> None:
+        watcher = asyncio.create_task(
+            self._watch_child(child),
+            name="media-server-child-watch",
+        )
+        self._child_watchers.add(watcher)
+        watcher.add_done_callback(self._child_watchers.discard)
+
+    async def _child_is_healthy(
+        self,
+        child: asyncio.subprocess.Process,
+        timeout: float = 20.0,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if child.returncode is not None:
+                return False
+            try:
+                reader, writer = await asyncio.wait_for(
+                    asyncio.open_connection(self.host, self.port),
+                    timeout=1.0,
+                )
+            except (OSError, asyncio.TimeoutError):
+                await asyncio.sleep(0.1)
+                continue
+            try:
+                writer.write(
+                    b"GET /health HTTP/1.0\r\nHost: media\r\n\r\n",
+                )
+                await writer.drain()
+                reply = await asyncio.wait_for(reader.read(512), timeout=2.0)
+            except (OSError, asyncio.TimeoutError):
+                reply = b""
+            finally:
+                writer.close()
+            if b"qwenpaw-media" in reply:
+                return True
+            await asyncio.sleep(0.1)
+        return False
+
+    async def _watch_child(self, child: asyncio.subprocess.Process) -> None:
+        """Restart the child when it exits without being asked to."""
+        await child.wait()
+        delay = 1.0
+        while self._child_wanted and self._child is child:
+            logger.warning(
+                "media-server: child pid %s exited with %s; restarting",
+                child.pid,
+                child.returncode,
+            )
+            async with self._child_lock:
+                if not self._child_wanted or self._child is not child:
+                    return
+                if await self._spawn_child():
+                    return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30.0)
+
+    @staticmethod
+    async def _end_child(child: asyncio.subprocess.Process) -> None:
+        if child.stdin is not None and not child.stdin.is_closing():
+            child.stdin.close()
+        for ask in (None, child.terminate, child.kill):
+            if child.returncode is not None:
+                return
+            if ask is not None:
+                ask()
+            try:
+                await asyncio.wait_for(child.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                continue
+
+    async def refresh(self) -> None:
+        """Restart the child when its settings no longer match ours.
+
+        The child holds a copy of the secret, allowed directories, size
+        cap and the domain it signs URLs with; a change on this object
+        reaches it only through a restart.  Tokens are on disk, so URLs
+        issued before the restart keep working.
+        """
+        async with self._child_lock:
+            child = self._child
+            if child is None or not self._child_wanted:
+                return
+            if self._child_settings() == self._child_settings_sent:
+                return
+            self._child = None
+            await self._end_child(child)
+            if not await self._spawn_child():
+                logger.error("media-server: child did not restart")
+                # Hand the dead child to a watcher, which keeps retrying.
+                self._child = child
+                self._watch(child)
 
     async def stop(self):
         global _runtime_secret
         await self._stop_tunnel()
+        self._child_wanted = False
+        async with self._child_lock:
+            child, self._child = self._child, None
+            if child is not None:
+                await self._end_child(child)
         if self._server_task and not self._server_task.done():
             self._server_task.cancel()
             try:
@@ -477,3 +672,40 @@ class MediaServer:
         if driver is None:
             return ""
         return driver.get_public_url() or ""
+
+
+def _serve_as_child() -> None:
+    """Serve until stdin closes.  Settings arrive as one JSON line."""
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(levelname)s media-server-child | %(message)s",
+    )
+    settings = json.loads(sys.stdin.buffer.readline())
+    server = MediaServer(
+        host=settings["host"],
+        port=settings["port"],
+        secret=settings["secret"],
+        allowed_dirs=settings["allowed_dirs"],
+        tunnel_domain=settings["tunnel_domain"],
+        token_store_path=Path(settings["token_store_path"]),
+    )
+    server.max_size = settings["max_size"]
+    uvicorn_server = uvicorn.Server(
+        uvicorn.Config(
+            server._create_app(),  # pylint: disable=protected-access
+            host=server.host,
+            port=server.port,
+            log_level="warning",
+        ),
+    )
+
+    def _stop_with_parent() -> None:
+        sys.stdin.buffer.read()
+        uvicorn_server.should_exit = True
+
+    threading.Thread(target=_stop_with_parent, daemon=True).start()
+    uvicorn_server.run()
+
+
+if __name__ == "__main__":
+    _serve_as_child()

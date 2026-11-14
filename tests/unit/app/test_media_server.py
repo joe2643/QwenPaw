@@ -682,3 +682,227 @@ class TestApngSupport:
         )
         # And the actual bytes round-trip
         assert fetch.content.startswith(b"\x89PNG")
+
+
+# ---------------------------------------------------------------------------
+# The server runs in its own process
+# ---------------------------------------------------------------------------
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+async def _wait_until(predicate, timeout: float = 15.0) -> bool:
+    import asyncio
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await predicate():
+            return True
+        await asyncio.sleep(0.1)
+    return False
+
+
+class TestSeparateProcess:
+    """2026-11-14: the server ran on the app's event loop, so a blocking
+    download of one of its own URLs from that loop could never be answered
+    and timed out after 30 s."""
+
+    @pytest.fixture
+    async def running(self, tmp_media, tmp_path):
+        srv = MediaServer(
+            port=_free_port(),
+            secret="test-secret-12345",
+            allowed_dirs=[str(tmp_media)],
+            max_size_mb=1,
+            token_store_path=tmp_path / "media_token_store.json",
+        )
+        await srv.start()
+        try:
+            yield srv
+        finally:
+            await srv.stop()
+
+    @staticmethod
+    def _base(srv: MediaServer) -> str:
+        return f"http://{srv.host}:{srv.port}"
+
+    async def _signed_url(self, srv: MediaServer, path: Path) -> str:
+        import asyncio
+
+        import requests
+
+        reply = await asyncio.to_thread(
+            requests.get,
+            f"{self._base(srv)}/sign",
+            params={"path": str(path), "auth": srv.secret},
+            timeout=5,
+        )
+        reply.raise_for_status()
+        return reply.json()["url"]
+
+    async def test_start_serves_from_another_process(self, running) -> None:
+        assert running.is_running
+        assert running.child_pid not in (None, os.getpid())
+        assert running._server_task is None
+
+    async def test_media_is_served_while_the_event_loop_is_blocked(
+        self,
+        running,
+        tmp_media,
+    ) -> None:
+        import requests
+
+        url = await self._signed_url(running, tmp_media / "test.png")
+
+        # NOTE: deliberately blocking, as the stock Anthropic formatter is.
+        reply = requests.get(url, timeout=5)
+
+        assert reply.status_code == 200
+        assert reply.content == (tmp_media / "test.png").read_bytes()
+
+    async def test_stop_ends_the_child(self, tmp_media, tmp_path) -> None:
+        srv = MediaServer(
+            port=_free_port(),
+            secret="test-secret-12345",
+            allowed_dirs=[str(tmp_media)],
+            token_store_path=tmp_path / "media_token_store.json",
+        )
+        await srv.start()
+        child = srv._child
+
+        await srv.stop()
+
+        assert child.returncode is not None
+        assert not srv.is_running
+
+    async def test_child_exits_when_its_parent_goes_away(
+        self,
+        tmp_media,
+        tmp_path,
+    ) -> None:
+        import asyncio
+
+        srv = MediaServer(
+            port=_free_port(),
+            secret="test-secret-12345",
+            allowed_dirs=[str(tmp_media)],
+            token_store_path=tmp_path / "media_token_store.json",
+        )
+        await srv.start()
+        child = srv._child
+        srv._child_wanted = False  # the parent is gone: nobody restarts it
+
+        # The child holds the read end of this pipe; a dead parent closes it.
+        child.stdin.close()
+
+        assert await asyncio.wait_for(child.wait(), timeout=10) is not None
+
+    async def test_a_dead_child_is_restarted(self, running) -> None:
+        first_pid = running.child_pid
+        running._child.kill()
+
+        async def replaced() -> bool:
+            return running.is_running and running.child_pid != first_pid
+
+        assert await _wait_until(replaced)
+
+    async def test_signed_urls_follow_a_tunnel_domain_change(
+        self,
+        running,
+        tmp_media,
+    ) -> None:
+        running.tunnel_domain = "https://media.example.com"
+
+        await running.refresh()
+
+        url = await self._signed_url(running, tmp_media / "test.png")
+        assert url.startswith("https://media.example.com/media?")
+
+    async def test_tokens_survive_a_child_restart(
+        self,
+        running,
+        tmp_media,
+    ) -> None:
+        import asyncio
+
+        import requests
+
+        url = await self._signed_url(running, tmp_media / "test.png")
+        running.max_size = 2 * 1024 * 1024
+
+        await running.refresh()
+
+        reply = await asyncio.to_thread(requests.get, url, timeout=5)
+        assert reply.status_code == 200
+
+    async def test_a_failed_restart_is_retried(
+        self,
+        running,
+        monkeypatch,
+    ) -> None:
+        import sys
+
+        working = running._child_command
+        monkeypatch.setattr(
+            running,
+            "_child_command",
+            lambda: [sys.executable, "-c", "raise SystemExit(3)"],
+        )
+        running.max_size = 2 * 1024 * 1024
+        await running.refresh()
+        assert not running.is_running
+
+        monkeypatch.setattr(running, "_child_command", working)
+
+        async def back() -> bool:
+            return running.is_running
+
+        assert await _wait_until(back)
+
+    async def test_falls_back_to_in_process_when_the_child_cannot_start(
+        self,
+        tmp_media,
+        tmp_path,
+        monkeypatch,
+    ) -> None:
+        import asyncio
+        import sys
+
+        import requests
+
+        srv = MediaServer(
+            port=_free_port(),
+            secret="test-secret-12345",
+            allowed_dirs=[str(tmp_media)],
+            token_store_path=tmp_path / "media_token_store.json",
+        )
+        monkeypatch.setattr(
+            srv,
+            "_child_command",
+            lambda: [sys.executable, "-c", "raise SystemExit(3)"],
+        )
+        await srv.start()
+        try:
+            assert srv.child_pid is None
+            assert srv.is_running
+
+            async def healthy() -> bool:
+                try:
+                    reply = await asyncio.to_thread(
+                        requests.get,
+                        f"{self._base(srv)}/health",
+                        timeout=5,
+                    )
+                except requests.ConnectionError:
+                    return False
+                return reply.status_code == 200
+
+            assert await _wait_until(healthy)
+        finally:
+            await srv.stop()

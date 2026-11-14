@@ -2405,6 +2405,8 @@ async def put_media_server_config(
             named_tunnel_hostname=body.named_tunnel_hostname,
             named_tunnel_config_file=body.named_tunnel_config_file,
         )
+        # The serving child holds its own copy of these settings.
+        await ms.refresh()
 
     return body.model_dump()
 
@@ -2416,11 +2418,7 @@ async def put_media_server_config(
 async def get_media_server_status(request: Request) -> dict:
     """Check if the global media server is running and healthy."""
     ms = getattr(request.app.state, "media_server", None)
-    running = bool(
-        ms is not None
-        and ms._server_task is not None
-        and not ms._server_task.done(),
-    )
+    running = bool(ms is not None and ms.is_running)
     tunnel_url = ms.get_tunnel_url() if ms is not None else ""
     return {
         "running": running,
