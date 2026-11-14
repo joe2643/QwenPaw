@@ -574,3 +574,72 @@ def test_factory_skips_when_fallback_equals_primary(monkeypatch) -> None:
     primary = _FakeModel(name="claude-fable-5")
     wrapped = mf._wrap_refusal_fallback(primary, "claude-oauth", None, None)
     assert wrapped is primary
+
+
+async def test_fallback_model_reads_own_media_from_disk(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    # 2026-11-14: Opus 5.5 refused right after a screenshot tool result.
+    # The fallback was built with the provider's stock formatter, which
+    # downloads an image URL with a blocking in-loop GET.  The URL was
+    # signed by our own media server on that same loop, so the GET timed
+    # out after 30 s and the turn ended with nothing sent.
+    from io import BytesIO
+
+    from agentscope.formatter import _anthropic_formatter
+    from agentscope.message import DataBlock, Msg, URLSource
+    from PIL import Image
+
+    from qwenpaw.providers.capping_formatter import (
+        _CappingAnthropicFormatter,
+    )
+
+    own_url = "https://media.example/media?t=x"
+    png = tmp_path / "screenshot.png"
+    buffer = BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="PNG")
+    png.write_bytes(buffer.getvalue())
+
+    fallback = _FakeModel(name="claude-opus-4-8")
+    fallback.formatter = _CappingAnthropicFormatter()
+    provider = SimpleNamespace(
+        get_chat_model_instance=lambda model_id: fallback,
+        resolve_model_info=lambda model_id: None,
+    )
+    monkeypatch.setattr(
+        mf.ProviderManager,
+        "get_instance",
+        lambda: SimpleNamespace(get_provider=lambda provider_id: provider),
+    )
+    monkeypatch.setattr(
+        mf,
+        "_resolve_local_media_token",
+        lambda url: str(png) if url == own_url else None,
+    )
+
+    def no_download(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("own media must not be fetched over HTTP")
+
+    monkeypatch.setattr(_anthropic_formatter.requests, "get", no_download)
+
+    wrapped = mf._wrap_refusal_fallback(
+        _FakeModel(name="claude-opus-5-5"),
+        "claude-oauth",
+        None,
+        None,
+    )
+    wrapped._fallback_factory()
+
+    block = DataBlock(source=URLSource(url=own_url, media_type="image/png"))
+    formatted = await fallback.formatter.format(
+        [Msg(name="user", role="user", content=[block])],
+    )
+
+    sources = [
+        item["source"]
+        for item in formatted[0]["content"]
+        if item.get("type") == "image"
+    ]
+    assert len(sources) == 1
+    assert sources[0]["type"] == "base64"

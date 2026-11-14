@@ -3365,6 +3365,15 @@ def _wrap_refusal_fallback(
                 ),
             )
         fallback = provider.get_chat_model_instance(fallback_id)
+        # The provider's stock formatter downloads an image URL with a
+        # blocking in-loop GET.  A URL signed by our own media server is
+        # served by this same loop, so that GET can only time out; the
+        # QwenPaw formatter reads the local file instead.
+        _install_model_formatter(
+            fallback,
+            provider_id=provider_id,
+            model_info=provider.resolve_model_info(fallback_id),
+        )
         fallback = TokenRecordingModelWrapper(provider_id, fallback)
         return RetryChatModel(
             fallback,
