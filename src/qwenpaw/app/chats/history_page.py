@@ -17,9 +17,9 @@ Messages are matched by id.  With nothing to align on (no saved session
 yet, or a legacy session whose ids are minted on load) the log alone is
 used.
 
-The sequence is walked by message key only; just the messages asked for are
-read from the log and built, so the cost of a page follows the page and not
-the chat.
+The sequence is addressed by position; just the messages asked for are read
+from the log and built, so the cost of a page follows the page (and the
+session), not the length of the chat.
 
 Pages are cut where a conversation turn starts, so the console can turn each
 page into request and response cards on its own, and a message whose parts
@@ -79,65 +79,89 @@ def _is_turn_start(msg: Optional[Msg]) -> bool:
 
 
 class _History:
-    """The combined sequence, by reference, with messages built on demand."""
+    """The combined sequence, by position, with messages built on demand.
+
+    Three stretches, oldest first: the log's messages from before the
+    session, the session's messages, and the log's messages from after it
+    that the session does not hold.  Nothing here walks the whole log: the
+    first stretch is addressed by position, so the work of a page request
+    follows the session and the page, not the length of the chat.
+    """
 
     def __init__(
         self,
         index: Optional[ChatLogView],
         session_msgs: list[Msg],
+        strict: bool = False,
     ) -> None:
         self._index = index
         self._session = session_msgs
+        self._strict = strict
         self._built: dict[str, Optional[Msg]] = {}
-        log_keys = index.keys() if index is not None else []
+        logged = len(index) if index is not None else 0
         # A compaction placeholder is logged too, but says nothing about
         # where the session sits in the log.
-        session_ids = {
-            msg.id
-            for msg in session_msgs
-            if getattr(msg, "id", None)
-            and not _is_scroll_memory_placeholder(msg)
-        }
-        held_by_session = {
-            msg.id for msg in session_msgs if getattr(msg, "id", None)
-        }
-        anchors = [
-            i for i, key in enumerate(log_keys) if key in session_ids
-        ]
-        session_refs = [(_SESSION, i) for i in range(len(session_msgs))]
-        if not log_keys:
-            self.refs: list[tuple[int, Any]] = session_refs
+        anchors = sorted(
+            position
+            for position in (
+                index.position(msg.id)
+                for msg in session_msgs
+                if logged
+                and getattr(msg, "id", None)
+                and not _is_scroll_memory_placeholder(msg)
+            )
+            if position is not None
+        )
+        self._unsaved: list[str] = []
+        if not logged:
+            self._evicted = 0
         elif not anchors:
-            # Nothing to align on: the log alone, as the full read does.
-            self.refs = [(_LOG, key) for key in log_keys]
+            # Nothing to align on: the log alone, as before paging.
+            self._evicted = logged
+            self._session = []
         else:
-            self.refs = [
-                *((_LOG, key) for key in log_keys[: anchors[0]]),
-                *session_refs,
-                # After the session's newest message, what the session
-                # does not hold.  That leaves out the logged copy of its
-                # own placeholder (written last when the context was
-                # compacted mid-turn): the same message twice would look
-                # like a reply split in two, and no page could start
-                # between its copies.
-                *(
-                    (_LOG, key)
-                    for key in log_keys[anchors[-1] + 1 :]
-                    if key not in held_by_session
-                ),
+            self._evicted = anchors[0]
+            # After the session's newest message, what the session does
+            # not hold.  That leaves out the logged copy of its own
+            # placeholder (written last when the context was compacted
+            # mid-turn): the same message twice would look like a reply
+            # split in two, and no page could start between its copies.
+            held = {
+                msg.id for msg in session_msgs if getattr(msg, "id", None)
+            }
+            self._unsaved = [
+                key
+                for key in (
+                    index.key_at(position)
+                    for position in range(anchors[-1] + 1, logged)
+                )
+                if key not in held
             ]
-        self._first: dict[str, int] = {}
-        for position in range(len(self.refs)):
-            mid = self.id_at(position)
-            if mid is not None:
-                self._first.setdefault(mid, position)
+        self._session_end = self._evicted + len(self._session)
+        self._length = self._session_end + len(self._unsaved)
+        self._session_first: dict[str, int] = {}
+        for offset, msg in enumerate(self._session):
+            mid = getattr(msg, "id", None)
+            if isinstance(mid, str) and mid:
+                self._session_first.setdefault(mid, self._evicted + offset)
+        self._unsaved_at = {
+            key: self._session_end + offset
+            for offset, key in enumerate(self._unsaved)
+        }
         self._whole_from: Optional[list[int]] = None
 
     def __len__(self) -> int:
-        return len(self.refs)
+        return self._length
+
+    def _ref(self, position: int) -> tuple[int, Any]:
+        if position < self._evicted:
+            return _LOG, self._index.key_at(position)
+        if position < self._session_end:
+            return _SESSION, position - self._evicted
+        return _LOG, self._unsaved[position - self._session_end]
 
     def id_at(self, position: int) -> Optional[str]:
-        kind, value = self.refs[position]
+        kind, value = self._ref(position)
         if kind == _LOG:
             return value
         mid = getattr(self._session[value], "id", None)
@@ -145,12 +169,17 @@ class _History:
 
     def find(self, cursor: str) -> Optional[int]:
         """Position of the first message with this id."""
-        return self._first.get(cursor)
+        if self._index is not None:
+            logged = self._index.position(cursor)
+            if logged is not None and logged < self._evicted:
+                return logged
+        found = self._session_first.get(cursor)
+        return self._unsaved_at.get(cursor) if found is None else found
 
     def is_cursor(self, position: int) -> bool:
         """Whether the message's id can be given out as a cursor: it has
         one, and it is not a compaction placeholder, whose id changes."""
-        kind, value = self.refs[position]
+        kind, value = self._ref(position)
         if kind == _LOG:
             return True
         msg = self._session[value]
@@ -168,36 +197,45 @@ class _History:
 
     def _keeps_messages_whole(self, position: int) -> bool:
         """No message from ``position`` on has an earlier part before it
-        (a reply resumed after a mid-turn user message keeps its id)."""
+        (a reply resumed after a mid-turn user message keeps its id).
+        Only session messages share ids; a log key is one message."""
+        if not self._evicted <= position < self._session_end:
+            return True
         if self._whole_from is None:
-            # Earliest first appearance of any id at or after each position.
-            earliest = len(self.refs)
-            whole = [0] * len(self.refs)
-            for i in range(len(self.refs) - 1, -1, -1):
-                mid = self.id_at(i)
-                first = i if mid is None else self._first.get(mid, i)
+            # Earliest first appearance of any id at or after each
+            # session message.
+            earliest = self._session_end
+            whole = [0] * len(self._session)
+            for offset in range(len(self._session) - 1, -1, -1):
+                here = self._evicted + offset
+                mid = self.id_at(here)
+                first = here if mid is None else self._session_first[mid]
                 earliest = min(earliest, first)
-                whole[i] = earliest
+                whole[offset] = earliest
             self._whole_from = whole
-        return self._whole_from[position] >= position
+        return self._whole_from[position - self._evicted] >= position
+
+    def _is_user(self, position: int) -> bool:
+        """Whether the message has the user role, without reading it."""
+        kind, value = self._ref(position)
+        if kind == _LOG:
+            return self._index.is_user(value)
+        return self._session[value].role == "user"
 
     def can_start_page(self, position: int) -> bool:
         """Whether a page may begin here: at the user message that starts
         a turn, with an id fit for a cursor, splitting no message."""
         if position == 0:
             return True
-        kind, value = self.refs[position]
-        # The role is known without reading the message; only a candidate
-        # is built, to rule out placeholders and runtime-injected stubs.
-        if kind == _LOG:
-            if self._index is None or not self._index.is_user(value):
-                return False
-        elif self._session[value].role != "user":
-            return False
         if not (
-            self.is_cursor(position) and self._keeps_messages_whole(position)
+            self._is_user(position)
+            and self.is_cursor(position)
+            and self._keeps_messages_whole(position)
         ):
             return False
+        # Only a candidate is built, to rule out placeholders and
+        # runtime-injected stubs.
+        kind, value = self._ref(position)
         if kind == _LOG and value not in self._built:
             self._build_candidates(position)
         return _is_turn_start(self.msg_at(position))
@@ -208,7 +246,8 @@ class _History:
         looping agent leaves runs of injected user stubs to get past; one
         read of several beats opening the log for each."""
         keys = []
-        for kind, value in reversed(self.refs[: position + 1]):
+        for candidate in range(position, -1, -1):
+            kind, value = self._ref(candidate)
             if (
                 kind == _LOG
                 and value not in self._built
@@ -221,15 +260,16 @@ class _History:
 
     def build(self, start: int, end: int) -> list[Msg]:
         """Messages at positions ``start`` to ``end``, oldest first."""
+        refs = [self._ref(position) for position in range(start, end)]
         self._read_log(
             [
                 value
-                for kind, value in self.refs[start:end]
+                for kind, value in refs
                 if kind == _LOG and value not in self._built
             ],
         )
         out: list[Msg] = []
-        for kind, value in self.refs[start:end]:
+        for kind, value in refs:
             msg = (
                 self._built.get(value)
                 if kind == _LOG
@@ -242,7 +282,7 @@ class _History:
     def _read_log(self, keys: list[str]) -> None:
         if not keys or self._index is None:
             return
-        read = self._index.read(keys)
+        read = self._index.read(keys, strict=self._strict)
         for key in keys:
             data = read.get(key)
             msg = None
@@ -352,9 +392,11 @@ def build_history_page(
     legacy session without a log), so no cursor would be found again: the
     whole history is returned as one page.
 
-    Reads the log, so call it off the event loop.
+    Reads the log, so call it off the event loop.  Raises ``OSError`` when
+    the log cannot be read: a page that came back empty for that reason
+    would be taken for "nothing here" and skipped for good.
     """
-    history = _History(index, session_msgs)
+    history = _History(index, session_msgs, strict=True)
     end = len(history)
     if not stable_ids:
         return HistoryPage(history.build(0, end), False, None, None)

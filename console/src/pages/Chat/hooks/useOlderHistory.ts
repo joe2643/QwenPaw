@@ -1,4 +1,4 @@
-import { useEffect, type RefObject } from "react";
+import { useCallback, useEffect, useRef, type RefObject } from "react";
 import type { IAgentScopeRuntimeWebUIRef } from "@agentscope-ai/chat";
 import sessionApi from "../sessionApi";
 import {
@@ -69,51 +69,70 @@ export function shouldLoadOlder(root: ParentNode): boolean {
  * and put in front of the list. The list is laid out bottom-up, so the
  * messages on screen stay where they are.
  *
- * Where the history continues is read from the list itself (its first card
- * carries the cursor), and a page is only applied to the list it was loaded
- * for.
+ * Where the history continues is read from the list itself (its cards carry
+ * the cursor), and a page is only applied to the list it was loaded for.
+ *
+ * Returns a function that loads the next older page now, whatever the
+ * scroll position, for callers that walk the loaded messages and run out
+ * (recalling earlier prompts with the arrow keys). It resolves to whether a
+ * page was added.
  */
 export function useOlderHistory(
   chatRef: RefObject<IAgentScopeRuntimeWebUIRef | null>,
   rootRef: RefObject<HTMLElement | null>,
   sessionId: string,
-): void {
+): () => Promise<boolean> {
+  const loadRef = useRef<(now: boolean) => Promise<boolean>>(async () => false);
+
   useEffect(() => {
     if (!sessionId) return;
     const controller = new AbortController();
-    let loading = false;
+    let loading: Promise<boolean> | null = null;
     let retryAfter = 0;
 
-    const check = async () => {
-      if (loading || controller.signal.aborted) return;
-      if (Date.now() < retryAfter) return;
-      loading = true;
+    const load = async (now: boolean): Promise<boolean> => {
       try {
         const messages = chatRef.current?.messages;
         const cursor = readHistoryCursor(
           messages?.getSessionMessages?.(sessionId),
         );
-        if (!messages || !cursor?.hasMore) return;
-        const root = rootRef.current;
-        if (!root || !shouldLoadOlder(root)) return;
+        if (!messages || !cursor?.hasMore) return false;
+        if (!now) {
+          const root = rootRef.current;
+          if (!root || !shouldLoadOlder(root)) return false;
+        }
         const page = await sessionApi.loadOlderMessages(
           sessionId,
           cursor.before,
           controller.signal,
         );
-        if (!page || controller.signal.aborted) return;
+        if (!page || controller.signal.aborted) return false;
         messages.setSessionMessages(sessionId, (previous) =>
           prependOlderHistory(previous, page, cursor.before),
         );
+        return page.messages.length > 0;
       } catch (error) {
         if (!controller.signal.aborted) {
           console.warn("Failed to load older chat history:", error);
           retryAfter = Date.now() + RETRY_DELAY_MS;
         }
-      } finally {
-        loading = false;
+        return false;
       }
     };
+
+    /** One load at a time; a second request joins the one under way. */
+    const check = (now = false): Promise<boolean> => {
+      if (loading) return loading;
+      if (controller.signal.aborted || Date.now() < retryAfter) {
+        return Promise.resolve(false);
+      }
+      const current = load(now).finally(() => {
+        if (loading === current) loading = null;
+      });
+      loading = current;
+      return current;
+    };
+    loadRef.current = check;
 
     // Scroll events do not bubble; capturing on the document sees the
     // list's, whenever the SDK mounts it. Other scrollers are ignored, and
@@ -134,9 +153,12 @@ export function useOlderHistory(
     const timer = window.setInterval(() => void check(), CHECK_INTERVAL_MS);
     return () => {
       controller.abort();
+      loadRef.current = async () => false;
       window.clearInterval(timer);
       if (frame) window.cancelAnimationFrame(frame);
       document.removeEventListener("scroll", onScroll, true);
     };
   }, [chatRef, rootRef, sessionId]);
+
+  return useCallback(() => loadRef.current(true), []);
 }

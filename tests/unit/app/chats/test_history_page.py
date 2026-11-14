@@ -233,10 +233,10 @@ def test_a_very_long_turn_is_one_page_starting_at_its_user_message(tmp_path):
     reads = []
     original = index.read
 
-    def counting_read(keys):
+    def counting_read(keys, strict=False):
         keys = list(keys)
         reads.append(keys)
-        return original(keys)
+        return original(keys, strict=strict)
 
     index.read = counting_read
 
@@ -282,19 +282,23 @@ def _endpoint_args(tmp_path):
         channel="console",
         name="chat",
     )
+    mgr = SimpleNamespace(get_chat=AsyncMock(return_value=spec))
+    session = SimpleNamespace(
+        get_session_state_dict=AsyncMock(return_value={}),
+    )
     return {
         "chat_id": "c1",
         "include_app_owned": True,
-        "mgr": SimpleNamespace(get_chat=AsyncMock(return_value=spec)),
-        "session": SimpleNamespace(
-            get_session_state_dict=AsyncMock(return_value={}),
-        ),
+        "mgr": mgr,
+        "session": session,
         "workspace": SimpleNamespace(
             workspace_dir=str(tmp_path),
             config=SimpleNamespace(backend="qwenpaw", backend_settings={}),
             task_tracker=SimpleNamespace(
                 get_status=AsyncMock(return_value="idle"),
             ),
+            chat_manager=mgr,
+            session=session,
         ),
     }
 
@@ -363,8 +367,6 @@ async def test_endpoints_confirm_a_sent_message_older_than_the_page(tmp_path):
         chat_id="c1",
         client_message_ids="c-old,c-never",
         workspace=args["workspace"],
-        mgr=args["mgr"],
-        session=args["session"],
     )
     plain = await get_chat_status(chat_id="c1", workspace=args["workspace"])
 
@@ -379,24 +381,22 @@ async def test_status_with_ids_needs_the_chat_to_exist(tmp_path):
     """The console waits for "idle" before sending the next queued message;
     a deleted chat must stay an error, as it was when it read the chat."""
     args = _endpoint_args(tmp_path)
-    missing = SimpleNamespace(get_chat=AsyncMock(return_value=None))
-
-    with pytest.raises(HTTPException) as raised:
-        await get_chat_status(
-            chat_id="gone",
-            client_message_ids="",
-            workspace=args["workspace"],
-            mgr=missing,
-        )
-    assert raised.value.status_code == 404
 
     found = await get_chat_status(
         chat_id="c1",
         client_message_ids="",
         workspace=args["workspace"],
-        mgr=args["mgr"],
     )
     assert found.status == "idle" and found.known_client_message_ids == []
+
+    args["mgr"].get_chat = AsyncMock(return_value=None)
+    with pytest.raises(HTTPException) as raised:
+        await get_chat_status(
+            chat_id="gone",
+            client_message_ids="",
+            workspace=args["workspace"],
+        )
+    assert raised.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -410,17 +410,46 @@ async def test_status_confirms_a_message_only_the_session_holds(tmp_path):
             "state": {"context": [_sent("s1", "c-session").to_dict()]},
         },
     }
-    args["session"].get_session_state_dict = AsyncMock(return_value=saved)
+    read_session = AsyncMock(return_value=saved)
+    args["session"].get_session_state_dict = read_session
 
     status = await get_chat_status(
         chat_id="c1",
         client_message_ids="c-session,c-never",
         workspace=args["workspace"],
-        mgr=args["mgr"],
-        session=args["session"],
     )
 
     assert status.known_client_message_ids == ["c-session"]
+
+    # While the chat runs the caller only polls: the session is not read
+    # for ids it has not sent yet.
+    read_session.reset_mock()
+    args["workspace"].task_tracker.get_status = AsyncMock(
+        return_value="running",
+    )
+    running = await get_chat_status(
+        chat_id="c1",
+        client_message_ids="c-never",
+        workspace=args["workspace"],
+    )
+    assert running.known_client_message_ids == []
+    read_session.assert_not_awaited()
+
+
+def test_saved_context_reads_a_session_as_the_history_endpoint_does():
+    """An empty current context falls back to the 1.x layout."""
+    from qwenpaw.app.chats.api import _saved_context
+
+    sent = _sent("s1", "c-legacy").to_dict()
+    legacy = {
+        "agent": {
+            "state": {"context": []},
+            "memory": {"content": [[sent, []]]},
+        },
+    }
+
+    assert _saved_context(legacy) == [sent]
+    assert known_client_message_ids(None, _saved_context(legacy), ["c-legacy"])
 
 
 def test_a_placeholder_logged_after_the_session_tail_does_not_stop_paging(
@@ -462,10 +491,10 @@ def test_runs_of_injected_user_stubs_are_read_together(tmp_path):
     reads = []
     original = index.read
 
-    def counting_read(keys):
+    def counting_read(keys, strict=False):
         keys = list(keys)
         reads.append(keys)
-        return original(keys)
+        return original(keys, strict=strict)
 
     index.read = counting_read
 
@@ -473,3 +502,36 @@ def test_runs_of_injected_user_stubs_are_read_together(tmp_path):
 
     assert page.msgs[0].id == "ask" and len(page.msgs) == 91
     assert len(reads) <= 5
+
+
+def test_a_page_fails_when_the_log_cannot_be_read(tmp_path):
+    """An older page that came back empty would move the console's cursor
+    past it, and that stretch of history would never be shown."""
+    _log(tmp_path, _turns(10))
+    index = _index(tmp_path)
+    tail = build_history_page(index, [], limit=4)
+    chat_log.chat_log_path(str(tmp_path), "s").unlink()
+
+    with pytest.raises(OSError):
+        build_history_page(index, [], limit=4, before=tail.oldest_cursor)
+
+
+def test_a_page_request_does_not_walk_the_whole_log(tmp_path):
+    """Only the session, the page and what follows the session are looked
+    at: the keys of a long log are never copied or scanned."""
+    msgs = _turns(300)
+    _log(tmp_path, msgs)
+    index = _index(tmp_path)
+    looked_at = []
+    original = index.key_at
+    index.key_at = lambda position: (
+        looked_at.append(position),
+        original(position),
+    )[1]
+    index.keys = None  # a full copy would fail the test
+
+    page = build_history_page(index, msgs[-4:], limit=6)
+
+    assert _ids(page.msgs) == _ids(msgs[-6:])
+    # The page, plus one batch of earlier user messages read ahead.
+    assert len(set(looked_at)) < 100

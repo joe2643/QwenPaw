@@ -992,6 +992,9 @@ function useMessageHistoryNavigation(
   chatRef: React.RefObject<IAgentScopeRuntimeWebUIRef | null>,
   isChatActive: () => boolean,
   isComposingRef: React.RefObject<boolean>,
+  /** Load the next older page of history: only the pages loaded so far
+   *  are in memory, and recall may reach past them. */
+  loadOlderHistory: () => Promise<boolean>,
 ) {
   const historyIndexRef = useRef<number>(-1);
   const draftRef = useRef<string>("");
@@ -1094,6 +1097,10 @@ function useMessageHistoryNavigation(
           e.preventDefault();
           historyIndexRef.current = messageText.index;
           setTextareaValue(textarea, messageText.text);
+        } else {
+          // The oldest loaded prompt is showing: fetch the page before it,
+          // so the next key press continues from there.
+          void loadOlderHistory();
         }
       } else if (e.key === "ArrowDown") {
         if (historyIndexRef.current < 0) return;
@@ -1135,7 +1142,7 @@ function useMessageHistoryNavigation(
       document.removeEventListener("keydown", handleKeyDown, true);
       document.removeEventListener("focusin", handleFocus, true);
     };
-  }, [isChatActive, isComposingRef, getUserMessagesWithText]);
+  }, [isChatActive, isComposingRef, getUserMessagesWithText, loadOlderHistory]);
 }
 
 function RuntimeLoadingBridge({
@@ -1475,6 +1482,12 @@ export default function ChatPage() {
     setRefreshKey((version) => version + 1);
   }, [retryRouteResolution]);
   const chatRef = useRef<IAgentScopeRuntimeWebUIRef>(null);
+  const chatMessagesAreaRef = useRef<HTMLDivElement>(null);
+  const loadOlderHistory = useOlderHistory(
+    chatRef,
+    chatMessagesAreaRef,
+    queueSessionId,
+  );
   const runtimeLoadingBridgeRef = useRef<RuntimeLoadingBridgeApi | null>(null);
   const headlineStreamFilterRef = useRef<HeadlineStreamFilterState>(
     createHeadlineFilterState(),
@@ -2381,7 +2394,12 @@ export default function ChatPage() {
     }
   }, []);
 
-  useMessageHistoryNavigation(chatRef, isChatActive, isComposingRef);
+  useMessageHistoryNavigation(
+    chatRef,
+    isChatActive,
+    isComposingRef,
+    loadOlderHistory,
+  );
   useChatInputDraft(isChatActiveRef.current, selectedAgent, routeChatId);
   // ── Message Queue ───────────────────────────────────────────────────────
 
@@ -3546,8 +3564,6 @@ export default function ChatPage() {
   );
 
   const compactSender = filesDrawerState.kind === "workspace";
-  const chatMessagesAreaRef = useRef<HTMLDivElement>(null);
-  useOlderHistory(chatRef, chatMessagesAreaRef, queueSessionId);
 
   useEffect(() => {
     const root = chatMessagesAreaRef.current;

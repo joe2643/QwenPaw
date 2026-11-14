@@ -195,17 +195,20 @@ class ChatLogIndex:
 class ChatLogView:
     """The messages the index held at one moment.
 
-    The list of messages is a copy and stays fixed.  The positions behind
-    it are shared with the index, which is safe to read meanwhile: a
-    refresh only appends to them (a message is complete before its key can
-    be looked up), and a rewritten file gets new ones, so a view never
-    mixes the old file's messages with the new file's positions.
+    Taking a view copies nothing: it notes how many messages there were and
+    shares the index's data, which is safe to read meanwhile.  A refresh
+    only appends (and a message is complete before its key can be looked
+    up), so the first ``len(view)`` messages never change; a rewritten file
+    gets new data, so a view never mixes the old file's messages with the
+    new file's positions.  Messages indexed after the view was taken are
+    not part of it.
     """
 
     def __init__(self, index: ChatLogIndex) -> None:
         # pylint: disable=protected-access
         self.path = index.path
-        self._keys = list(index._keys)
+        self._count = len(index._keys)
+        self._keys = index._keys
         self._slot = index._slot
         self._sizes = index._sizes
         self._user = index._user
@@ -216,39 +219,59 @@ class ChatLogView:
         self._client_ids = index._client_ids
 
     def __len__(self) -> int:
-        return len(self._keys)
+        return self._count
 
     def __contains__(self, key: Any) -> bool:
-        return isinstance(key, str) and key in self._slot
+        return self.position(key) is not None
 
     def keys(self) -> list[str]:
-        """Message keys, oldest first."""
-        return self._keys
+        """Message keys, oldest first (a copy)."""
+        return self._keys[: self._count]
+
+    def key_at(self, position: int) -> str:
+        """Key of the message at this position in the log."""
+        if not 0 <= position < self._count:
+            raise IndexError(position)
+        return self._keys[position]
+
+    def position(self, key: Any) -> Optional[int]:
+        """Where the message is in the log, oldest first; None when the
+        view does not hold it."""
+        slot = self._slot.get(key) if isinstance(key, str) else None
+        return slot if slot is not None and slot < self._count else None
 
     def size(self, key: Any) -> int:
         """Bytes the message's lines take in the log (0 when unknown)."""
-        slot = self._slot.get(key) if isinstance(key, str) else None
+        slot = self.position(key)
         return 0 if slot is None else self._sizes[slot]
 
     def is_user(self, key: Any) -> bool:
         """Whether the message was logged with the user role."""
-        slot = self._slot.get(key) if isinstance(key, str) else None
+        slot = self.position(key)
         return slot is not None and bool(self._user[slot])
 
     def has_client_message(self, client_id: str) -> bool:
         """Whether a message the console sent under this id was logged."""
         return client_id in self._client_ids
 
-    def read(self, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
+    def read(
+        self,
+        keys: Iterable[str],
+        strict: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         """Merged message dicts for the given keys.
 
         Each message is folded from its own lines with
         :func:`merge_entries`, which gives the same result as folding the
         whole log: lines only ever merge into the message with their id.
+
+        When the log cannot be read the result is empty, or with
+        ``strict`` the error is raised: a caller that would take "no
+        messages" for an answer must not get it from a failed read.
         """
         reads: list[tuple[int, int, str]] = []
         for key in dict.fromkeys(keys):
-            slot = self._slot.get(key)
+            slot = self.position(key)
             line_no = -1 if slot is None else self._first_line[slot]
             while line_no >= 0:
                 reads.append(
@@ -274,6 +297,8 @@ class ChatLogView:
                     if isinstance(entry, dict):
                         lines.setdefault(key, []).append(entry)
         except OSError as e:
+            if strict:
+                raise
             logger.warning(
                 "chat_log_index: read failed for %s: %s",
                 self.path,

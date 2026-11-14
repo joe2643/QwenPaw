@@ -145,6 +145,56 @@ describe("keepLoadedHistory", () => {
     expect(keepLoadedHistory(onScreen, unstamped)).toBe(unstamped);
   });
 
+  it("finds a turn sent in this visit, whose card has no backend id", () => {
+    // The SDK made this card when the turn was sent; the fresh page now
+    // begins at that turn because its reply grew past a page.
+    const sent = (text: string) =>
+      ({
+        id: `live-${text}`,
+        role: "user",
+        cards: [{ data: { input: [{ content: [{ type: "text", text }] }] } }],
+      }) as unknown as IAgentScopeRuntimeWebUIMessage;
+    const fromBackend = (id: string, text: string) =>
+      ({
+        ...userCard(id),
+        cards: [
+          {
+            data: {
+              input: [
+                {
+                  metadata: { original_id: id },
+                  content: [{ type: "text", text }],
+                },
+              ],
+            },
+          },
+        ],
+      }) as unknown as IAgentScopeRuntimeWebUIMessage;
+    const list = [...older, ...opened, sent("do it"), replyCard("live")];
+    const fresh = stampHistoryCursor(
+      [fromBackend("u3", "do it"), replyCard("r3")],
+      "u3",
+      true,
+    );
+
+    expect(ids(keepLoadedHistory(list, fresh))).toEqual([
+      "card-u1",
+      "card-r1",
+      "card-u2",
+      "card-r2",
+      "card-u3",
+      "card-r3",
+    ]);
+
+    // A different message in that place is not it: the page stands alone.
+    const other = stampHistoryCursor(
+      [fromBackend("u9", "something else"), replyCard("r9")],
+      "u9",
+      true,
+    );
+    expect(keepLoadedHistory(list, other)).toBe(other);
+  });
+
   it("does not keep cards that were never loaded from history", () => {
     // A list of live turns only: what is above the fresh page's start has
     // no cursor, so older history would be loaded on top of it again.

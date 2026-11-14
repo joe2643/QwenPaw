@@ -110,6 +110,42 @@ function userMessageId(
     : undefined;
 }
 
+/** Text of a request card, for telling two user messages apart. */
+function userText(message: IAgentScopeRuntimeWebUIMessage): string {
+  const content = message.cards?.[0]?.data?.input?.[0]?.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part: { type?: string; text?: unknown }) =>
+      part?.type === "text" && typeof part.text === "string" ? part.text : "",
+    )
+    .join("");
+}
+
+/**
+ * Where a fresh page's first turn is in the list, when that turn was sent
+ * in this visit. Its card was made by the chat SDK and has no backend id to
+ * match. The fresh page holds the newest turns, so its first turn is the
+ * list's turn the same number of turns from the end; it is taken only when
+ * that card is such a live one and says the same thing.
+ */
+function liveTurnIndex(
+  previous: IAgentScopeRuntimeWebUIMessage[],
+  refreshed: IAgentScopeRuntimeWebUIMessage[],
+): number {
+  const first = refreshed[0];
+  if (first?.role !== "user" || !userText(first)) return -1;
+  let turns = refreshed.filter((message) => message.role === "user").length;
+  for (let index = previous.length - 1; index >= 0; index--) {
+    if (previous[index].role !== "user" || --turns > 0) continue;
+    const card = previous[index];
+    return !userMessageId(card) && userText(card) === userText(first)
+      ? index
+      : -1;
+  }
+  return -1;
+}
+
 /**
  * Replace a session's list with a freshly loaded one without losing the
  * older pages the reader had scrolled up to.
@@ -127,9 +163,8 @@ export function keepLoadedHistory(
 ): IAgentScopeRuntimeWebUIMessage[] {
   const start = readHistoryCursor(refreshed)?.before;
   if (!start) return refreshed;
-  const index = previous.findIndex(
-    (message) => userMessageId(message) === start,
-  );
+  let index = previous.findIndex((message) => userMessageId(message) === start);
+  if (index < 0) index = liveTurnIndex(previous, refreshed);
   if (index <= 0) return refreshed;
   const above = previous.slice(0, index);
   if (!readHistoryCursor(above)) return refreshed;

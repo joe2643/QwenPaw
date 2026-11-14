@@ -195,6 +195,29 @@ describe("useOlderHistory", () => {
     expect(store.list).toBe(reloaded);
   });
 
+  it("loads the next page on request, wherever the list is scrolled", async () => {
+    const { root } = mountList({ sdkHasMore: true, scrollTop: 0 });
+    const { chatRef, store } = chatWith(shown());
+    vi.mocked(sessionApi.loadOlderMessages).mockResolvedValue({
+      messages: [{ id: "old" }] as never,
+      cursor: "cursor-old",
+      hasMore: false,
+    });
+
+    const { result } = renderHook(() =>
+      useOlderHistory(chatRef, { current: root }, "chat-1"),
+    );
+    // Far from the top and the SDK still revealing: scrolling loads nothing.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(sessionApi.loadOlderMessages).not.toHaveBeenCalled();
+
+    await expect(result.current()).resolves.toBe(true);
+    expect(store.list).toHaveLength(2);
+    // The beginning was reached.
+    await expect(result.current()).resolves.toBe(false);
+    expect(sessionApi.loadOlderMessages).toHaveBeenCalledTimes(1);
+  });
+
   it("backs off after a failed load", async () => {
     const { root } = mountList({ sdkHasMore: false, scrollTop: -4000 });
     const { chatRef } = chatWith(shown());

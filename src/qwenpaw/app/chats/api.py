@@ -854,23 +854,24 @@ async def get_chat_status(
     chat_id: str,
     client_message_ids: Optional[str] = _CLIENT_MESSAGE_IDS_QUERY,
     workspace=Depends(get_workspace),
-    mgr: ChatManager = Depends(get_chat_manager),
-    session: SafeJSONSession = Depends(get_session),
 ) -> ChatStatusResponse:
     """Return agent-scoped run status.
 
     Without ``client_message_ids`` no chat persistence is read, and an
     unknown chat is simply idle.  With it (even empty) the chat must exist
     (404 otherwise), and the response says which of the ids its history
-    holds.  That is answered from the log index; the saved session is read
-    only for an id the log does not have (a message that never reached
-    it), and no message is built either way.
+    holds.  That is answered from the log index, without building any
+    message.  The saved session is read as well only once the chat is
+    idle and an id is still unknown: that is when the caller acts on the
+    answer, and a message that never reached the log is only there.  A
+    caller polling a running chat about messages it has not sent yet must
+    not make every poll parse the session.
     """
     status = await workspace.task_tracker.get_status(chat_id)
     # A direct call (not through FastAPI) leaves the Query default in place.
     if not isinstance(client_message_ids, str):
         return ChatStatusResponse(status=status)
-    chat_spec = await mgr.get_chat(chat_id)
+    chat_spec = await workspace.chat_manager.get_chat(chat_id)
     if not chat_spec:
         raise HTTPException(
             status_code=404,
@@ -884,8 +885,8 @@ async def get_chat_status(
     )
     asked = _split_client_message_ids(client_message_ids)
     known = known_client_message_ids(log_index, [], asked)
-    if len(known) < len(asked):
-        state = await session.get_session_state_dict(
+    if status == "idle" and len(known) < len(asked):
+        state = await workspace.session.get_session_state_dict(
             chat_spec.session_id,
             chat_spec.user_id,
             chat_spec.channel,
@@ -899,10 +900,14 @@ async def get_chat_status(
 
 
 def _saved_context(state) -> list:
-    """The session's saved messages as plain dicts, current or 1.x layout."""
+    """The session's saved messages as plain dicts.
+
+    The current layout, or the 1.x one when the current context is empty,
+    which is the rule ``get_chat`` reads a session by.
+    """
     agent = (state or {}).get("agent") or {}
     context = (agent.get("state") or {}).get("context")
-    if not isinstance(context, list):
+    if not context:
         memory = agent.get("memory") or {}
         context = memory.get("content") if isinstance(memory, dict) else None
     out = []
