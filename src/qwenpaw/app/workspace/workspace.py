@@ -982,6 +982,15 @@ class Workspace:  # pylint: disable=too-many-public-methods
             except Exception as exc:
                 errors.append(("channels", exc))
 
+        # Third-party backend turns still waiting for the auto-memory
+        # interval: the memory manager refuses work once it is stopping, and
+        # it drains what it was given before it closes.
+        if self._harness_runtime is not None:
+            try:
+                self._harness_runtime.flush_memory()
+            except Exception as exc:
+                errors.append(("harness memory", exc))
+
         # Stop all services via ServiceManager (handles reuse automatically)
         try:
             await self._service_manager.stop_all(

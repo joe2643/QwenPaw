@@ -583,3 +583,32 @@ async def test_workspace_cleanup_survives_repeated_cancellation(workspace):
     assert close_finished.is_set()
     assert not workspace._started
     assert not workspace._start_attempted
+
+
+@pytest.mark.asyncio
+async def test_harness_memory_is_flushed_before_the_memory_manager_stops(
+    workspace,
+):
+    # Turns of a third-party backend wait in memory for the auto-memory
+    # interval; a memory manager that is already stopping refuses them.
+    order: list[str] = []
+
+    class Memory:
+        async def close(self):
+            order.append("memory closed")
+
+    class Harness:
+        def flush_memory(self):
+            order.append("harness flushed")
+
+        async def stop(self):
+            order.append("harness stopped")
+
+    _register(workspace, "memory_manager", stop_method="close")
+    workspace._service_manager.services["memory_manager"] = Memory()
+    workspace._harness_runtime = Harness()
+    workspace._started = True
+
+    await workspace.stop()
+
+    assert order == ["harness flushed", "memory closed", "harness stopped"]

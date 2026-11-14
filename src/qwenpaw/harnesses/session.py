@@ -71,8 +71,11 @@ class HarnessSessionBridge:
         request: Any,
         response: AgentResponse,
         backend: str,
-    ) -> None:
-        """Append one request and its normalized output atomically."""
+    ) -> list[dict[str, Any]]:
+        """Append one request and its normalized output atomically.
+
+        Returns the turn's messages as they were stored.
+        """
         session_id = str(getattr(request, "session_id", "") or "default")
         user_id = str(getattr(request, "user_id", "") or session_id)
         channel = str(getattr(request, "channel", "") or "")
@@ -89,8 +92,11 @@ class HarnessSessionBridge:
         context = state.get("context")
         if not isinstance(context, list):
             context = []
-        context.extend(self._request_messages(request, backend))
-        context.extend(self._response_messages(response, backend))
+        turn = [
+            *self._request_messages(request, backend),
+            *self._response_messages(response, backend),
+        ]
+        context.extend(turn)
         state["context"] = context
 
         proxy = StateProxy()
@@ -102,6 +108,7 @@ class HarnessSessionBridge:
             channel=channel,
             agent=proxy,
         )
+        return turn
 
     async def clear(
         self,

@@ -18,11 +18,12 @@ class HarnessAttachmentKind(str, Enum):
 
 
 class HarnessAttachment(BaseModel):
-    """One local attachment forwarded to a third-party agent."""
+    """One local or inline attachment forwarded to a third-party agent."""
 
     kind: HarnessAttachmentKind
-    path: Path
+    path: Path = Path()
     name: str = ""
+    data_url: str = ""
 
 
 class HarnessEventKind(str, Enum):

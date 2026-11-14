@@ -10,7 +10,9 @@ from collections.abc import AsyncGenerator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
+from ..app.channels.utils import file_url_to_local_path
 from ..schemas import (
     AgentResponse,
     ContentType,
@@ -27,6 +29,7 @@ from .events import (
     HarnessEventKind,
     HarnessProvider,
 )
+from .memory import HarnessMemoryFeed
 from .registry import (
     PROVIDER_CATALOG,
     adapter_config_key,
@@ -61,6 +64,7 @@ class HarnessRuntime:
             workspace_dir,
             workspace,
         )
+        self._memory_feed = HarnessMemoryFeed(workspace)
 
     async def providers(
         self,
@@ -227,7 +231,9 @@ class HarnessRuntime:
             cancelled = True
             task_cancelled = True
         except Exception as exc:
-            error_text = str(exc)
+            # asyncio.timeout raises TimeoutError with no message; an empty
+            # text here would report the failed turn as completed.
+            error_text = str(exc) or type(exc).__name__
 
         for item in text_stream.finish():
             yield tagged(item)
@@ -266,7 +272,7 @@ class HarnessRuntime:
                 )
         elif self._session_bridge is not None:
             try:
-                await self._session_bridge.append_turn(
+                turn = await self._session_bridge.append_turn(
                     request=request,
                     response=response,
                     backend=backend,
@@ -277,6 +283,10 @@ class HarnessRuntime:
                     session_id,
                     exc_info=True,
                 )
+            else:
+                # A provider slash command is not conversation.
+                if not command:
+                    await self._memory_feed.add_turn(session_id, turn)
         if task_cancelled:
             raise asyncio.CancelledError
         yield tagged(response)
@@ -288,6 +298,11 @@ class HarnessRuntime:
                 await adapter.stop()
             self._adapters.clear()
             self._adapter_keys.clear()
+
+    def flush_memory(self) -> None:
+        """Hand turns still waiting for the auto-memory interval to the
+        memory manager.  Call it while that manager still accepts work."""
+        self._memory_feed.flush()
 
     async def hydrate_session(
         self,
@@ -332,45 +347,90 @@ class HarnessRuntime:
                 if text:
                     parts.append(str(text))
                     continue
-                content_type = getattr(content, "type", None)
-                if content_type == ContentType.IMAGE:
-                    raw_path = getattr(content, "image_url", None)
-                    if raw_path:
-                        attachments.append(
-                            HarnessAttachment(
-                                kind=HarnessAttachmentKind.IMAGE,
-                                path=Path(str(raw_path)).expanduser(),
-                                name=Path(str(raw_path)).name,
-                            ),
-                        )
-                    continue
-                path_field = None
-                if content_type == ContentType.FILE:
-                    path_field = "file_url"
-                elif content_type == ContentType.AUDIO:
-                    path_field = "data"
-                elif content_type == ContentType.VIDEO:
-                    path_field = "video_url"
-                raw_path = (
-                    getattr(content, path_field, None) if path_field else None
-                )
-                if raw_path:
-                    attachments.append(
-                        HarnessAttachment(
-                            kind=HarnessAttachmentKind.FILE,
-                            path=Path(str(raw_path)).expanduser(),
-                            name=str(
-                                getattr(content, "filename", None)
-                                or Path(str(raw_path)).name,
-                            ),
-                        ),
-                    )
+                attachment = HarnessRuntime._attachment_from_content(content)
+                if attachment is not None:
+                    attachments.append(attachment)
         prompt = "\n".join(parts).strip()
         if not prompt and not attachments:
             raise ValueError(
                 "Third-party agent requests require text or attachments",
             )
         return prompt, attachments
+
+    @staticmethod
+    def _attachment_from_content(content: Any) -> HarnessAttachment | None:
+        content_type = getattr(content, "type", None)
+        if content_type == ContentType.IMAGE:
+            raw_path = getattr(content, "image_url", None) or getattr(
+                content,
+                "url",
+                None,
+            )
+            return (
+                HarnessRuntime._build_attachment(
+                    raw_path=raw_path,
+                    kind=HarnessAttachmentKind.IMAGE,
+                    explicit_name=None,
+                )
+                if raw_path
+                else None
+            )
+        field_map = {
+            ContentType.FILE: ("file_url", "url"),
+            ContentType.AUDIO: ("data", "audio_url"),
+            ContentType.VIDEO: ("video_url", "url"),
+        }
+        fields = field_map.get(content_type)
+        if not fields:
+            return None
+        raw_path = getattr(content, fields[0], None) or getattr(
+            content,
+            fields[1],
+            None,
+        )
+        if not raw_path:
+            return None
+        return HarnessRuntime._build_attachment(
+            raw_path=raw_path,
+            kind=HarnessAttachmentKind.FILE,
+            explicit_name=(
+                getattr(content, "file_name", None)
+                or getattr(content, "filename", None)
+            ),
+        )
+
+    @staticmethod
+    def _build_attachment(
+        *,
+        raw_path: Any,
+        kind: HarnessAttachmentKind,
+        explicit_name: Any,
+    ) -> HarnessAttachment | None:
+        raw_str = str(raw_path).strip()
+        if not raw_str:
+            return None
+        if raw_str.startswith("data:"):
+            if kind != HarnessAttachmentKind.IMAGE:
+                return None
+            return HarnessAttachment(
+                kind=HarnessAttachmentKind.IMAGE,
+                path=Path("inline-image"),
+                name=str(explicit_name or "inline-image"),
+                data_url=raw_str,
+            )
+        local_str = file_url_to_local_path(raw_str)
+        if not local_str:
+            return None
+        path = Path(local_str).expanduser()
+        if not path.exists() and "%" in local_str:
+            unquoted = Path(unquote(local_str)).expanduser()
+            if unquoted.exists():
+                path = unquoted
+        return HarnessAttachment(
+            kind=kind,
+            path=path,
+            name=str(explicit_name or path.name),
+        )
 
     @staticmethod
     def _parse_command(prompt: str) -> tuple[str, str]:
