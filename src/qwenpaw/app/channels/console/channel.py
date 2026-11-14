@@ -49,7 +49,6 @@ from ..base import (
 )
 from ..utils import file_url_to_local_path
 
-
 logger = logging.getLogger(__name__)
 
 # ANSI colour helpers (degrade gracefully if not a tty)
@@ -281,6 +280,9 @@ class ConsoleChannel(BaseChannel):
         rc = meta.get("request_context")
         if isinstance(rc, dict) and rc:
             request.request_context = rc
+        root_sid = meta.get("root_session_id")
+        if isinstance(root_sid, str) and root_sid.strip():
+            request.root_session_id = root_sid.strip()
         mso = payload.get("model_slot_override")
         if mso is not None:
             request.model_slot_override = mso

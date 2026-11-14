@@ -539,15 +539,18 @@ class QoderAdapter(HarnessAdapter):
             },
         )
         service = get_approval_service()
+        agent_id = str(request_context.get("agent_id") or "default")
         pending = await service.create_pending_summary(
             session_id=session_id,
-            root_session_id=session_id,
+            root_session_id=str(
+                request_context.get("root_session_id") or session_id,
+            ),
             owner_agent_id=str(
-                request_context.get("agent_id") or "default",
+                request_context.get("root_agent_id") or agent_id,
             ),
             user_id=str(request_context.get("user_id") or "default"),
             channel=str(request_context.get("channel") or "console"),
-            agent_id=str(request_context.get("agent_id") or "default"),
+            agent_id=agent_id,
             summary=summary,
         )
         decision = await service.wait_for_approval(

@@ -469,6 +469,13 @@ class Workspace:  # pylint: disable=too-many-public-methods
             )
             if isinstance(backend_controls, dict):
                 settings.update(backend_controls)
+            root_session_id = getattr(
+                request,
+                "root_session_id",
+                None,
+            ) or request_context.get("root_session_id")
+            if isinstance(root_session_id, str) and root_session_id.strip():
+                request_context["root_session_id"] = root_session_id.strip()
             settings["_request_context"] = {
                 **request_context,
                 "agent_id": self.agent_id,
