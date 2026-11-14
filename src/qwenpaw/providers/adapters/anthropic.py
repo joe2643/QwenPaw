@@ -4,6 +4,7 @@
 import re
 from datetime import datetime
 from typing import Any, Dict
+from urllib.parse import urlsplit
 
 import anthropic
 from agentscope.model import AnthropicChatModel
@@ -99,6 +100,42 @@ async def strip_api_key_header(request: Any) -> None:
     request.headers.pop(f"x-api-key", None)
 
 
+# Fork: what a third-party "Anthropic-compatible" endpoint was built against.
+_GATEWAY_API_VERSION = "2023-06-01"
+
+
+def is_anthropic_host(base_url: Any) -> bool:
+    """Whether requests go to Anthropic's own API."""
+    host = urlsplit(str(base_url or "")).hostname or ""
+    return host == "api.anthropic.com" or host.endswith(".anthropic.com")
+
+
+def gateway_client_kwargs(base_url: Any, api_key: str) -> Dict[str, Any]:
+    """Client options that keep API-key requests to a third-party endpoint
+    on the wire shape they always had.
+
+    anthropic 2.x sends an API key as ``Authorization: Bearer`` and
+    ``anthropic-version: 2026-10-21``.  Anthropic's API takes both, but an
+    Anthropic-compatible gateway (MiniMax and the like) was written for
+    ``X-Api-Key`` and the 2023-06-01 request shape, and need not accept
+    either.  For such a host the key goes back into ``X-Api-Key`` and the
+    old version is sent.  Nothing changes for Anthropic's own host.
+    """
+    if not api_key or is_anthropic_host(base_url):
+        return {}
+
+    def send_x_api_key(request: Any) -> Any:
+        if request.headers.get("Authorization") == f"Bearer {api_key}":
+            del request.headers["Authorization"]
+            request.headers["X-Api-Key"] = api_key
+        return request
+
+    return {
+        "http_client": anthropic.DefaultAsyncHttpxClient(auth=send_x_api_key),
+        "default_headers": {"anthropic-version": _GATEWAY_API_VERSION},
+    }
+
+
 class AnthropicModel(AnthropicChatModel):
     """Own credentials, headers and protocol policy per model instance."""
 
@@ -147,9 +184,16 @@ class AnthropicModel(AnthropicChatModel):
                 event_hooks={f"request": [strip_api_key_header]},
             )
         else:
-            client_kwargs[
-                "api_key"
-            ] = self.credential.api_key.get_secret_value()
+            api_key = self.credential.api_key.get_secret_value()
+            client_kwargs["api_key"] = api_key
+            gateway = gateway_client_kwargs(self.credential.base_url, api_key)
+            if gateway:
+                client_kwargs["http_client"] = gateway["http_client"]
+                # The model's own headers win over the pinned version.
+                client_kwargs["default_headers"] = {
+                    **gateway["default_headers"],
+                    **(self._qp_default_headers or {}),
+                }
 
         self._qp_cached_client = anthropic.AsyncAnthropic(
             **client_kwargs,

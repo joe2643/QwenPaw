@@ -48,6 +48,7 @@ from ..utils.logging import sanitize_log_value
 from .adapters.anthropic import (
     AnthropicModel as _AnthropicChatModelCompat,
     apply_disable_thinking as _apply_disable_thinking,
+    gateway_client_kwargs,
     strip_api_key_header,
     resolve_parameters,
 )
@@ -868,7 +869,9 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
         # ctor as ``AsyncAnthropic(api_key=..., base_url=..., **client_kwargs)``,
         # so ``base_url`` must travel on the credential only — passing it in
         # ``client_kwargs`` as well is a duplicate-keyword TypeError.  That
-        # base client is replaced by the OAuth one a few lines down.
+        # base client is replaced by the OAuth one a few lines down, so it
+        # must not get the bearer either: anthropic 2.x takes one credential
+        # per client and raises on ``api_key`` together with ``auth_token``.
         super().__init__(
             credential=AnthropicCredential(**cred_kwargs),
             model=model_name,
@@ -877,7 +880,7 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
             client_kwargs={
                 k: v
                 for k, v in client_kwargs.items()
-                if k not in ("api_key", "base_url")
+                if k not in ("api_key", "base_url", "auth_token")
             },
         )
         # Keep the 1.x attribute names the fork body / discovery paths read.
@@ -1304,11 +1307,16 @@ class AnthropicProvider(Provider):
                 http_client=self._get_strip_http_client(),
                 timeout=timeout,
             )
+        gateway = gateway_client_kwargs(self.base_url, self.api_key)
+        if gateway:
+            # Probes of a third-party endpoint keep its old wire shape too.
+            default_headers = {**gateway["default_headers"], **default_headers}
         return anthropic.AsyncAnthropic(
             api_key=self.api_key,
             base_url=anthropic_base_url(self.base_url),
             default_headers=default_headers,
             timeout=timeout,
+            **({"http_client": gateway["http_client"]} if gateway else {}),
         )
 
     async def _async_client(
