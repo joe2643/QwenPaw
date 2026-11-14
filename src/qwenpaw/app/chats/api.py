@@ -27,11 +27,14 @@ from .models import (
     ChatHistory,
 )
 from .utils import (
-    _is_scroll_memory_placeholder,
     agentscope_msg_to_message,
     parse_legacy_memory_state,
 )
-from .history_page import build_history_page
+from .history_page import (
+    build_history_page,
+    known_client_message_ids,
+    read_whole_history,
+)
 from .resolver import (
     ChatResolution,
     find_chat_matches,
@@ -111,6 +114,8 @@ class ChatStatusResponse(BaseModel):
     """Lightweight TaskTracker status for one chat."""
 
     status: Literal["idle", "running"]
+    # Set only when ``client_message_ids`` was asked.
+    known_client_message_ids: Optional[list[str]] = None
 
 
 class ProjectDirEntryPayload(BaseModel):
@@ -828,14 +833,60 @@ async def set_chat_model(
 # ----- Existing CRUD endpoints -----
 
 
+_CLIENT_MESSAGE_IDS_QUERY = Query(
+    None,
+    description=(
+        "Comma-separated ids the console gave messages it sent; the "
+        "response lists those found anywhere in the history as "
+        "known_client_message_ids."
+    ),
+)
+
+
+def _split_client_message_ids(value) -> list[str]:
+    if not isinstance(value, str):
+        return []
+    return [part for part in (p.strip() for p in value.split(",")) if part]
+
+
 @router.get("/{chat_id}/status", response_model=ChatStatusResponse)
 async def get_chat_status(
     chat_id: str,
+    client_message_ids: Optional[str] = _CLIENT_MESSAGE_IDS_QUERY,
     workspace=Depends(get_workspace),
+    mgr: ChatManager = Depends(get_chat_manager),
 ) -> ChatStatusResponse:
-    """Return agent-scoped run status without reading chat persistence."""
+    """Return agent-scoped run status.
+
+    Without ``client_message_ids`` no chat persistence is read, and an
+    unknown chat is simply idle.  With it (even empty) the chat must exist
+    (404 otherwise), and the response says which of the ids its history
+    holds; only the log index is read for that, never the messages.
+    """
     status = await workspace.task_tracker.get_status(chat_id)
-    return ChatStatusResponse(status=status)
+    # A direct call (not through FastAPI) leaves the Query default in place.
+    if not isinstance(client_message_ids, str):
+        return ChatStatusResponse(status=status)
+    chat_spec = await mgr.get_chat(chat_id)
+    if not chat_spec:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Chat not found: {chat_id}",
+        )
+    log_index = await asyncio.to_thread(
+        _chat_log_index,
+        _workspace_dir(workspace),
+        chat_spec.session_id,
+        chat_spec.user_id,
+    )
+    return ChatStatusResponse(
+        status=status,
+        known_client_message_ids=known_client_message_ids(
+            log_index,
+            [],
+            _split_client_message_ids(client_message_ids),
+        ),
+    )
 
 
 @router.get("/{chat_id}", response_model=ChatHistory)
@@ -865,24 +916,17 @@ async def get_chat(
             "with this id (a previous page's oldest_cursor)."
         ),
     ),
-    since: Optional[str] = Query(
-        None,
-        description=(
-            "Page cursor: return every message from the one with this id "
-            "to the newest."
-        ),
-    ),
+    client_message_ids: Optional[str] = _CLIENT_MESSAGE_IDS_QUERY,
     mgr: ChatManager = Depends(get_chat_manager),
     session: SafeJSONSession = Depends(get_session),
     workspace=Depends(get_workspace),
 ):
     """Get detailed information about a specific chat by UUID.
 
-    Without ``limit``, ``before`` or ``since`` the whole history is
-    returned.  With any of them the response is one page (see
-    ``history_page.build_history_page``) and carries ``has_more`` and
-    ``oldest_cursor``; only that page's messages are read and converted,
-    so the cost does not grow with the chat.
+    Without ``limit`` or ``before`` the whole history is returned.  With
+    either the response is one page (see ``history_page``) and carries
+    ``has_more`` and ``oldest_cursor``; only that page's messages are read
+    and converted, so the cost does not grow with the chat.
 
     Args:
         request: FastAPI request (for agent context)
@@ -908,39 +952,25 @@ async def get_chat(
             detail=f"Chat not found: {chat_id}",
         )
 
-    # The append-only chat log carries what the saved session no longer
-    # (or does not yet) hold: turns evicted by context compaction and turns
-    # written after the last session save.  It is read first, off the event
-    # loop (a long-lived group's log is tens of MB of JSON), and combined
-    # with the session state below.  Log files are keyed by
-    # ``(session_id, user_id)`` (same scheme as session.json) so the
-    # chat→session mapping the manager already does is enough.
-    workspace_dir = getattr(workspace, "workspace_dir", None) or getattr(
-        workspace,
-        "_workspace_dir",
-        None,
-    )
     # A direct call (not through FastAPI) leaves the Query defaults in place.
     limit = limit if isinstance(limit, int) else None
     before = before if isinstance(before, str) else None
-    since = since if isinstance(since, str) else None
-    paged = limit is not None or before is not None or since is not None
-    log_msgs = None
-    log_index = None
-    if paged:
-        log_index = await asyncio.to_thread(
-            _chat_log_index,
-            workspace_dir,
-            chat_spec.session_id,
-            chat_spec.user_id,
-        )
-    else:
-        log_msgs = await asyncio.to_thread(
-            _read_chat_log_messages,
-            workspace_dir,
-            chat_spec.session_id,
-            chat_spec.user_id,
-        )
+    asked_client_ids = _split_client_message_ids(client_message_ids)
+    paged = limit is not None or before is not None
+
+    # The append-only chat log carries what the saved session no longer
+    # (or does not yet) hold: turns evicted by context compaction and turns
+    # written after the last session save.  Its index is brought up to date
+    # first, off the event loop (a long-lived group's log is hundreds of
+    # MB), and combined with the session state below.  Log files are keyed
+    # by ``(session_id, user_id)`` (same scheme as session.json) so the
+    # chat→session mapping the manager already does is enough.
+    log_index = await asyncio.to_thread(
+        _chat_log_index,
+        _workspace_dir(workspace),
+        chat_spec.session_id,
+        chat_spec.user_id,
+    )
 
     state = await session.get_session_state_dict(
         chat_spec.session_id,
@@ -970,11 +1000,12 @@ async def get_chat(
                 exc_info=True,
             )
     status = await workspace.task_tracker.get_status(chat_id)
-    if not state and not log_msgs and log_index is None:
+    if not state and log_index is None:
         return ChatHistory(
             messages=[],
             status=status,
             has_more=False if paged else None,
+            known_client_message_ids=[] if asked_client_ids else None,
         )
 
     agent_raw = (state or {}).get("agent", {})
@@ -999,6 +1030,11 @@ async def get_chat(
             memories, _summary = parse_legacy_memory_state(memory_raw)
             legacy = True
 
+    known = (
+        known_client_message_ids(log_index, memories, asked_client_ids)
+        if asked_client_ids
+        else None
+    )
     if paged:
         page = await asyncio.to_thread(
             build_history_page,
@@ -1006,72 +1042,37 @@ async def get_chat(
             memories,
             limit,
             before,
-            since,
             # Legacy message ids are minted on load; only the log's last.
             log_index is not None or not legacy,
         )
-        return ChatHistory(
-            messages=agentscope_msg_to_message(
-                page.msgs,
-                truncate_oversized_outputs=True,
-            ),
-            status=status,
-            has_more=page.has_more,
-            oldest_cursor=page.oldest_cursor,
-            cursor_found=page.cursor_found,
+        msgs = page.msgs
+    else:
+        page = None
+        msgs = await asyncio.to_thread(
+            read_whole_history,
+            log_index,
+            memories,
         )
-
-    if log_msgs:
-        memories = _merge_chat_log_with_session(log_msgs, memories)
-
-    messages = agentscope_msg_to_message(
-        memories,
-        truncate_oversized_outputs=True,
+    return ChatHistory(
+        messages=agentscope_msg_to_message(
+            msgs,
+            truncate_oversized_outputs=True,
+            drop_tool_call_extras=True,
+        ),
+        status=status,
+        has_more=page.has_more if page else None,
+        oldest_cursor=page.oldest_cursor if page else None,
+        cursor_found=page.cursor_found if page else None,
+        known_client_message_ids=known,
     )
-    return ChatHistory(messages=messages, status=status)
 
 
-def _merge_chat_log_with_session(
-    log_msgs: list[Msg],
-    session_msgs: list[Msg],
-) -> list[Msg]:
-    """Combine the chat log with the saved session context, oldest first.
-
-    The session context is authoritative for every turn it still holds:
-    its messages carry what is stamped at save time and never reaches the
-    log (console turn status, repaired attachments), and a console
-    regeneration rewinds it, so a turn it dropped must not come back from
-    the log.  The log contributes only what the session cannot have:
-
-    * the turns before the session's oldest message — evicted by context
-      compaction (the live context is a compaction placeholder plus a
-      contiguous recent tail);
-    * the turns after its newest message — written since the last session
-      save (a run in progress, or one killed before it could save).
-
-    Messages are matched by id.  With nothing to align on (no saved session
-    yet, or a legacy session whose ids are minted on load) the log alone is
-    returned, as before.
-    """
-    session_ids = {
-        msg.id
-        for msg in session_msgs
-        if getattr(msg, "id", None) and not _is_scroll_memory_placeholder(msg)
-    }
-    anchors = [
-        index
-        for index, msg in enumerate(log_msgs)
-        if getattr(msg, "id", None) in session_ids
-    ]
-    if not anchors:
-        return list(log_msgs)
-    evicted = log_msgs[: anchors[0]]
-    unsaved = [
-        msg
-        for msg in log_msgs[anchors[-1] + 1 :]
-        if getattr(msg, "id", None) not in session_ids
-    ]
-    return [*evicted, *session_msgs, *unsaved]
+def _workspace_dir(workspace):
+    return getattr(workspace, "workspace_dir", None) or getattr(
+        workspace,
+        "_workspace_dir",
+        None,
+    )
 
 
 def _chat_log_index(workspace_dir, session_id: str, user_id: str = ""):
@@ -1087,54 +1088,6 @@ def _chat_log_index(workspace_dir, session_id: str, user_id: str = ""):
         )
     except Exception:  # pylint: disable=broad-exception-caught
         logger.debug("chat log index failed", exc_info=True)
-        return None
-
-
-def _read_chat_log_messages(
-    workspace_dir,
-    session_id: str,
-    user_id: str = "",
-) -> list[Msg] | None:
-    """Best-effort reader for the append-only JSONL log keyed by
-    (session_id, user_id).
-
-    Returns the logged messages, one per message id and oldest first, or
-    ``None`` when the session has no usable log (the caller then shows the
-    saved session alone).
-
-    Skips HINT-marked entries (transient agentscope nudges).  Does
-    NOT raise — any read error degrades gracefully to ``None``.
-    """
-    if not workspace_dir or not session_id:
-        return None
-    try:
-        from ...agents.chat_log import merge_entries, read_log
-
-        entries = read_log(workspace_dir, session_id, user_id)
-        if not entries:
-            return None
-        msgs: list[Msg] = []
-        # A message's later lines carry only its new blocks, and older logs
-        # hold whole re-written copies; merge_entries folds both into one
-        # message per id at the position of its first line.
-        for entry in merge_entries(entries):
-            data = entry.get("msg") or {}
-            try:
-                if hasattr(Msg, "from_dict"):
-                    msgs.append(Msg.from_dict(data))
-                else:
-                    msg = Msg(
-                        name=data.get("name") or data.get("role") or "system",
-                        content=data.get("content") or [],
-                        role=data.get("role") or "system",
-                    )
-                    if data.get("id"):
-                        msg.id = data["id"]
-                    msgs.append(msg)
-            except Exception:  # pylint: disable=broad-exception-caught
-                continue
-        return msgs or None
-    except Exception:  # pylint: disable=broad-exception-caught
         return None
 
 

@@ -251,7 +251,7 @@ class ChatHistory(BaseModel):
         default="idle",
         description="Conversation status: idle or running",
     )
-    # Set only on a paged read (``limit``, ``before`` or ``since``).
+    # Set only on a paged read (``limit`` or ``before``).
     has_more: Optional[bool] = Field(
         default=None,
         description="Older messages exist before this page",
@@ -260,15 +260,22 @@ class ChatHistory(BaseModel):
         default=None,
         description=(
             "Id of this page's oldest message, to pass as ``before`` "
-            "(next older page) or ``since`` (from here to the newest)"
+            "for the next older page"
         ),
     )
     cursor_found: Optional[bool] = Field(
         default=None,
         description=(
-            "False when the ``before`` or ``since`` message is not in the "
-            "history: for ``since`` the newest page was returned instead, "
-            "for ``before`` the page is empty"
+            "False when the ``before`` message is not in the history; the "
+            "page is then empty, which does not mean the beginning was "
+            "reached"
+        ),
+    )
+    known_client_message_ids: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Set when ``client_message_ids`` was asked: those of them "
+            "found anywhere in the history, not only in this page"
         ),
     )
 

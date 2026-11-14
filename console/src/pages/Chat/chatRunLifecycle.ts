@@ -1,7 +1,7 @@
 import { request } from "../../api/request";
 import { useMessageQueueStore } from "../../stores/messageQueueStore";
-import type { ChatHistory } from "../../api/types/chat";
-import { HISTORY_PAGE_LIMIT } from "./sessionApi/historyPager";
+import type { ChatStatusResponse } from "../../api/modules/chat";
+import { receivedUserMessages } from "./sessionApi/historyPaging";
 import type { IAgentScopeRuntimeWebUIRunHandle } from "@agentscope-ai/chat";
 
 /** A disconnected SDK Run intentionally remains non-terminal. Queue locks
@@ -68,16 +68,30 @@ export async function waitForChatIdle(
 ): Promise<boolean> {
   while (!signal.aborted) {
     try {
-      // Only the status and the newest user messages are needed; the
-      // whole history of a long chat takes many seconds to read.
-      const chat = await request<ChatHistory>(
-        `/chats/${encodeURIComponent(chatId)}?limit=${HISTORY_PAGE_LIMIT}`,
+      // The status, and which queued messages the history already holds,
+      // are all that is needed: reading the chat's messages for it took
+      // many seconds on a long chat, once a second. Asking about ids (even
+      // none) also keeps a deleted chat an error instead of "idle".
+      const queued = useMessageQueueStore
+        .getState()
+        .getQueue(queueKey)
+        .flatMap((item) =>
+          item.clientMessageId ? [item.clientMessageId] : [],
+        );
+      const chat = await request<ChatStatusResponse>(
+        `/chats/${encodeURIComponent(
+          chatId,
+        )}/status?client_message_ids=${encodeURIComponent(queued.join(","))}`,
         { headers: { "X-Agent-Id": agentId }, signal },
       );
       if (signal.aborted) return false;
       useMessageQueueStore
         .getState()
-        .reconcileHistory(queueKey, agentId, chat.messages || []);
+        .reconcileHistory(
+          queueKey,
+          agentId,
+          receivedUserMessages(chat.known_client_message_ids),
+        );
       if (chat.status === "idle") return true;
       if (chat.status !== "running") {
         throw new Error("Unable to confirm chat status");

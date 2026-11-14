@@ -6,19 +6,22 @@ from unittest.mock import AsyncMock
 
 import pytest
 from agentscope.message import Msg, TextBlock
+from fastapi import HTTPException
 
 from qwenpaw.agents import chat_log
 from qwenpaw.agents.chat_log_index import get_chat_log_index
 from qwenpaw.app.chats import history_page
-from qwenpaw.app.chats.api import (
-    _merge_chat_log_with_session,
-    _read_chat_log_messages,
-    get_chat,
+from qwenpaw.app.chats.api import get_chat, get_chat_status
+from qwenpaw.app.chats.history_page import (
+    build_history_page,
+    known_client_message_ids,
+    read_whole_history,
 )
-from qwenpaw.app.chats.history_page import build_history_page
 from qwenpaw.app.chats.models import ChatSpec
 from qwenpaw.app.chats.utils import agentscope_msg_to_message
+from qwenpaw.app.chats.utils import _is_scroll_memory_placeholder
 from qwenpaw.constant import (
+    QWENPAW_CLIENT_MESSAGE_ID_KEY,
     QWENPAW_MESSAGE_TAG_KEY,
     SCROLL_MEMORY_MESSAGE_TAG,
 )
@@ -87,6 +90,27 @@ def _ids(msgs):
     return [msg.id for msg in msgs]
 
 
+def _reference_history(workspace, session):
+    """The history as the endpoint built it before paging: parse the whole
+    log, then splice the session context in by message id."""
+    log = [
+        Msg.from_dict(entry["msg"])
+        for entry in chat_log.merge_entries(
+            chat_log.read_log(str(workspace), "s"),
+        )
+    ]
+    session_ids = {
+        msg.id for msg in session if not _is_scroll_memory_placeholder(msg)
+    }
+    anchors = [i for i, msg in enumerate(log) if msg.id in session_ids]
+    if not anchors:
+        return log
+    unsaved = [
+        msg for msg in log[anchors[-1] + 1 :] if msg.id not in session_ids
+    ]
+    return [*log[: anchors[0]], *session, *unsaved]
+
+
 def test_pages_join_into_the_whole_log(tmp_path):
     msgs = _turns(25, replies=2)
     _log(tmp_path, msgs)
@@ -121,10 +145,9 @@ def test_pages_match_the_full_merge_with_a_session(tmp_path, seed):
         *msgs[first : last + 1],
         _msg("only-in-session", "assistant", "x"),
     ]
-    full = _merge_chat_log_with_session(
-        _read_chat_log_messages(str(tmp_path), "s"),
-        session,
-    )
+    full = _reference_history(tmp_path, session)
+    whole = read_whole_history(_index(tmp_path), session)
+    assert _ids(whole) == _ids(full)
 
     pages = _walk(_index(tmp_path), session, limit=rng.randint(1, 9))
 
@@ -155,37 +178,9 @@ def test_a_reply_resumed_after_a_user_message_stays_on_one_page(tmp_path):
     assert _ids(older.msgs) == ["u2", "r2.0"]
 
 
-def test_since_returns_everything_from_the_cursor(tmp_path):
-    msgs = _turns(10)
-    _log(tmp_path, msgs)
-    index = _index(tmp_path)
-    tail = build_history_page(index, [], limit=4)
-    _log(tmp_path, _turns(12)[20:])
-    index.refresh()
-
-    page = build_history_page(index, [], limit=4, since=tail.oldest_cursor)
-
-    assert page.cursor_found is True
-    assert _ids(page.msgs) == _ids(tail.msgs) + ["u10", "r10.0", "u11", "r11.0"]
-
-
-def test_since_too_far_back_gets_the_newest_page_instead(tmp_path, monkeypatch):
-    _log(tmp_path, _turns(10))
-    monkeypatch.setattr(history_page, "SINCE_MAX_MESSAGES", 6)
-
-    page = build_history_page(_index(tmp_path), [], limit=4, since="u5")
-
-    assert page.cursor_found is False
-    assert _ids(page.msgs) == ["u8", "r8.0", "u9", "r9.0"]
-
-
 def test_unknown_cursors(tmp_path):
     _log(tmp_path, _turns(10))
     index = _index(tmp_path)
-
-    gone = build_history_page(index, [], limit=4, since="gone")
-    assert gone.cursor_found is False
-    assert _ids(gone.msgs) == ["u8", "r8.0", "u9", "r9.0"]
 
     # Not the same as the beginning of the history, where the cursor exists.
     nothing = build_history_page(index, [], limit=4, before="gone")
@@ -237,7 +232,13 @@ def test_a_very_long_turn_is_one_page_starting_at_its_user_message(tmp_path):
     index = _index(tmp_path)
     reads = []
     original = index.read
-    index.read = lambda keys: (reads.append(list(keys)), original(keys))[1]
+
+    def counting_read(keys):
+        keys = list(keys)
+        reads.append(keys)
+        return original(keys)
+
+    index.read = counting_read
 
     page = build_history_page(index, [], limit=30)
 
@@ -265,8 +266,8 @@ def test_served_history_drops_tool_call_extras():
         metadata={TOOL_CALL_EXTRAS_METADATA_KEY: {"sig": "x" * 100}, "k": 1},
     )
 
-    served = agentscope_msg_to_message([msg], truncate_oversized_outputs=True)
-    live = agentscope_msg_to_message([msg])
+    served = agentscope_msg_to_message([msg], drop_tool_call_extras=True)
+    live = agentscope_msg_to_message([msg], truncate_oversized_outputs=True)
 
     assert served[0].metadata["metadata"] == {"k": 1}
     assert TOOL_CALL_EXTRAS_METADATA_KEY in live[0].metadata["metadata"]
@@ -302,14 +303,9 @@ async def test_endpoint_serves_pages_and_still_the_whole_history(tmp_path):
     _log(tmp_path, _turns(10))
     args = _endpoint_args(tmp_path)
 
-    whole = await get_chat(limit=None, before=None, since=None, **args)
-    tail = await get_chat(limit=4, before=None, since=None, **args)
-    older = await get_chat(
-        limit=4,
-        before=tail.oldest_cursor,
-        since=None,
-        **args,
-    )
+    whole = await get_chat(limit=None, before=None, **args)
+    tail = await get_chat(limit=4, before=None, **args)
+    older = await get_chat(limit=4, before=tail.oldest_cursor, **args)
 
     assert len(whole.messages) == 20
     assert whole.has_more is None and whole.oldest_cursor is None
@@ -323,11 +319,79 @@ async def test_endpoint_serves_pages_and_still_the_whole_history(tmp_path):
 
 @pytest.mark.asyncio
 async def test_endpoint_page_of_an_empty_chat(tmp_path):
+    page = await get_chat(limit=4, before=None, **_endpoint_args(tmp_path))
+
+    assert page.messages == [] and page.has_more is False
+
+
+def _sent(mid, client_id):
+    return _msg(
+        mid,
+        "user",
+        "sent from the console",
+        metadata={QWENPAW_CLIENT_MESSAGE_ID_KEY: client_id},
+    )
+
+
+def test_known_client_ids_cover_the_whole_history(tmp_path):
+    _log(tmp_path, [_sent("old", "c-old"), *_turns(20)])
+    session = [_sent("unsaved", "c-session")]
+
+    known = known_client_message_ids(
+        _index(tmp_path),
+        session,
+        ["c-old", "c-session", "c-never"],
+    )
+
+    assert known == ["c-old", "c-session"]
+
+
+@pytest.mark.asyncio
+async def test_endpoints_confirm_a_sent_message_older_than_the_page(tmp_path):
+    """The newest page does not hold the message, the history does."""
+    _log(tmp_path, [_sent("old", "c-old"), *_turns(20)])
+    args = _endpoint_args(tmp_path)
+
     page = await get_chat(
         limit=4,
         before=None,
-        since=None,
-        **_endpoint_args(tmp_path),
+        client_message_ids="c-old, c-never",
+        **args,
     )
+    status = await get_chat_status(
+        chat_id="c1",
+        client_message_ids="c-old,c-never",
+        workspace=args["workspace"],
+        mgr=args["mgr"],
+    )
+    plain = await get_chat_status(chat_id="c1", workspace=args["workspace"])
 
-    assert page.messages == [] and page.has_more is False
+    assert "old" not in [m.metadata["original_id"] for m in page.messages]
+    assert page.known_client_message_ids == ["c-old"]
+    assert status.known_client_message_ids == ["c-old"]
+    assert plain.known_client_message_ids is None
+
+
+@pytest.mark.asyncio
+async def test_status_with_ids_needs_the_chat_to_exist(tmp_path):
+    """The console waits for "idle" before sending the next queued message;
+    a deleted chat must stay an error, as it was when it read the chat."""
+    args = _endpoint_args(tmp_path)
+    missing = SimpleNamespace(get_chat=AsyncMock(return_value=None))
+
+    with pytest.raises(HTTPException) as raised:
+        await get_chat_status(
+            chat_id="gone",
+            client_message_ids="",
+            workspace=args["workspace"],
+            mgr=missing,
+        )
+    assert raised.value.status_code == 404
+
+    found = await get_chat_status(
+        chat_id="c1",
+        client_message_ids="",
+        workspace=args["workspace"],
+        mgr=args["mgr"],
+    )
+    assert found.status == "idle" and found.known_client_message_ids == []

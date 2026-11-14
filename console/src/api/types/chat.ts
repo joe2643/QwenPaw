@@ -43,20 +43,20 @@ export interface ChatHistory {
   /** Paged reads only: older messages exist before this page. */
   has_more?: boolean | null;
   /** Paged reads only: id of this page's oldest message. Pass it as
-   *  `before` for the next older page, or as `since` to read from here to
-   *  the newest message again. */
+   *  `before` for the next older page. */
   oldest_cursor?: string | null;
-  /** False when the `before` or `since` message is not in the history:
-   *  for `since` the newest page was returned instead, for `before` the
-   *  page is empty. */
+  /** False when the `before` message is not in the history. The page is
+   *  then empty, which does not mean the beginning was reached. */
   cursor_found?: boolean | null;
+  /** Set when `client_message_ids` was asked: those found anywhere in the
+   *  history, not only in this page. */
+  known_client_message_ids?: string[] | null;
 }
 
-/** Which part of a chat's history to read; none of them reads it all. */
+/** Which part of a chat's history to read; neither reads it all. */
 export interface ChatHistoryPageParams {
   limit?: number;
   before?: string;
-  since?: string;
 }
 
 export interface ChatResolution {

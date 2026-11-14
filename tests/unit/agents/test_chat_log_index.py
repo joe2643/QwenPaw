@@ -7,6 +7,7 @@ from agentscope.message import Msg, TextBlock
 
 from qwenpaw.agents import chat_log
 from qwenpaw.agents.chat_log_index import ChatLogIndex, get_chat_log_index
+from qwenpaw.constant import QWENPAW_CLIENT_MESSAGE_ID_KEY
 
 
 def _text(text):
@@ -81,7 +82,7 @@ def test_index_reads_only_what_was_appended(tmp_path):
     index.refresh()
 
     assert seen == [scanned]
-    assert index.keys() == ["u1", "r1"]
+    assert index.view().keys() == ["u1", "r1"]
 
 
 def test_index_starts_over_when_the_file_is_replaced(tmp_path):
@@ -140,8 +141,7 @@ def test_index_waits_for_a_line_still_being_written(tmp_path):
 
     with _path(tmp_path).open("a", encoding="utf-8") as f:
         f.write(line[20:] + "\n")
-    index.refresh()
-    assert index.keys() == ["u1", "r1"]
+    assert get_chat_log_index(_path(tmp_path)).keys() == ["u1", "r1"]
 
 
 def test_index_skips_hints_and_keeps_messages_without_id_apart(tmp_path):
@@ -165,3 +165,31 @@ def test_no_index_without_messages(tmp_path):
     _path(tmp_path).parent.mkdir(parents=True)
     _path(tmp_path).write_text("", encoding="utf-8")
     assert get_chat_log_index(_path(tmp_path)) is None
+
+
+def test_a_view_is_not_disturbed_by_a_later_rewrite(tmp_path):
+    """A request holds its view while another request's refresh finds the
+    file rewritten and starts the index over."""
+    _append(tmp_path, _msg("u1", "user", "hi"), _msg("r1", "assistant", "a"))
+    view = get_chat_log_index(_path(tmp_path))
+
+    with _path(tmp_path).open("r+", encoding="utf-8") as f:
+        f.truncate(0)
+    _append(tmp_path, _msg("n1", "user", "new"))
+    assert get_chat_log_index(_path(tmp_path)).keys() == ["n1"]
+
+    assert view.keys() == ["u1", "r1"]
+    assert view.size("r1") > 0 and view.is_user("u1")
+    # Its messages are gone from the file; reading them fails softly.
+    assert "r1" not in view.read(["r1"])
+
+
+def test_index_knows_the_client_ids_of_user_messages(tmp_path):
+    sent = _msg("u1", "user", "hi")
+    sent["metadata"] = {QWENPAW_CLIENT_MESSAGE_ID_KEY: "client-1"}
+    _append(tmp_path, sent, _msg("r1", "assistant", "a"))
+
+    view = get_chat_log_index(_path(tmp_path))
+
+    assert view.has_client_message("client-1")
+    assert not view.has_client_message("client-2")

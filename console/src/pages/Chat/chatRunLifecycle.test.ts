@@ -197,7 +197,10 @@ describe("background queue transport handoff", () => {
         },
       },
     });
-    vi.mocked(request).mockResolvedValue({ status: "idle", messages: [] });
+    vi.mocked(request).mockResolvedValue({
+      status: "idle",
+      known_client_message_ids: [],
+    });
     useMessageQueueStore.getState().enqueue(key, {
       text: "first",
       agentId: "agent-a",
@@ -397,12 +400,7 @@ describe("persisted sending recovery", () => {
     useMessageQueueStore.getState().loadFromStorage(key);
     vi.mocked(request).mockResolvedValue({
       status: "idle",
-      messages: [
-        {
-          role: "user",
-          metadata: { qwenpaw_client_message_id: head.clientMessageId },
-        },
-      ],
+      known_client_message_ids: [head.clientMessageId],
     });
     await recoverSendingQueueHead(
       key,
@@ -417,14 +415,20 @@ describe("persisted sending recovery", () => {
         .getQueue(key)
         .map((item) => [item.text, item.status]),
     ).toEqual([["second", "pending"]]);
-    expect(request).toHaveBeenCalledWith(
-      "/chats/chat-a?limit=30",
-      expect.objectContaining({ headers: { "X-Agent-Id": "agent-a" } }),
+    // The history is asked about the queued ids, not read.
+    const [path, options] = vi.mocked(request).mock.calls[0];
+    expect(path).toMatch(/^\/chats\/chat-a\/status\?client_message_ids=/);
+    expect(decodeURIComponent(String(path))).toContain(
+      String(head.clientMessageId),
     );
+    expect(options).toMatchObject({ headers: { "X-Agent-Id": "agent-a" } });
   });
   it("makes an unknown receipt explicitly retryable instead of silently resending", async () => {
     sendingHead();
-    vi.mocked(request).mockResolvedValue({ status: "idle", messages: [] });
+    vi.mocked(request).mockResolvedValue({
+      status: "idle",
+      known_client_message_ids: [],
+    });
     await recoverSendingQueueHead(
       key,
       new AbortController().signal,
@@ -444,7 +448,7 @@ describe("persisted sending recovery", () => {
     const controller = new AbortController();
     vi.mocked(request).mockImplementation(async () => {
       controller.abort();
-      return { status: "idle", messages: [] };
+      return { status: "idle", known_client_message_ids: [] };
     });
     await recoverSendingQueueHead(
       key,

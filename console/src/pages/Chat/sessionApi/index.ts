@@ -20,7 +20,12 @@ import { useTurnUsageStore } from "../turnUsageStore";
 import { extractClientMessageId } from "../../../utils/clientMessageId";
 import { useMessageQueueStore } from "../../../stores/messageQueueStore";
 import { syncSessionsGlobal } from "../../../stores/sessionListStore";
-import { HistoryPager } from "./historyPager";
+import {
+  HISTORY_PAGE_LIMIT,
+  receivedUserMessages,
+  stampHistoryCursor,
+  type OlderHistoryPage,
+} from "./historyPaging";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -661,45 +666,57 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
 
   // ---------------------------------------------------------------------------
   // Paged history: a chat opens with its newest page; older pages load as
-  // the user scrolls up (see useOlderHistory).
+  // the user scrolls up (see useOlderHistory). The list's first card says
+  // where its history continues (see historyPaging), so there is no paging
+  // state here to keep in step with what is on screen.
   // ---------------------------------------------------------------------------
 
-  private historyPager = new HistoryPager((chatId, params, signal) =>
-    api.getChat(chatId, { signal, include_app_owned: false, ...params }),
-  );
-
-  /** Whether older history can still be loaded for this session. */
-  hasOlderMessages(sessionId: string): boolean {
-    return this.historyPager.hasOlder(
-      this.getRealIdForSession(sessionId) || sessionId,
-    );
-  }
-
   /**
-   * Load the page of history just older than what this session shows, as
-   * cards to put in front of its message list. Returns null when there is
-   * nothing older, or the result no longer belongs to the active agent.
+   * Load the page of history just older than `before`, the cursor of the
+   * list shown for this session. Returns null when the result no longer
+   * belongs to the active agent.
    */
   async loadOlderMessages(
     sessionId: string,
+    before: string,
     signal?: AbortSignal,
-  ): Promise<{
-    messages: IAgentScopeRuntimeWebUIMessage[];
-    hasMore: boolean;
-  } | null> {
+  ): Promise<OlderHistoryPage | null> {
     const owner = this.getActiveOwner();
     const backendId = this.getRealIdForSession(sessionId) || sessionId;
-    const page = await this.historyPager.loadOlder(backendId, signal);
-    if (!page || signal?.aborted || !this.isActiveOwner(owner)) return null;
-    // Cached copies of this session were built without the new page.
-    for (const id of new Set([sessionId, backendId])) {
-      this.sessionResultCache.delete(id);
-      this.invalidateConvertedCache(id);
-    }
+    const history = await api.getChat(backendId, {
+      signal,
+      include_app_owned: false,
+      limit: HISTORY_PAGE_LIMIT,
+      before,
+    });
+    if (signal?.aborted || !this.isActiveOwner(owner)) return null;
+    // An unknown cursor gives an empty page too, but the history above it
+    // is unreachable rather than finished; either way nothing more loads.
+    const cursor =
+      history.cursor_found === false ? null : history.oldest_cursor ?? null;
     return {
-      messages: convertMessages(page.messages),
-      hasMore: page.hasMore,
+      messages: convertMessages(history.messages || []),
+      cursor,
+      hasMore: !!history.has_more && !!cursor,
     };
+  }
+
+  /** Client ids of messages this browser sent to the chat and has not seen
+   *  confirmed: the pending user message and queued items. The history
+   *  request asks the backend about them, since the newest page alone
+   *  cannot tell whether an older one arrived. */
+  private unconfirmedClientMessageIds(
+    sessionIds: readonly (string | null | undefined)[],
+  ): string[] {
+    const ids = new Set<string>();
+    for (const sessionId of normalizePendingUserMessageIds(sessionIds)) {
+      const pending = loadPendingUserMessage(sessionId)?.clientMessageId;
+      if (pending) ids.add(pending);
+      for (const item of useMessageQueueStore.getState().getQueue(sessionId)) {
+        if (item.clientMessageId) ids.add(item.clientMessageId);
+      }
+    }
+    return [...ids];
   }
 
   /**
@@ -901,7 +918,6 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     this.sessionRequests.clear();
     this.sessionResultCache.clear();
     this.convertedSessionCache.clear();
-    this.historyPager.reset();
     // Reset the session list and its comparison state as well: the next
     // agent's chats can share a session_id (channel:user_id) with the old
     // list, and merging against leftover entries would transfer the previous
@@ -1018,7 +1034,6 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     this.sessionRequests.clear();
     this.sessionResultCache.clear();
     this.convertedSessionCache.clear();
-    this.historyPager.reset();
     this.sessionList = [];
     this._prevReturnedList = null;
     this.lastSelectedIds.clear();
@@ -1160,6 +1175,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     messages: IAgentScopeRuntimeWebUIMessage[],
     generating: boolean,
     sessionIds: readonly (string | null | undefined)[],
+    confirmedClientMessageIds?: readonly string[] | null,
   ): boolean {
     const pendingIds = normalizePendingUserMessageIds(sessionIds);
     let cached: PendingUserMsg | null = null;
@@ -1200,13 +1216,17 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     // anywhere in history. This also prevents an already-persisted turn from
     // being appended again while the backend still reports "running".
     if (cached.clientMessageId) {
-      const persistenceConfirmed = messages.some((message) => {
-        if (message.role !== ROLE_USER) return false;
-        const input = message?.cards?.[0]?.data?.input?.[0];
-        return (
-          extractClientMessageId(input?.metadata) === cached.clientMessageId
-        );
-      });
+      // The fetched history is only its newest page; the backend confirms
+      // an id older than that separately.
+      const persistenceConfirmed =
+        !!confirmedClientMessageIds?.includes(cached.clientMessageId) ||
+        messages.some((message) => {
+          if (message.role !== ROLE_USER) return false;
+          const input = message?.cards?.[0]?.data?.input?.[0];
+          return (
+            extractClientMessageId(input?.metadata) === cached.clientMessageId
+          );
+        });
       if (persistenceConfirmed) {
         pendingIds.forEach(clearPendingUserMessage);
         return false;
@@ -1711,7 +1731,14 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
       }
     }
 
-    const chatHistory = await this.historyPager.load(backendId, signal);
+    const sessionIds = [backendId, displayId, listEntry?.id, listEntry?.realId];
+    const unconfirmed = this.unconfirmedClientMessageIds(sessionIds);
+    const chatHistory = await api.getChat(backendId, {
+      signal,
+      include_app_owned: false,
+      limit: HISTORY_PAGE_LIMIT,
+      ...(unconfirmed.length ? { client_message_ids: unconfirmed } : {}),
+    });
     if (
       signal?.aborted ||
       (this.isActiveOwner(owner) &&
@@ -1723,17 +1750,24 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
       for (const id of new Set([displayId, backendId])) {
         useMessageQueueStore
           .getState()
-          .reconcileHistory(id, owner.agentId, chatHistory.messages || []);
+          .reconcileHistory(id, owner.agentId, [
+            ...(chatHistory.messages || []),
+            ...receivedUserMessages(chatHistory.known_client_message_ids),
+          ]);
       }
     }
     const generating = isGenerating(chatHistory);
-    const messages = convertMessages(chatHistory.messages || []);
-    const patchedPending = this.patchLastUserMessage(messages, generating, [
-      backendId,
-      displayId,
-      listEntry?.id,
-      listEntry?.realId,
-    ]);
+    const messages = stampHistoryCursor(
+      convertMessages(chatHistory.messages || []),
+      chatHistory.oldest_cursor,
+      chatHistory.has_more,
+    );
+    const patchedPending = this.patchLastUserMessage(
+      messages,
+      generating,
+      sessionIds,
+      chatHistory.known_client_message_ids,
+    );
 
     const session: ExtendedSession = {
       id: displayId,
@@ -1998,7 +2032,6 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     // Invalidate LRU cache for the deleted session
     if (deleteId) this.invalidateConvertedCache(deleteId);
     if (existing?.realId) this.invalidateConvertedCache(existing.realId);
-    if (deleteId) this.historyPager.reset(deleteId);
 
     // Use the canonical id from the list entry (existing?.id = localId even when
     // the caller passed a UUID), so the filter always removes the right entry.

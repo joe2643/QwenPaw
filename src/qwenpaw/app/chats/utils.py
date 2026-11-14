@@ -671,6 +671,7 @@ def _original_user_message(msg: Msg, metadata: dict) -> Message | None:
 def agentscope_msg_to_message(
     messages: Union[Msg, List[Msg]],
     truncate_oversized_outputs: bool = False,
+    drop_tool_call_extras: bool = False,
 ) -> List[Message]:
     """
     Convert AgentScope Msg(s) into one or more runtime Message objects.
@@ -683,6 +684,11 @@ def agentscope_msg_to_message(
             to transfer within the console's fixed 30 s request timeout
             on slow links. Defaults to False to keep all other callers
             byte-for-byte unchanged.
+        drop_tool_call_extras: When True, leave the tool-call extras
+            (provider signatures kept for the model) out of the message
+            metadata. Served chat history sets it: nothing reads them
+            there, and every display message cut from one Msg repeats
+            them, which made up 97% of a response.
 
     Returns:
         List[Message]: One or more constructed runtime Message objects.
@@ -729,13 +735,9 @@ def agentscope_msg_to_message(
         if finished_value:
             finished_value = _normalize_msg_timestamp(finished_value, user_tz)
 
-        # Every display message cut from this Msg carries a copy of the
-        # metadata.  The tool-call extras (provider signatures kept for the
-        # model) are large and nothing reads them from served history,
-        # where repeating them per block made up 97% of a response.
         hidden_metadata = (
             (QWENPAW_USER_CONTENT_KEY, TOOL_CALL_EXTRAS_METADATA_KEY)
-            if truncate_oversized_outputs
+            if drop_tool_call_extras
             else (QWENPAW_USER_CONTENT_KEY,)
         )
         metadata = {

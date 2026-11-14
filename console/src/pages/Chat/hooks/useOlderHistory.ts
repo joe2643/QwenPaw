@@ -1,9 +1,10 @@
 import { useEffect, type RefObject } from "react";
-import type {
-  IAgentScopeRuntimeWebUIMessage,
-  IAgentScopeRuntimeWebUIRef,
-} from "@agentscope-ai/chat";
+import type { IAgentScopeRuntimeWebUIRef } from "@agentscope-ai/chat";
 import sessionApi from "../sessionApi";
+import {
+  prependOlderHistory,
+  readHistoryCursor,
+} from "../sessionApi/historyPaging";
 import { REVERSE_MESSAGE_SCROLL_SELECTOR } from "../messageScroll";
 
 /** A direct child of the list while the SDK still has loaded messages it
@@ -48,7 +49,9 @@ export function shouldLoadOlder(root: ParentNode): boolean {
   const scroller = root.querySelector<HTMLElement>(
     REVERSE_MESSAGE_SCROLL_SELECTOR,
   );
-  if (!scroller) return false;
+  // A list that is hidden or not laid out yet has no height, and would
+  // otherwise always count as being at its top.
+  if (!scroller || scroller.clientHeight === 0) return false;
   // The SDK shows what is already loaded first.
   if (scroller.querySelector(SDK_LOAD_MORE_SELECTOR)) return false;
   return isNearTop(
@@ -65,6 +68,10 @@ export function shouldLoadOlder(root: ParentNode): boolean {
  * the SDK has shown everything loaded so far, the next older page is fetched
  * and put in front of the list. The list is laid out bottom-up, so the
  * messages on screen stay where they are.
+ *
+ * Where the history continues is read from the list itself (its first card
+ * carries the cursor), and a page is only applied to the list it was loaded
+ * for.
  */
 export function useOlderHistory(
   chatRef: RefObject<IAgentScopeRuntimeWebUIRef | null>,
@@ -82,22 +89,22 @@ export function useOlderHistory(
       if (Date.now() < retryAfter) return;
       loading = true;
       try {
-        if (!sessionApi.hasOlderMessages(sessionId)) return;
+        const messages = chatRef.current?.messages;
+        const cursor = readHistoryCursor(
+          messages?.getSessionMessages?.(sessionId),
+        );
+        if (!messages || !cursor?.hasMore) return;
         const root = rootRef.current;
         if (!root || !shouldLoadOlder(root)) return;
         const page = await sessionApi.loadOlderMessages(
           sessionId,
+          cursor.before,
           controller.signal,
         );
         if (!page || controller.signal.aborted) return;
-        const older = page.messages.map(
-          (message) =>
-            ({ ...message, history: true }) as IAgentScopeRuntimeWebUIMessage,
+        messages.setSessionMessages(sessionId, (previous) =>
+          prependOlderHistory(previous, page, cursor.before),
         );
-        chatRef.current?.messages.setSessionMessages(sessionId, (previous) => [
-          ...older,
-          ...previous,
-        ]);
       } catch (error) {
         if (!controller.signal.aborted) {
           console.warn("Failed to load older chat history:", error);

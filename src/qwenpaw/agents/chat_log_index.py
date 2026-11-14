@@ -21,6 +21,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from ..constant import QWENPAW_CLIENT_MESSAGE_ID_KEY
 from .chat_log import _is_hint, merge_entries
 
 try:  # orjson parses a 300 MB log in a quarter of the time
@@ -77,6 +78,8 @@ class ChatLogIndex:
         self._line_offset = array("q")
         self._line_length = array("q")
         self._line_next = array("q")
+        # Ids the console gave the user messages it sent.
+        self._client_ids: set[str] = set()
 
     def refresh(self) -> None:
         """Index what was appended since the last scan."""
@@ -159,7 +162,40 @@ class ChatLogIndex:
         # Later lines of a message may carry only its new blocks.
         if "role" in data:
             self._user[slot] = data["role"] == "user"
+        metadata = data.get("metadata")
+        if isinstance(metadata, dict):
+            client_id = metadata.get(QWENPAW_CLIENT_MESSAGE_ID_KEY)
+            if isinstance(client_id, str) and client_id:
+                self._client_ids.add(client_id)
         return True
+
+    def view(self) -> "ChatLogView":
+        """What the index holds now, safe to read while it is refreshed."""
+        with self._lock:
+            return ChatLogView(self)
+
+
+class ChatLogView:
+    """The index as it was at one moment.
+
+    A refresh only appends to the index's arrays, or replaces them all
+    when the file was rewritten, so a view keeps a fixed list of messages
+    and its own references: it never mixes the old file's messages with
+    the new file's positions.
+    """
+
+    def __init__(self, index: ChatLogIndex) -> None:
+        # pylint: disable=protected-access
+        self.path = index.path
+        self._keys = list(index._keys)
+        self._slot = index._slot
+        self._sizes = index._sizes
+        self._user = index._user
+        self._first_line = index._first_line
+        self._line_offset = index._line_offset
+        self._line_length = index._line_length
+        self._line_next = index._line_next
+        self._client_ids = index._client_ids
 
     def __len__(self) -> int:
         return len(self._keys)
@@ -168,9 +204,8 @@ class ChatLogIndex:
         return isinstance(key, str) and key in self._slot
 
     def keys(self) -> list[str]:
-        """Message keys, oldest first (a copy)."""
-        with self._lock:
-            return list(self._keys)
+        """Message keys, oldest first."""
+        return self._keys
 
     def size(self, key: Any) -> int:
         """Bytes the message's lines take in the log (0 when unknown)."""
@@ -182,6 +217,10 @@ class ChatLogIndex:
         slot = self._slot.get(key) if isinstance(key, str) else None
         return slot is not None and bool(self._user[slot])
 
+    def has_client_message(self, client_id: str) -> bool:
+        """Whether a message the console sent under this id was logged."""
+        return client_id in self._client_ids
+
     def read(self, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Merged message dicts for the given keys.
 
@@ -190,19 +229,18 @@ class ChatLogIndex:
         whole log: lines only ever merge into the message with their id.
         """
         reads: list[tuple[int, int, str]] = []
-        with self._lock:
-            for key in dict.fromkeys(keys):
-                slot = self._slot.get(key)
-                line_no = -1 if slot is None else self._first_line[slot]
-                while line_no >= 0:
-                    reads.append(
-                        (
-                            self._line_offset[line_no],
-                            self._line_length[line_no],
-                            key,
-                        ),
-                    )
-                    line_no = self._line_next[line_no]
+        for key in dict.fromkeys(keys):
+            slot = self._slot.get(key)
+            line_no = -1 if slot is None else self._first_line[slot]
+            while line_no >= 0:
+                reads.append(
+                    (
+                        self._line_offset[line_no],
+                        self._line_length[line_no],
+                        key,
+                    ),
+                )
+                line_no = self._line_next[line_no]
         if not reads:
             return {}
         reads.sort()
@@ -236,9 +274,9 @@ _indexes: "OrderedDict[str, ChatLogIndex]" = OrderedDict()
 _indexes_lock = threading.Lock()
 
 
-def get_chat_log_index(path: str | Path) -> Optional[ChatLogIndex]:
-    """Up-to-date index of the log at ``path``, or None when it has no
-    messages (missing, empty or unreadable file).
+def get_chat_log_index(path: str | Path) -> Optional[ChatLogView]:
+    """A view of the up-to-date index of the log at ``path``, or None when
+    it has no messages (missing, empty or unreadable file).
 
     Scans the file, so call it off the event loop.
     """
@@ -256,4 +294,5 @@ def get_chat_log_index(path: str | Path) -> Optional[ChatLogIndex]:
         while len(_indexes) > _MAX_CACHED_INDEXES:
             _indexes.popitem(last=False)
     index.refresh()
-    return index if len(index) else None
+    view = index.view()
+    return view if len(view) else None

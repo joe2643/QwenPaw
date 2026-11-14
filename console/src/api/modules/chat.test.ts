@@ -207,10 +207,28 @@ describe("chatApi CRUD", () => {
       "/chats/chat-1?limit=30&before=m+1",
       expect.objectContaining({ signal: undefined }),
     );
-    await chatApi.getChat("chat-1", { since: "m2" });
+    await chatApi.getChat("chat-1", { client_message_ids: ["a", "b"] });
     expect(request).toHaveBeenLastCalledWith(
-      "/chats/chat-1?since=m2",
+      "/chats/chat-1?client_message_ids=a%2Cb",
       expect.objectContaining({ signal: undefined }),
+    );
+  });
+
+  it("getChatStatus can ask which sent messages the history holds", async () => {
+    await chatApi.getChatStatus("chat-1", { clientMessageIds: ["a", "b"] });
+    expect(request).toHaveBeenLastCalledWith(
+      "/chats/chat-1/status?client_message_ids=a%2Cb",
+      expect.anything(),
+    );
+    await chatApi.getChatStatus("chat-1", { clientMessageIds: [] });
+    expect(request).toHaveBeenLastCalledWith(
+      "/chats/chat-1/status?client_message_ids=",
+      expect.anything(),
+    );
+    await chatApi.getChatStatus("chat-1");
+    expect(request).toHaveBeenLastCalledWith(
+      "/chats/chat-1/status",
+      expect.anything(),
     );
   });
 

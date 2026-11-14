@@ -531,7 +531,8 @@ def test_a_copy_of_a_later_part_keeps_that_part(tmp_path):
 
 
 def test_ui_history_reads_merged_messages(tmp_path):
-    from qwenpaw.app.chats.api import _read_chat_log_messages
+    from qwenpaw.agents.chat_log_index import get_chat_log_index
+    from qwenpaw.app.chats.history_page import read_whole_history
 
     reply = _reply("r1", _text("a"))
     agent = _Agent(tmp_path, [_user("hi"), reply])
@@ -539,5 +540,8 @@ def test_ui_history_reads_merged_messages(tmp_path):
     reply.content.append(_text("b"))
     agent._flush_context_to_log()
 
-    messages = _read_chat_log_messages(str(tmp_path), "s")
+    messages = read_whole_history(
+        get_chat_log_index(chat_log.chat_log_path(str(tmp_path), "s")),
+        [],
+    )
     assert len(messages) == 2

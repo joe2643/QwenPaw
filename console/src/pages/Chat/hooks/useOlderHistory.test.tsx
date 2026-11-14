@@ -4,13 +4,11 @@ import type { IAgentScopeRuntimeWebUIRef } from "@agentscope-ai/chat";
 
 vi.mock("@agentscope-ai/chat", () => ({}));
 vi.mock("../sessionApi", () => ({
-  default: {
-    hasOlderMessages: vi.fn(),
-    loadOlderMessages: vi.fn(),
-  },
+  default: { loadOlderMessages: vi.fn() },
 }));
 
 import sessionApi from "../sessionApi";
+import { stampHistoryCursor } from "../sessionApi/historyPaging";
 import {
   distanceToTop,
   isNearTop,
@@ -18,14 +16,18 @@ import {
   useOlderHistory,
 } from "./useOlderHistory";
 
-function mountList(options: { sdkHasMore: boolean; scrollTop: number }) {
+function mountList(options: {
+  sdkHasMore: boolean;
+  scrollTop: number;
+  clientHeight?: number;
+}) {
   const root = document.createElement("div");
   const scroller = document.createElement("div");
   scroller.className =
     "x-chat-anywhere-message-list-bubble-scroll x-bubble-list-order-desc";
   Object.defineProperties(scroller, {
     scrollHeight: { value: 5000 },
-    clientHeight: { value: 800 },
+    clientHeight: { value: options.clientHeight ?? 800 },
     scrollTop: { value: options.scrollTop, writable: true },
   });
   if (options.sdkHasMore) {
@@ -76,6 +78,15 @@ describe("shouldLoadOlder", () => {
   it("does nothing before the list is mounted", () => {
     expect(shouldLoadOlder(document.createElement("div"))).toBe(false);
   });
+
+  it("does nothing while the list is hidden", () => {
+    const { root } = mountList({
+      sdkHasMore: false,
+      scrollTop: 0,
+      clientHeight: 0,
+    });
+    expect(shouldLoadOlder(root)).toBe(false);
+  });
 });
 
 describe("useOlderHistory", () => {
@@ -88,17 +99,34 @@ describe("useOlderHistory", () => {
     document.body.innerHTML = "";
   });
 
-  it("puts the older page in front of the session's messages", async () => {
-    const { root, scroller } = mountList({ sdkHasMore: false, scrollTop: 0 });
-    const setSessionMessages = vi.fn();
+  /** A stand-in for the SDK's message store of one session. */
+  function chatWith(list: unknown[]) {
+    const store = { list };
+    const setSessionMessages = vi.fn(
+      (_id: string, update: (previous: unknown[]) => unknown[]) => {
+        store.list = update(store.list);
+      },
+    );
     const chatRef = {
       current: {
-        messages: { setSessionMessages },
+        messages: {
+          getSessionMessages: () => store.list,
+          setSessionMessages,
+        },
       } as unknown as IAgentScopeRuntimeWebUIRef,
     };
-    vi.mocked(sessionApi.hasOlderMessages).mockReturnValue(true);
+    return { chatRef, store, setSessionMessages };
+  }
+
+  const shown = () =>
+    stampHistoryCursor([{ id: "shown" }] as never, "cursor-shown", true);
+
+  it("puts the older page in front of the session's messages", async () => {
+    const { root, scroller } = mountList({ sdkHasMore: false, scrollTop: 0 });
+    const { chatRef, store } = chatWith(shown());
     vi.mocked(sessionApi.loadOlderMessages).mockResolvedValue({
       messages: [{ id: "old" }] as never,
+      cursor: "cursor-old",
       hasMore: false,
     });
 
@@ -119,21 +147,57 @@ describe("useOlderHistory", () => {
 
     expect(sessionApi.loadOlderMessages).toHaveBeenCalledWith(
       "chat-1",
+      "cursor-shown",
       expect.any(AbortSignal),
     );
-    expect(setSessionMessages).toHaveBeenCalledTimes(1);
-    const [sessionId, update] = setSessionMessages.mock.calls[0];
-    expect(sessionId).toBe("chat-1");
-    expect(update([{ id: "shown" }])).toEqual([
-      { id: "old", history: true },
-      { id: "shown" },
+    expect(store.list.map((card) => (card as { id: string }).id)).toEqual([
+      "old",
+      "shown",
     ]);
+    // The beginning was reached: nothing more is asked.
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(sessionApi.loadOlderMessages).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for nothing when the list has no history above it", async () => {
+    const { root } = mountList({ sdkHasMore: false, scrollTop: -4000 });
+    const { chatRef } = chatWith([{ id: "local" }]);
+
+    renderHook(() => useOlderHistory(chatRef, { current: root }, "chat-1"));
+    await vi.advanceTimersByTimeAsync(3000);
+
+    expect(sessionApi.loadOlderMessages).not.toHaveBeenCalled();
+  });
+
+  it("drops a page when the list was replaced while it loaded", async () => {
+    const { root } = mountList({ sdkHasMore: false, scrollTop: -4000 });
+    const { chatRef, store } = chatWith(shown());
+    let deliver: (page: unknown) => void = () => undefined;
+    vi.mocked(sessionApi.loadOlderMessages).mockReturnValue(
+      new Promise((resolve) => {
+        deliver = resolve as (page: unknown) => void;
+      }) as never,
+    );
+
+    renderHook(() => useOlderHistory(chatRef, { current: root }, "chat-1"));
+    await vi.advanceTimersByTimeAsync(800);
+    expect(sessionApi.loadOlderMessages).toHaveBeenCalledTimes(1);
+
+    const reloaded = stampHistoryCursor(
+      [{ id: "reloaded" }] as never,
+      "cursor-reloaded",
+      false,
+    );
+    store.list = reloaded;
+    deliver({ messages: [{ id: "old" }], cursor: "cursor-old", hasMore: true });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(store.list).toBe(reloaded);
   });
 
   it("backs off after a failed load", async () => {
     const { root } = mountList({ sdkHasMore: false, scrollTop: -4000 });
-    const chatRef = { current: null };
-    vi.mocked(sessionApi.hasOlderMessages).mockReturnValue(true);
+    const { chatRef } = chatWith(shown());
     vi.mocked(sessionApi.loadOlderMessages).mockRejectedValue(
       new Error("offline"),
     );

@@ -1,12 +1,25 @@
 # -*- coding: utf-8 -*-
-"""One page of a chat's history, newest end first.
+"""A chat's history, whole or one page at a time from its newest end.
 
-The full history is the chat log combined with the saved session context
-(see ``_merge_chat_log_with_session`` in ``api.py``): the log's turns from
-before the session's oldest message, the session's own messages, and the
-log's turns from after its newest one.  This module walks the same sequence
-by message key only, picks a page of it, and builds just that page's
-messages, so the cost of a request follows the page and not the chat.
+The history is the chat log combined with the saved session context.  The
+session context is authoritative for every turn it still holds: its
+messages carry what is stamped at save time and never reaches the log
+(console turn status, repaired attachments), and a console regeneration
+rewinds it.  The log contributes only what the session cannot have:
+
+* the turns before the session's oldest message, evicted by context
+  compaction (the live context is a compaction placeholder plus a
+  contiguous recent tail);
+* the turns after its newest message, written since the last session save
+  (a run in progress, or one killed before it could save).
+
+Messages are matched by id.  With nothing to align on (no saved session
+yet, or a legacy session whose ids are minted on load) the log alone is
+used.
+
+The sequence is walked by message key only; just the messages asked for are
+read from the log and built, so the cost of a page follows the page and not
+the chat.
 
 Pages are cut where a conversation turn starts, so the console can turn each
 page into request and response cards on its own, and a message whose parts
@@ -21,7 +34,8 @@ from typing import Any, Optional
 from agentscope.message import Msg
 
 from ...agents.chat_log import _deserialise_msg
-from ...agents.chat_log_index import ChatLogIndex
+from ...agents.chat_log_index import ChatLogView
+from ...constant import QWENPAW_CLIENT_MESSAGE_ID_KEY
 from .utils import _is_scroll_memory_placeholder, _is_synthetic_user_message
 
 # Messages in a page when the request does not say.
@@ -31,9 +45,6 @@ DEFAULT_PAGE_LIMIT = 30
 # already megabytes.  (Log bytes overstate what is served: a message logged
 # in several lines counts each of them.)
 PAGE_BYTE_BUDGET = 8 * 1024 * 1024
-# A ``since`` read longer than this is refused, so a console left open on a
-# busy chat does not re-read a day of history on every refresh.
-SINCE_MAX_MESSAGES = 400
 # Assumed size of a session message the log does not hold.
 _UNKNOWN_MESSAGE_BYTES = 4096
 
@@ -49,10 +60,9 @@ class HistoryPage:
     # Older messages exist before this page.
     has_more: bool
     # Id of the page's oldest message: pass it as ``before`` for the next
-    # older page, or as ``since`` to read from here to the end again.
+    # older page.
     oldest_cursor: Optional[str]
-    # Whether the ``before`` or ``since`` message was found; None when
-    # neither was given.
+    # Whether the ``before`` message was found; None when none was given.
     cursor_found: Optional[bool] = None
 
 
@@ -71,7 +81,7 @@ class _History:
 
     def __init__(
         self,
-        index: Optional[ChatLogIndex],
+        index: Optional[ChatLogView],
         session_msgs: list[Msg],
     ) -> None:
         self._index = index
@@ -242,25 +252,57 @@ def _page_start(history: _History, end: int, limit: int) -> int:
     return back
 
 
+def read_whole_history(
+    index: Optional[ChatLogView],
+    session_msgs: list[Msg],
+) -> list[Msg]:
+    """Every message of the history, oldest first.
+
+    Reads the log, so call it off the event loop.
+    """
+    history = _History(index, session_msgs)
+    return history.build(0, len(history))
+
+
+def known_client_message_ids(
+    index: Optional[ChatLogView],
+    session_msgs: list[Msg],
+    client_ids: list[str],
+) -> list[str]:
+    """Which of the console's message ids are in the history.
+
+    The console asks about messages it sent and has not seen confirmed.
+    A page holds only the newest turns, so their presence in it says
+    nothing about an older one; the log index knows every id.
+    """
+    in_session = {
+        (getattr(msg, "metadata", None) or {}).get(
+            QWENPAW_CLIENT_MESSAGE_ID_KEY,
+        )
+        for msg in session_msgs
+        if msg.role == "user"
+    }
+    return [
+        client_id
+        for client_id in client_ids
+        if client_id in in_session
+        or (index is not None and index.has_client_message(client_id))
+    ]
+
+
 def build_history_page(
-    index: Optional[ChatLogIndex],
+    index: Optional[ChatLogView],
     session_msgs: list[Msg],
     limit: Optional[int] = None,
     before: Optional[str] = None,
-    since: Optional[str] = None,
     stable_ids: bool = True,
 ) -> HistoryPage:
     """Build the page asked for.
 
-    * ``since``: everything from that message to the newest one.  When the
-      message is gone (the session was rewound, the log replaced), or more
-      than ``SINCE_MAX_MESSAGES`` have followed it, the newest ``limit``
-      messages are returned and ``cursor_found`` is False, so the caller
-      knows to drop what it held.
     * ``before``: the ``limit`` messages just older than that message.  An
       unknown message gives an empty page with ``cursor_found`` False,
       which is not the same as having reached the beginning.
-    * neither: the newest ``limit`` messages.
+    * otherwise: the newest ``limit`` messages.
 
     ``stable_ids=False`` says the message ids are minted on every load (a
     legacy session without a log), so no cursor would be found again: the
@@ -274,20 +316,13 @@ def build_history_page(
         return HistoryPage(history.build(0, end), False, None, None)
     limit = limit if limit and limit > 0 else DEFAULT_PAGE_LIMIT
     cursor_found: Optional[bool] = None
-    start: Optional[int] = None
-    if since is not None:
-        start = history.find(since)
-        if start is not None and end - start > SINCE_MAX_MESSAGES:
-            start = None
-        cursor_found = start is not None
-    elif before is not None:
+    if before is not None:
         found = history.find(before)
         if found is None:
             return HistoryPage([], False, None, False)
         cursor_found = True
         end = found
-    if start is None:
-        start = _page_start(history, end, limit)
+    start = _page_start(history, end, limit)
     cursor = next(
         (i for i in range(start, end) if history.is_cursor(i)),
         None,

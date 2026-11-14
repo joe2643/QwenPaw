@@ -22,6 +22,8 @@ export interface ChatUploadResponse {
 
 export interface ChatStatusResponse {
   status: "idle" | "running";
+  /** Set when `clientMessageIds` was asked: those found in the history. */
+  known_client_message_ids?: string[] | null;
 }
 
 const FILES_PREVIEW = "/files/preview";
@@ -111,6 +113,8 @@ export const chatApi = {
     options?: {
       signal?: AbortSignal;
       include_app_owned?: boolean;
+      /** Ids of sent messages to look up in the whole history. */
+      client_message_ids?: readonly string[];
     } & ChatHistoryPageParams,
   ) => {
     const searchParams = new URLSearchParams();
@@ -123,8 +127,11 @@ export const chatApi = {
       searchParams.append("limit", String(options.limit));
     if (options?.before !== undefined)
       searchParams.append("before", options.before);
-    if (options?.since !== undefined)
-      searchParams.append("since", options.since);
+    if (options?.client_message_ids?.length)
+      searchParams.append(
+        "client_message_ids",
+        options.client_message_ids.join(","),
+      );
     const query = searchParams.toString();
     return request<ChatHistory>(
       `/chats/${encodeURIComponent(chatId)}${query ? `?${query}` : ""}`,
@@ -136,10 +143,22 @@ export const chatApi = {
 
   getChatStatus: (
     chatId: string,
-    options?: { signal?: AbortSignal; agentId?: string },
+    options?: {
+      signal?: AbortSignal;
+      agentId?: string;
+      /** Ids of sent messages to look up in the history. Passing the
+       *  list, even empty, also makes a missing chat a 404. */
+      clientMessageIds?: readonly string[];
+    },
   ) => {
+    const query =
+      options?.clientMessageIds === undefined
+        ? ""
+        : `?client_message_ids=${encodeURIComponent(
+            options.clientMessageIds.join(","),
+          )}`;
     return request<ChatStatusResponse>(
-      `/chats/${encodeURIComponent(chatId)}/status`,
+      `/chats/${encodeURIComponent(chatId)}/status${query}`,
       {
         signal: options?.signal,
         headers: options?.agentId
