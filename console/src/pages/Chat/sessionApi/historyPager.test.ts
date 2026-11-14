@@ -69,7 +69,7 @@ describe("HistoryPager", () => {
       .mockResolvedValueOnce(page(["m8", "m9"]))
       .mockResolvedValueOnce(page(["m6", "m7"]))
       .mockResolvedValueOnce(
-        page(["m8", "m9", "m10"], { since_found: true, oldest_cursor: "m8" }),
+        page(["m8", "m9", "m10"], { cursor_found: true, oldest_cursor: "m8" }),
       );
     const pager = new HistoryPager(fetchPage, 2);
     await pager.load("chat");
@@ -92,9 +92,9 @@ describe("HistoryPager", () => {
       .mockResolvedValueOnce(page(["m8", "m9"]))
       .mockResolvedValueOnce(page(["m6", "m7"]))
       .mockResolvedValueOnce(
-        page(["n1"], { since_found: false, has_more: false }),
+        page(["n1"], { cursor_found: false, has_more: false }),
       )
-      .mockResolvedValueOnce(page(["n1", "n2"], { since_found: true }));
+      .mockResolvedValueOnce(page(["n1", "n2"], { cursor_found: true }));
     const pager = new HistoryPager(fetchPage, 2);
     await pager.load("chat");
     await pager.loadOlder("chat");
@@ -102,11 +102,7 @@ describe("HistoryPager", () => {
     expect(ids(await pager.load("chat"))).toEqual(["n1"]);
     expect(pager.hasOlder("chat")).toBe(false);
     expect(ids(await pager.load("chat"))).toEqual(["n1", "n2"]);
-    expect(fetchPage).toHaveBeenLastCalledWith(
-      "chat",
-      { since: "n1", limit: 2 },
-      undefined,
-    );
+    expect(fetchPage).toHaveBeenLastCalledWith("chat", { limit: 2 }, undefined);
   });
 
   it("makes one request for concurrent older loads", async () => {
@@ -145,6 +141,54 @@ describe("HistoryPager", () => {
 
     expect(await older).toBeNull();
     expect(pager.hasOlder("chat")).toBe(false);
+  });
+
+  it("refreshes with the newest page while nothing older was loaded", async () => {
+    const fetchPage = vi
+      .fn<FetchHistoryPage>()
+      .mockResolvedValueOnce(page(["m8", "m9"]))
+      .mockResolvedValueOnce(page(["m9", "m10"]));
+    const pager = new HistoryPager(fetchPage, 2);
+    await pager.load("chat");
+
+    expect(ids(await pager.load("chat"))).toEqual(["m9", "m10"]);
+    expect(fetchPage).toHaveBeenLastCalledWith("chat", { limit: 2 }, undefined);
+  });
+
+  it("starts over when the older cursor is unknown, not at the beginning", async () => {
+    const fetchPage = vi
+      .fn<FetchHistoryPage>()
+      .mockResolvedValueOnce(page(["m8", "m9"]))
+      .mockResolvedValueOnce({
+        messages: [],
+        status: "idle",
+        has_more: false,
+        cursor_found: false,
+      })
+      .mockResolvedValueOnce(page(["m9", "m10"]));
+    const pager = new HistoryPager(fetchPage, 2);
+    await pager.load("chat");
+
+    expect(await pager.loadOlder("chat")).toBeNull();
+    expect(pager.hasOlder("chat")).toBe(false);
+    await pager.load("chat");
+    expect(fetchPage).toHaveBeenLastCalledWith("chat", { limit: 2 }, undefined);
+    expect(pager.hasOlder("chat")).toBe(true);
+  });
+
+  it("remembers the pages of the most recently loaded chats only", async () => {
+    const fetchPage: FetchHistoryPage = async (chatId, params) =>
+      params.before
+        ? page([`${chatId}-old`])
+        : page([`${chatId}-new`], { cursor_found: !!params.since });
+    const pager = new HistoryPager(fetchPage, 2);
+    await pager.load("first");
+    await pager.loadOlder("first");
+    for (let i = 0; i < 10; i++) await pager.load(`chat-${i}`);
+
+    expect(pager.hasOlder("first")).toBe(false);
+    expect(ids(await pager.load("first"))).toEqual(["first-new"]);
+    expect(pager.hasOlder("chat-9")).toBe(true);
   });
 
   it("treats a backend without paging as one complete page", async () => {

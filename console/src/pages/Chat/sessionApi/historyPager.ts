@@ -31,13 +31,18 @@ export interface OlderPage {
   hasMore: boolean;
 }
 
+/** Chats whose loaded pages are remembered; the least recently loaded one
+ *  is forgotten first and opens with its newest page again. */
+const MAX_REMEMBERED_CHATS = 10;
+
 /**
  * Loads a chat's history a page at a time instead of all of it.
  *
- * Opening a chat reads only its newest page. Scrolling up reads older pages
- * one by one, and a refresh reads from the first page's start to the newest
- * message, with the older pages put back in front. Callers get one growing
- * list and never deal with cursors.
+ * Opening a chat reads only its newest page, and so does a refresh while
+ * nothing older was loaded. Scrolling up reads older pages one by one; from
+ * then on a refresh reads from the first page's start to the newest message
+ * and puts the older pages back in front, so the reader's place is kept.
+ * Callers get one list and never deal with cursors.
  *
  * A backend without paging ignores the parameters and returns the whole
  * history with no `has_more`, which this treats as a single complete page.
@@ -55,20 +60,21 @@ export class HistoryPager {
   /** The history to display: the pages loaded so far, up to the newest. */
   async load(chatId: string, signal?: AbortSignal): Promise<ChatHistory> {
     const state = this.states.get(chatId);
-    if (state?.since) {
+    if (state?.since && state.older.length > 0) {
       const history = await this.fetchPage(
         chatId,
         { since: state.since, limit: this.limit },
         signal,
       );
-      if (history.since_found && this.states.get(chatId) === state) {
+      if (history.cursor_found && this.states.get(chatId) === state) {
+        this.touch(chatId, state);
         return {
           ...history,
           messages: [...state.older, ...(history.messages || [])],
         };
       }
-      // The first page's start is gone (history cleared or rewound): the
-      // backend sent the newest page instead, so start over from it.
+      // The first page's start is gone (history cleared or rewound) or too
+      // far back: the backend sent the newest page, so start over from it.
       if (this.states.get(chatId) === state) this.start(chatId, history);
       return history;
     }
@@ -98,6 +104,13 @@ export class HistoryPager {
     )
       .then((history) => {
         if (this.states.get(chatId) !== state) return null;
+        if (history.cursor_found === false) {
+          // The cursor's message is gone, which is not the beginning of
+          // the history: forget the pages so the next load starts over.
+          this.states.delete(chatId);
+          return null;
+        }
+        this.touch(chatId, state);
         const messages = history.messages || [];
         state.older = [...messages, ...state.older];
         state.hasMore =
@@ -120,12 +133,23 @@ export class HistoryPager {
 
   private start(chatId: string, history: ChatHistory): void {
     const cursor = history.oldest_cursor ?? null;
-    this.states.set(chatId, {
+    this.touch(chatId, {
       since: cursor,
       older: [],
       before: cursor,
       hasMore: !!history.has_more && !!cursor,
       loading: null,
     });
+    while (this.states.size > MAX_REMEMBERED_CHATS) {
+      const oldest = this.states.keys().next().value;
+      if (oldest === undefined) break;
+      this.states.delete(oldest);
+    }
+  }
+
+  /** Mark the chat as the most recently loaded. */
+  private touch(chatId: string, state: PagerState): void {
+    this.states.delete(chatId);
+    this.states.set(chatId, state);
   }
 }

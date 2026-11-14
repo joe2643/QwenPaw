@@ -263,11 +263,12 @@ class ChatHistory(BaseModel):
             "(next older page) or ``since`` (from here to the newest)"
         ),
     )
-    since_found: Optional[bool] = Field(
+    cursor_found: Optional[bool] = Field(
         default=None,
         description=(
-            "False when the ``since`` message no longer exists and the "
-            "newest page was returned instead"
+            "False when the ``before`` or ``since`` message is not in the "
+            "history: for ``since`` the newest page was returned instead, "
+            "for ``before`` the page is empty"
         ),
     )
 

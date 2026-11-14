@@ -10,7 +10,8 @@ messages, so the cost of a request follows the page and not the chat.
 
 Pages are cut where a conversation turn starts, so the console can turn each
 page into request and response cards on its own, and a message whose parts
-share an id is never split over two pages.
+share an id is never split over two pages.  A turn is therefore never split
+either: one longer than a page is served whole.
 """
 from __future__ import annotations
 
@@ -27,12 +28,14 @@ from .utils import _is_scroll_memory_placeholder, _is_synthetic_user_message
 DEFAULT_PAGE_LIMIT = 30
 # A page stops growing once its messages take this many bytes in the log,
 # whatever the requested count: a few agent turns with long tool output are
-# already megabytes.
+# already megabytes.  (Log bytes overstate what is served: a message logged
+# in several lines counts each of them.)
 PAGE_BYTE_BUDGET = 8 * 1024 * 1024
+# A ``since`` read longer than this is refused, so a console left open on a
+# busy chat does not re-read a day of history on every refresh.
+SINCE_MAX_MESSAGES = 400
 # Assumed size of a session message the log does not hold.
 _UNKNOWN_MESSAGE_BYTES = 4096
-# How far a page start may move back to reach the start of its turn.
-_MAX_TURN_ALIGN_STEPS = 200
 
 _LOG = 0
 _SESSION = 1
@@ -48,8 +51,9 @@ class HistoryPage:
     # Id of the page's oldest message: pass it as ``before`` for the next
     # older page, or as ``since`` to read from here to the end again.
     oldest_cursor: Optional[str]
-    # Whether the ``since`` cursor was found; None when it was not asked.
-    since_found: Optional[bool] = None
+    # Whether the ``before`` or ``since`` message was found; None when
+    # neither was given.
+    cursor_found: Optional[bool] = None
 
 
 def _is_turn_start(msg: Optional[Msg]) -> bool:
@@ -100,10 +104,11 @@ class _History:
                 ),
             ]
         self._first: dict[str, int] = {}
-        for position, ref in enumerate(self.refs):
+        for position in range(len(self.refs)):
             mid = self.id_at(position)
             if mid is not None:
                 self._first.setdefault(mid, position)
+        self._whole_from: Optional[list[int]] = None
 
     def __len__(self) -> int:
         return len(self.refs)
@@ -118,11 +123,6 @@ class _History:
     def find(self, cursor: str) -> Optional[int]:
         """Position of the first message with this id."""
         return self._first.get(cursor)
-
-    def first_of(self, position: int) -> int:
-        """Position where the id at ``position`` first appears."""
-        mid = self.id_at(position)
-        return position if mid is None else self._first.get(mid, position)
 
     def is_cursor(self, position: int) -> bool:
         """Whether the message's id can be given out as a cursor: it has
@@ -142,6 +142,40 @@ class _History:
             else 0
         )
         return size or _UNKNOWN_MESSAGE_BYTES
+
+    def _keeps_messages_whole(self, position: int) -> bool:
+        """No message from ``position`` on has an earlier part before it
+        (a reply resumed after a mid-turn user message keeps its id)."""
+        if self._whole_from is None:
+            # Earliest first appearance of any id at or after each position.
+            earliest = len(self.refs)
+            whole = [0] * len(self.refs)
+            for i in range(len(self.refs) - 1, -1, -1):
+                mid = self.id_at(i)
+                first = i if mid is None else self._first.get(mid, i)
+                earliest = min(earliest, first)
+                whole[i] = earliest
+            self._whole_from = whole
+        return self._whole_from[position] >= position
+
+    def can_start_page(self, position: int) -> bool:
+        """Whether a page may begin here: at the user message that starts
+        a turn, with an id fit for a cursor, splitting no message."""
+        if position == 0:
+            return True
+        kind, value = self.refs[position]
+        # The role is known without reading the message; only a candidate
+        # is built, to rule out placeholders and runtime-injected stubs.
+        if kind == _LOG:
+            if self._index is None or not self._index.is_user(value):
+                return False
+        elif self._session[value].role != "user":
+            return False
+        return (
+            self.is_cursor(position)
+            and self._keeps_messages_whole(position)
+            and _is_turn_start(self.msg_at(position))
+        )
 
     def build(self, start: int, end: int) -> list[Msg]:
         """Messages at positions ``start`` to ``end``, oldest first."""
@@ -179,48 +213,33 @@ class _History:
         return built[0] if built else None
 
 
-def _pick_start(history: _History, end: int, limit: int) -> int:
-    start, count, total = end, 0, 0
-    while start > 0 and count < limit:
+def _page_start(history: _History, end: int, limit: int) -> int:
+    """Where the page ending at ``end`` begins.
+
+    First by count and size: up to ``limit`` messages within the byte
+    budget.  Then moved to the start of a turn: back to the start of the
+    turn it fell in when that keeps the page within twice the limit and
+    the budget, else forward to the next turn inside the page.  A single
+    turn larger than that is served whole, since a page cannot split it.
+    """
+    start, total = end, 0
+    while start > 0 and end - start < limit:
         size = history.size_at(start - 1)
-        if count and total + size > PAGE_BYTE_BUDGET:
+        if start < end and total + size > PAGE_BYTE_BUDGET:
             break
         start -= 1
-        count += 1
         total += size
-    return start
 
-
-def _settle_start(history: _History, start: int, end: int) -> int:
-    """Move ``start`` back until the page can stand on its own.
-
-    Three rules, repeated until none moves it: no message of the page has
-    an earlier part outside it, the page's oldest message has an id fit
-    for a cursor, and the page begins where a turn does.
-    """
-    while start > 0:
-        settled = min(
-            (history.first_of(i) for i in range(start, end)),
-            default=start,
-        )
-        settled = min(settled, start)
-        while settled > 0 and not history.is_cursor(settled):
-            settled -= 1
-        turn = settled
-        steps = 0
-        while (
-            turn > 0
-            and steps < _MAX_TURN_ALIGN_STEPS
-            and not _is_turn_start(history.msg_at(turn))
-        ):
-            turn -= 1
-            steps += 1
-        if turn == 0 or _is_turn_start(history.msg_at(turn)):
-            settled = turn
-        if settled == start:
-            break
-        start = settled
-    return start
+    back = start
+    while not history.can_start_page(back):
+        back -= 1
+    extra = sum(history.size_at(i) for i in range(back, start))
+    if start - back <= limit and total + extra <= PAGE_BYTE_BUDGET:
+        return back
+    for forward in range(start + 1, end):
+        if history.can_start_page(forward):
+            return forward
+    return back
 
 
 def build_history_page(
@@ -234,10 +253,13 @@ def build_history_page(
     """Build the page asked for.
 
     * ``since``: everything from that message to the newest one.  When the
-      message is gone (the session was rewound, the log replaced) the
-      newest ``limit`` messages are returned and ``since_found`` is False,
-      so the caller knows to drop what it held.
-    * ``before``: the ``limit`` messages just older than that message.
+      message is gone (the session was rewound, the log replaced), or more
+      than ``SINCE_MAX_MESSAGES`` have followed it, the newest ``limit``
+      messages are returned and ``cursor_found`` is False, so the caller
+      knows to drop what it held.
+    * ``before``: the ``limit`` messages just older than that message.  An
+      unknown message gives an empty page with ``cursor_found`` False,
+      which is not the same as having reached the beginning.
     * neither: the newest ``limit`` messages.
 
     ``stable_ids=False`` says the message ids are minted on every load (a
@@ -251,19 +273,21 @@ def build_history_page(
     if not stable_ids:
         return HistoryPage(history.build(0, end), False, None, None)
     limit = limit if limit and limit > 0 else DEFAULT_PAGE_LIMIT
-    since_found: Optional[bool] = None
+    cursor_found: Optional[bool] = None
     start: Optional[int] = None
     if since is not None:
         start = history.find(since)
-        since_found = start is not None
+        if start is not None and end - start > SINCE_MAX_MESSAGES:
+            start = None
+        cursor_found = start is not None
+    elif before is not None:
+        found = history.find(before)
+        if found is None:
+            return HistoryPage([], False, None, False)
+        cursor_found = True
+        end = found
     if start is None:
-        if before is not None and since is None:
-            found = history.find(before)
-            if found is None:
-                return HistoryPage([], False, None, since_found)
-            end = found
-        start = _pick_start(history, end, limit)
-        start = _settle_start(history, start, end)
+        start = _page_start(history, end, limit)
     cursor = next(
         (i for i in range(start, end) if history.is_cursor(i)),
         None,
@@ -272,5 +296,5 @@ def build_history_page(
         msgs=history.build(start, end),
         has_more=start > 0,
         oldest_cursor=None if cursor is None else history.id_at(cursor),
-        since_found=since_found,
+        cursor_found=cursor_found,
     )

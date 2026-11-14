@@ -46,9 +46,10 @@ export interface ChatHistory {
    *  `before` for the next older page, or as `since` to read from here to
    *  the newest message again. */
   oldest_cursor?: string | null;
-  /** False when the `since` message is gone and the newest page was
-   *  returned instead. */
-  since_found?: boolean | null;
+  /** False when the `before` or `since` message is not in the history:
+   *  for `since` the newest page was returned instead, for `before` the
+   *  page is empty. */
+  cursor_found?: boolean | null;
 }
 
 /** Which part of a chat's history to read; none of them reads it all. */

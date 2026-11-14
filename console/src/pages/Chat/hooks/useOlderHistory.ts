@@ -4,12 +4,12 @@ import type {
   IAgentScopeRuntimeWebUIRef,
 } from "@agentscope-ai/chat";
 import sessionApi from "../sessionApi";
+import { REVERSE_MESSAGE_SCROLL_SELECTOR } from "../messageScroll";
 
-/** The message list's scroll container (rendered by the chat SDK). */
-const SCROLLER_SELECTOR = '[class*="chat-anywhere-message-list-bubble-scroll"]';
-/** Present while the SDK still has loaded messages it has not shown yet: it
- *  reveals them ten at a time as this element scrolls into view. */
-const SDK_LOAD_MORE_SELECTOR = '[class*="bubble-list-load-more"]';
+/** A direct child of the list while the SDK still has loaded messages it
+ *  has not shown yet: it reveals them ten at a time as this element scrolls
+ *  into view. */
+const SDK_LOAD_MORE_SELECTOR = ':scope > [class*="bubble-list-load-more"]';
 /** How often to look again without a scroll event: a list too short to
  *  scroll never fires one. */
 const CHECK_INTERVAL_MS = 700;
@@ -45,7 +45,9 @@ export function isNearTop(
 
 /** Whether to ask the backend for an older page now. */
 export function shouldLoadOlder(root: ParentNode): boolean {
-  const scroller = root.querySelector<HTMLElement>(SCROLLER_SELECTOR);
+  const scroller = root.querySelector<HTMLElement>(
+    REVERSE_MESSAGE_SCROLL_SELECTOR,
+  );
   if (!scroller) return false;
   // The SDK shows what is already loaded first.
   if (scroller.querySelector(SDK_LOAD_MORE_SELECTOR)) return false;
@@ -107,8 +109,17 @@ export function useOlderHistory(
     };
 
     // Scroll events do not bubble; capturing on the document sees the
-    // list's, whenever the SDK mounts it.
-    const onScroll = () => void check();
+    // list's, whenever the SDK mounts it. Other scrollers are ignored, and
+    // a burst of events checks once per frame.
+    let frame = 0;
+    const onScroll = (event: Event) => {
+      if (frame || !(event.target instanceof Element)) return;
+      if (!event.target.matches(REVERSE_MESSAGE_SCROLL_SELECTOR)) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        void check();
+      });
+    };
     document.addEventListener("scroll", onScroll, {
       capture: true,
       passive: true,
@@ -117,6 +128,7 @@ export function useOlderHistory(
     return () => {
       controller.abort();
       window.clearInterval(timer);
+      if (frame) window.cancelAnimationFrame(frame);
       document.removeEventListener("scroll", onScroll, true);
     };
   }, [chatRef, rootRef, sessionId]);

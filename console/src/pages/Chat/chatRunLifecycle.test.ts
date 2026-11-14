@@ -418,7 +418,7 @@ describe("persisted sending recovery", () => {
         .map((item) => [item.text, item.status]),
     ).toEqual([["second", "pending"]]);
     expect(request).toHaveBeenCalledWith(
-      "/chats/chat-a",
+      "/chats/chat-a?limit=30",
       expect.objectContaining({ headers: { "X-Agent-Id": "agent-a" } }),
     );
   });

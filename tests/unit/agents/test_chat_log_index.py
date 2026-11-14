@@ -59,9 +59,9 @@ def test_index_matches_full_read_with_split_messages(tmp_path):
         key: _texts(data) for key, data in full.items()
     }
     assert _texts(read["r1"]) == ["a", "b"]
-    assert index.ordinal("u2") == 2
-    assert index.ordinal("missing") is None
-    assert index.size("r1") > index.size("u1")
+    assert "u2" in index and "missing" not in index
+    assert index.size("r1") > index.size("u1") > index.size("missing") == 0
+    assert [index.is_user(key) for key in index.keys()] == [True, False, True]
 
 
 def test_index_reads_only_what_was_appended(tmp_path):
@@ -97,6 +97,35 @@ def test_index_starts_over_when_the_file_is_replaced(tmp_path):
     )
     os.replace(replacement, _path(tmp_path))
 
+    assert get_chat_log_index(_path(tmp_path)).keys() == ["x1"]
+
+
+def test_index_starts_over_when_the_file_is_rewritten_in_place(tmp_path):
+    """Same inode, and already longer than before by the next read."""
+    _append(tmp_path, _msg("u1", "user", "hi"), _msg("r1", "assistant", "a"))
+    index = get_chat_log_index(_path(tmp_path))
+    assert index.keys() == ["u1", "r1"]
+
+    lines = [
+        json.dumps({"ts": "t", "marks": [], "msg": _msg(mid, "user", "x" * 99)})
+        for mid in ("n0", "n1", "n2")
+    ]
+    with _path(tmp_path).open("r+", encoding="utf-8") as f:
+        f.truncate(0)
+        f.write("\n".join(lines) + "\n")
+
+    index = get_chat_log_index(_path(tmp_path))
+    assert index.keys() == ["n0", "n1", "n2"]
+    assert set(index.read(["n0", "n2"])) == {"n0", "n2"}
+
+
+def test_a_deleted_log_is_forgotten(tmp_path):
+    _append(tmp_path, _msg("u1", "user", "hi"))
+    assert get_chat_log_index(_path(tmp_path)).keys() == ["u1"]
+    os.remove(_path(tmp_path))
+    assert get_chat_log_index(_path(tmp_path)) is None
+
+    _append(tmp_path, _msg("x1", "user", "new"))
     assert get_chat_log_index(_path(tmp_path)).keys() == ["x1"]
 
 

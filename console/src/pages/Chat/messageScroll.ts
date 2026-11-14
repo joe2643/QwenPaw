@@ -1,4 +1,4 @@
-const REVERSE_MESSAGE_SCROLL_SELECTOR =
+export const REVERSE_MESSAGE_SCROLL_SELECTOR =
   '[class*="chat-anywhere-message-list-bubble-scroll"]' +
   '[class*="bubble-list-order-desc"]';
 

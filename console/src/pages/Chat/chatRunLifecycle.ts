@@ -1,6 +1,7 @@
 import { request } from "../../api/request";
 import { useMessageQueueStore } from "../../stores/messageQueueStore";
 import type { ChatHistory } from "../../api/types/chat";
+import { HISTORY_PAGE_LIMIT } from "./sessionApi/historyPager";
 import type { IAgentScopeRuntimeWebUIRunHandle } from "@agentscope-ai/chat";
 
 /** A disconnected SDK Run intentionally remains non-terminal. Queue locks
@@ -67,8 +68,10 @@ export async function waitForChatIdle(
 ): Promise<boolean> {
   while (!signal.aborted) {
     try {
+      // Only the status and the newest user messages are needed; the
+      // whole history of a long chat takes many seconds to read.
       const chat = await request<ChatHistory>(
-        `/chats/${encodeURIComponent(chatId)}`,
+        `/chats/${encodeURIComponent(chatId)}?limit=${HISTORY_PAGE_LIMIT}`,
         { headers: { "X-Agent-Id": agentId }, signal },
       );
       if (signal.aborted) return false;

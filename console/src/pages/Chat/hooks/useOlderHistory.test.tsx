@@ -21,7 +21,8 @@ import {
 function mountList(options: { sdkHasMore: boolean; scrollTop: number }) {
   const root = document.createElement("div");
   const scroller = document.createElement("div");
-  scroller.className = "x-chat-anywhere-message-list-bubble-scroll";
+  scroller.className =
+    "x-chat-anywhere-message-list-bubble-scroll x-bubble-list-order-desc";
   Object.defineProperties(scroller, {
     scrollHeight: { value: 5000 },
     clientHeight: { value: 800 },
@@ -109,8 +110,12 @@ describe("useOlderHistory", () => {
     expect(sessionApi.loadOlderMessages).not.toHaveBeenCalled();
 
     scroller.scrollTop = -4000;
+    // A scroll of anything else is ignored.
+    root.dispatchEvent(new Event("scroll"));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(sessionApi.loadOlderMessages).not.toHaveBeenCalled();
     scroller.dispatchEvent(new Event("scroll"));
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(50);
 
     expect(sessionApi.loadOlderMessages).toHaveBeenCalledWith(
       "chat-1",

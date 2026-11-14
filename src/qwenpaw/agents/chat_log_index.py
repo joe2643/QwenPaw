@@ -7,8 +7,8 @@ records, for each message, where its lines are in the file.  A request then
 reads and converts only the messages of the page it serves.
 
 The log only grows by appends, so an index is extended from where the last
-scan stopped.  A file that was replaced or shrank is scanned again from the
-start.
+scan stopped.  A file that was replaced, shrank or was rewritten in place is
+scanned again from the start.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import threading
+from array import array
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -27,6 +28,16 @@ try:  # orjson parses a 300 MB log in a quarter of the time
 except ImportError:  # pragma: no cover - orjson is a declared dependency
     _fastjson = None
 
+logger = logging.getLogger(__name__)
+
+# Indexes kept in memory, least recently used dropped first.  An index takes
+# about 200 bytes per message (mostly its id), so a 20,000-message chat is
+# around 4 MB.
+_MAX_CACHED_INDEXES = 16
+# Bytes just before the scanned position, compared on every refresh: if they
+# changed, the file was rewritten in place and the index is stale.
+_SIGNATURE_BYTES = 64
+
 
 def _loads(line: bytes) -> Any:
     if _fastjson is not None:
@@ -37,70 +48,81 @@ def _loads(line: bytes) -> Any:
             pass
     return json.loads(line)
 
-logger = logging.getLogger(__name__)
-
-# Indexes kept in memory, least recently used dropped first.  An index holds
-# a few dozen bytes per log line, so even the largest chats are a few MB.
-_MAX_CACHED_INDEXES = 32
-
 
 class ChatLogIndex:
-    """Message order and line positions of one chat log file."""
+    """Message order and line positions of one chat log file.
+
+    Lines are kept in flat arrays and chained per message, not as a list
+    per message: the index stays in memory, and Python objects per line
+    would cost several times the data they hold.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._lock = threading.Lock()
         self._inode: Optional[tuple[int, int]] = None
-        self._scanned = 0
-        self._keys: list[str] = []
-        self._ordinal: dict[str, int] = {}
-        self._spans: dict[str, list[tuple[int, int]]] = {}
-        self._sizes: dict[str, int] = {}
+        self._reset()
 
     def _reset(self) -> None:
         self._scanned = 0
-        self._keys = []
-        self._ordinal = {}
-        self._spans = {}
-        self._sizes = {}
+        self._signature = b""
+        # Per message, by its slot in file order.
+        self._keys: list[str] = []
+        self._slot: dict[str, int] = {}
+        self._sizes = array("q")
+        self._user = bytearray()
+        self._first_line = array("q")
+        self._last_line = array("q")
+        # Per line: where it is, and the next line of the same message.
+        self._line_offset = array("q")
+        self._line_length = array("q")
+        self._line_next = array("q")
 
     def refresh(self) -> None:
         """Index what was appended since the last scan."""
         with self._lock:
             try:
                 stat = self.path.stat()
-            except OSError:
-                self._inode = None
-                self._reset()
-                return
-            inode = (stat.st_dev, stat.st_ino)
-            if inode != self._inode or stat.st_size < self._scanned:
-                self._inode = inode
-                self._reset()
-            if stat.st_size == self._scanned:
-                return
-            try:
-                self._scan()
+                inode = (stat.st_dev, stat.st_ino)
+                if (
+                    inode != self._inode
+                    or stat.st_size < self._scanned
+                    or not self._signature_matches()
+                ):
+                    self._inode = inode
+                    self._reset()
+                if stat.st_size != self._scanned:
+                    self._scan()
             except OSError as e:
                 logger.warning(
                     "chat_log_index: scan failed for %s: %s",
                     self.path,
                     e,
                 )
+                self._inode = None
+                self._reset()
+
+    def _signature_matches(self) -> bool:
+        if not self._signature:
+            return True
+        with self.path.open("rb") as f:
+            f.seek(self._scanned - len(self._signature))
+            return f.read(len(self._signature)) == self._signature
 
     def _scan(self) -> None:
         with self.path.open("rb") as f:
             f.seek(self._scanned)
             offset = self._scanned
             for raw in f:
-                length = len(raw)
-                complete = raw.endswith(b"\n")
                 indexed = self._index_line(raw, offset)
-                if not complete and not indexed:
+                if not raw.endswith(b"\n") and not indexed:
                     # A line still being written: read it again next time.
                     break
-                offset += length
+                offset += len(raw)
+            if offset != self._scanned:
                 self._scanned = offset
+                f.seek(max(0, offset - _SIGNATURE_BYTES))
+                self._signature = f.read(offset - f.tell())
 
     def _index_line(self, raw: bytes, offset: int) -> bool:
         line = raw.strip()
@@ -118,35 +140,47 @@ class ChatLogIndex:
         mid = data.get("id")
         # A message without an id is its own message, as in merge_entries.
         key = str(mid) if mid else f"#{offset}"
-        spans = self._spans.get(key)
-        if spans is None:
-            spans = self._spans[key] = []
-            self._ordinal[key] = len(self._keys)
+        line_no = len(self._line_offset)
+        self._line_offset.append(offset)
+        self._line_length.append(len(raw))
+        self._line_next.append(-1)
+        slot = self._slot.get(key)
+        if slot is None:
+            slot = self._slot[key] = len(self._keys)
             self._keys.append(key)
-            self._sizes[key] = 0
-        spans.append((offset, len(raw)))
-        self._sizes[key] += len(raw)
+            self._sizes.append(0)
+            self._user.append(0)
+            self._first_line.append(line_no)
+            self._last_line.append(line_no)
+        else:
+            self._line_next[self._last_line[slot]] = line_no
+            self._last_line[slot] = line_no
+        self._sizes[slot] += len(raw)
+        # Later lines of a message may carry only its new blocks.
+        if "role" in data:
+            self._user[slot] = data["role"] == "user"
         return True
 
     def __len__(self) -> int:
         return len(self._keys)
+
+    def __contains__(self, key: Any) -> bool:
+        return isinstance(key, str) and key in self._slot
 
     def keys(self) -> list[str]:
         """Message keys, oldest first (a copy)."""
         with self._lock:
             return list(self._keys)
 
-    def ordinal(self, key: Any) -> Optional[int]:
-        """Position of a message in the log, or None when it is not there."""
-        if not isinstance(key, str):
-            return None
-        return self._ordinal.get(key)
-
     def size(self, key: Any) -> int:
         """Bytes the message's lines take in the log (0 when unknown)."""
-        if not isinstance(key, str):
-            return 0
-        return self._sizes.get(key, 0)
+        slot = self._slot.get(key) if isinstance(key, str) else None
+        return 0 if slot is None else self._sizes[slot]
+
+    def is_user(self, key: Any) -> bool:
+        """Whether the message was logged with the user role."""
+        slot = self._slot.get(key) if isinstance(key, str) else None
+        return slot is not None and bool(self._user[slot])
 
     def read(self, keys: Iterable[str]) -> dict[str, dict[str, Any]]:
         """Merged message dicts for the given keys.
@@ -155,20 +189,24 @@ class ChatLogIndex:
         :func:`merge_entries`, which gives the same result as folding the
         whole log: lines only ever merge into the message with their id.
         """
+        reads: list[tuple[int, int, str]] = []
         with self._lock:
-            wanted = {
-                key: list(self._spans[key])
-                for key in keys
-                if key in self._spans
-            }
-        if not wanted:
+            for key in dict.fromkeys(keys):
+                slot = self._slot.get(key)
+                line_no = -1 if slot is None else self._first_line[slot]
+                while line_no >= 0:
+                    reads.append(
+                        (
+                            self._line_offset[line_no],
+                            self._line_length[line_no],
+                            key,
+                        ),
+                    )
+                    line_no = self._line_next[line_no]
+        if not reads:
             return {}
-        reads = sorted(
-            (offset, length, key)
-            for key, spans in wanted.items()
-            for offset, length in spans
-        )
-        lines: dict[str, list[dict[str, Any]]] = {key: [] for key in wanted}
+        reads.sort()
+        lines: dict[str, list[dict[str, Any]]] = {}
         try:
             with self.path.open("rb") as f:
                 for offset, length, key in reads:
@@ -178,7 +216,7 @@ class ChatLogIndex:
                     except ValueError:
                         continue
                     if isinstance(entry, dict):
-                        lines[key].append(entry)
+                        lines.setdefault(key, []).append(entry)
         except OSError as e:
             logger.warning(
                 "chat_log_index: read failed for %s: %s",
@@ -205,9 +243,11 @@ def get_chat_log_index(path: str | Path) -> Optional[ChatLogIndex]:
     Scans the file, so call it off the event loop.
     """
     path = Path(path)
-    if not path.exists():
-        return None
     name = os.fspath(path)
+    if not path.exists():
+        with _indexes_lock:
+            _indexes.pop(name, None)
+        return None
     with _indexes_lock:
         index = _indexes.get(name)
         if index is None:

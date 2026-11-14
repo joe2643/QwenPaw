@@ -165,8 +165,18 @@ def test_since_returns_everything_from_the_cursor(tmp_path):
 
     page = build_history_page(index, [], limit=4, since=tail.oldest_cursor)
 
-    assert page.since_found is True
+    assert page.cursor_found is True
     assert _ids(page.msgs) == _ids(tail.msgs) + ["u10", "r10.0", "u11", "r11.0"]
+
+
+def test_since_too_far_back_gets_the_newest_page_instead(tmp_path, monkeypatch):
+    _log(tmp_path, _turns(10))
+    monkeypatch.setattr(history_page, "SINCE_MAX_MESSAGES", 6)
+
+    page = build_history_page(_index(tmp_path), [], limit=4, since="u5")
+
+    assert page.cursor_found is False
+    assert _ids(page.msgs) == ["u8", "r8.0", "u9", "r9.0"]
 
 
 def test_unknown_cursors(tmp_path):
@@ -174,11 +184,15 @@ def test_unknown_cursors(tmp_path):
     index = _index(tmp_path)
 
     gone = build_history_page(index, [], limit=4, since="gone")
-    assert gone.since_found is False
+    assert gone.cursor_found is False
     assert _ids(gone.msgs) == ["u8", "r8.0", "u9", "r9.0"]
 
+    # Not the same as the beginning of the history, where the cursor exists.
     nothing = build_history_page(index, [], limit=4, before="gone")
-    assert nothing.msgs == [] and nothing.has_more is False
+    assert nothing.msgs == [] and nothing.cursor_found is False
+    oldest = build_history_page(index, [], limit=4, before="u0")
+    assert oldest.msgs == [] and oldest.cursor_found is True
+    assert oldest.has_more is False
 
 
 def test_byte_budget_ends_a_page_early(tmp_path, monkeypatch):
@@ -187,9 +201,50 @@ def test_byte_budget_ends_a_page_early(tmp_path, monkeypatch):
 
     page = build_history_page(_index(tmp_path), [], limit=100)
 
-    # One message fits the budget; the page then grows to its turn start.
+    # One message fits the budget; a turn cannot be split, so the page is
+    # that message's whole turn.
     assert _ids(page.msgs) == ["u9", "r9.0"]
     assert page.has_more is True
+
+
+def test_a_page_over_budget_starts_at_a_later_turn(tmp_path, monkeypatch):
+    """Going back to the start of a big turn would break the budget; the
+    page begins at the next turn instead."""
+    msgs = [
+        _msg("ask", "user", "q"),
+        *(_msg(f"big{i}", "assistant", "x" * 20000) for i in range(6)),
+        *_turns(3),
+    ]
+    _log(tmp_path, msgs)
+    monkeypatch.setattr(history_page, "PAGE_BYTE_BUDGET", 12000)
+
+    pages = _walk(_index(tmp_path), [], limit=8)
+
+    assert _ids(pages[0].msgs) == ["u0", "r0.0", "u1", "r1.0", "u2", "r2.0"]
+    # The big turn is one page: it is served whole.
+    assert _ids(pages[1].msgs) == ["ask", *(f"big{i}" for i in range(6))]
+
+
+def test_a_very_long_turn_is_one_page_starting_at_its_user_message(tmp_path):
+    """However long the turn, the page starts at the user message: the
+    console builds one request card and one response card per turn."""
+    msgs = [
+        *_turns(2),
+        _msg("ask", "user", "do a lot"),
+        *(_msg(f"step{i}", "assistant", "s") for i in range(600)),
+    ]
+    _log(tmp_path, msgs)
+    index = _index(tmp_path)
+    reads = []
+    original = index.read
+    index.read = lambda keys: (reads.append(list(keys)), original(keys))[1]
+
+    page = build_history_page(index, [], limit=30)
+
+    assert page.msgs[0].id == "ask" and len(page.msgs) == 601
+    # Finding the turn start reads only the candidate user message.
+    assert sum(len(keys) for keys in reads) <= 602
+    assert len(reads) <= 3
 
 
 def test_unstable_ids_get_one_whole_page():

@@ -1018,7 +1018,7 @@ async def get_chat(
             status=status,
             has_more=page.has_more,
             oldest_cursor=page.oldest_cursor,
-            since_found=page.since_found,
+            cursor_found=page.cursor_found,
         )
 
     if log_msgs:
