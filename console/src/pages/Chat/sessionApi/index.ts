@@ -20,6 +20,7 @@ import { useTurnUsageStore } from "../turnUsageStore";
 import { extractClientMessageId } from "../../../utils/clientMessageId";
 import { useMessageQueueStore } from "../../../stores/messageQueueStore";
 import { syncSessionsGlobal } from "../../../stores/sessionListStore";
+import { HistoryPager } from "./historyPager";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -658,6 +659,49 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     this.convertedSessionCache.delete(backendId);
   }
 
+  // ---------------------------------------------------------------------------
+  // Paged history: a chat opens with its newest page; older pages load as
+  // the user scrolls up (see useOlderHistory).
+  // ---------------------------------------------------------------------------
+
+  private historyPager = new HistoryPager((chatId, params, signal) =>
+    api.getChat(chatId, { signal, include_app_owned: false, ...params }),
+  );
+
+  /** Whether older history can still be loaded for this session. */
+  hasOlderMessages(sessionId: string): boolean {
+    return this.historyPager.hasOlder(
+      this.getRealIdForSession(sessionId) || sessionId,
+    );
+  }
+
+  /**
+   * Load the page of history just older than what this session shows, as
+   * cards to put in front of its message list. Returns null when there is
+   * nothing older, or the result no longer belongs to the active agent.
+   */
+  async loadOlderMessages(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    messages: IAgentScopeRuntimeWebUIMessage[];
+    hasMore: boolean;
+  } | null> {
+    const owner = this.getActiveOwner();
+    const backendId = this.getRealIdForSession(sessionId) || sessionId;
+    const page = await this.historyPager.loadOlder(backendId, signal);
+    if (!page || signal?.aborted || !this.isActiveOwner(owner)) return null;
+    // Cached copies of this session were built without the new page.
+    for (const id of new Set([sessionId, backendId])) {
+      this.sessionResultCache.delete(id);
+      this.invalidateConvertedCache(id);
+    }
+    return {
+      messages: convertMessages(page.messages),
+      hasMore: page.hasMore,
+    };
+  }
+
   /**
    * Pre-load a session's data. Returns the session with its realId resolved.
    * Used by handleSessionClick to load data BEFORE setting currentSessionId,
@@ -857,6 +901,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     this.sessionRequests.clear();
     this.sessionResultCache.clear();
     this.convertedSessionCache.clear();
+    this.historyPager.reset();
     // Reset the session list and its comparison state as well: the next
     // agent's chats can share a session_id (channel:user_id) with the old
     // list, and merging against leftover entries would transfer the previous
@@ -973,6 +1018,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     this.sessionRequests.clear();
     this.sessionResultCache.clear();
     this.convertedSessionCache.clear();
+    this.historyPager.reset();
     this.sessionList = [];
     this._prevReturnedList = null;
     this.lastSelectedIds.clear();
@@ -1665,10 +1711,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
       }
     }
 
-    const chatHistory = await api.getChat(backendId, {
-      signal,
-      include_app_owned: false,
-    });
+    const chatHistory = await this.historyPager.load(backendId, signal);
     if (
       signal?.aborted ||
       (this.isActiveOwner(owner) &&
@@ -1955,6 +1998,7 @@ class SessionApi implements IAgentScopeRuntimeWebUISessionAPI {
     // Invalidate LRU cache for the deleted session
     if (deleteId) this.invalidateConvertedCache(deleteId);
     if (existing?.realId) this.invalidateConvertedCache(existing.realId);
+    if (deleteId) this.historyPager.reset(deleteId);
 
     // Use the canonical id from the list entry (existing?.id = localId even when
     // the caller passed a UUID), so the filter always removes the right entry.

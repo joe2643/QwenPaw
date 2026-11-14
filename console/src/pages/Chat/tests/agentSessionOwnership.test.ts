@@ -15,6 +15,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { ChatSpec, ChatHistory } from "../../../api";
 import api from "../../../api";
 import sessionApi from "../sessionApi";
+import { HISTORY_PAGE_LIMIT } from "../sessionApi/historyPager";
 import { useAgentStore } from "../../../stores/agentStore";
 import { useSessionListStore } from "../../../stores/sessionListStore";
 import { useTurnUsageStore } from "../turnUsageStore";
@@ -175,6 +176,7 @@ describe("agent session ownership epochs", () => {
     expect(getSpy).toHaveBeenCalledWith(A_CHAT, {
       signal: undefined,
       include_app_owned: false,
+      limit: HISTORY_PAGE_LIMIT,
     });
   });
 

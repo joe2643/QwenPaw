@@ -31,6 +31,7 @@ from .utils import (
     agentscope_msg_to_message,
     parse_legacy_memory_state,
 )
+from .history_page import build_history_page
 from .resolver import (
     ChatResolution,
     find_chat_matches,
@@ -847,11 +848,41 @@ async def get_chat(
             "opts out so app dialogues stay inside their owning app."
         ),
     ),
+    limit: Optional[int] = Query(
+        None,
+        ge=1,
+        le=500,
+        description=(
+            "Return one page of at most this many of the newest messages "
+            "(counted before a message is split into display parts) "
+            "instead of the whole history."
+        ),
+    ),
+    before: Optional[str] = Query(
+        None,
+        description=(
+            "Page cursor: return the messages just older than the one "
+            "with this id (a previous page's oldest_cursor)."
+        ),
+    ),
+    since: Optional[str] = Query(
+        None,
+        description=(
+            "Page cursor: return every message from the one with this id "
+            "to the newest."
+        ),
+    ),
     mgr: ChatManager = Depends(get_chat_manager),
     session: SafeJSONSession = Depends(get_session),
     workspace=Depends(get_workspace),
 ):
     """Get detailed information about a specific chat by UUID.
+
+    Without ``limit``, ``before`` or ``since`` the whole history is
+    returned.  With any of them the response is one page (see
+    ``history_page.build_history_page``) and carries ``has_more`` and
+    ``oldest_cursor``; only that page's messages are read and converted,
+    so the cost does not grow with the chat.
 
     Args:
         request: FastAPI request (for agent context)
@@ -889,12 +920,27 @@ async def get_chat(
         "_workspace_dir",
         None,
     )
-    log_msgs = await asyncio.to_thread(
-        _read_chat_log_messages,
-        workspace_dir,
-        chat_spec.session_id,
-        chat_spec.user_id,
-    )
+    # A direct call (not through FastAPI) leaves the Query defaults in place.
+    limit = limit if isinstance(limit, int) else None
+    before = before if isinstance(before, str) else None
+    since = since if isinstance(since, str) else None
+    paged = limit is not None or before is not None or since is not None
+    log_msgs = None
+    log_index = None
+    if paged:
+        log_index = await asyncio.to_thread(
+            _chat_log_index,
+            workspace_dir,
+            chat_spec.session_id,
+            chat_spec.user_id,
+        )
+    else:
+        log_msgs = await asyncio.to_thread(
+            _read_chat_log_messages,
+            workspace_dir,
+            chat_spec.session_id,
+            chat_spec.user_id,
+        )
 
     state = await session.get_session_state_dict(
         chat_spec.session_id,
@@ -924,8 +970,12 @@ async def get_chat(
                 exc_info=True,
             )
     status = await workspace.task_tracker.get_status(chat_id)
-    if not state and not log_msgs:
-        return ChatHistory(messages=[], status=status)
+    if not state and not log_msgs and log_index is None:
+        return ChatHistory(
+            messages=[],
+            status=status,
+            has_more=False if paged else None,
+        )
 
     agent_raw = (state or {}).get("agent", {})
     memories: list[Msg] = []
@@ -942,10 +992,34 @@ async def get_chat(
             )
 
     # Legacy fallback: 1.x ``agent.memory`` format.
+    legacy = False
     if not memories:
         memory_raw = agent_raw.get("memory", {})
         if memory_raw:
             memories, _summary = parse_legacy_memory_state(memory_raw)
+            legacy = True
+
+    if paged:
+        page = await asyncio.to_thread(
+            build_history_page,
+            log_index,
+            memories,
+            limit,
+            before,
+            since,
+            # Legacy message ids are minted on load; only the log's last.
+            log_index is not None or not legacy,
+        )
+        return ChatHistory(
+            messages=agentscope_msg_to_message(
+                page.msgs,
+                truncate_oversized_outputs=True,
+            ),
+            status=status,
+            has_more=page.has_more,
+            oldest_cursor=page.oldest_cursor,
+            since_found=page.since_found,
+        )
 
     if log_msgs:
         memories = _merge_chat_log_with_session(log_msgs, memories)
@@ -998,6 +1072,22 @@ def _merge_chat_log_with_session(
         if getattr(msg, "id", None) not in session_ids
     ]
     return [*evicted, *session_msgs, *unsaved]
+
+
+def _chat_log_index(workspace_dir, session_id: str, user_id: str = ""):
+    """Index of the chat's log for paged reads, or None without a log."""
+    if not workspace_dir or not session_id:
+        return None
+    try:
+        from ...agents.chat_log import chat_log_path
+        from ...agents.chat_log_index import get_chat_log_index
+
+        return get_chat_log_index(
+            chat_log_path(workspace_dir, session_id, user_id),
+        )
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.debug("chat log index failed", exc_info=True)
+        return None
 
 
 def _read_chat_log_messages(

@@ -251,6 +251,25 @@ class ChatHistory(BaseModel):
         default="idle",
         description="Conversation status: idle or running",
     )
+    # Set only on a paged read (``limit``, ``before`` or ``since``).
+    has_more: Optional[bool] = Field(
+        default=None,
+        description="Older messages exist before this page",
+    )
+    oldest_cursor: Optional[str] = Field(
+        default=None,
+        description=(
+            "Id of this page's oldest message, to pass as ``before`` "
+            "(next older page) or ``since`` (from here to the newest)"
+        ),
+    )
+    since_found: Optional[bool] = Field(
+        default=None,
+        description=(
+            "False when the ``since`` message no longer exists and the "
+            "newest page was returned instead"
+        ),
+    )
 
 
 class BatchFailure(BaseModel):

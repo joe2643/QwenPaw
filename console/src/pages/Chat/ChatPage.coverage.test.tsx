@@ -229,6 +229,8 @@ vi.mock("./sessionApi", () => ({
     onSessionCreated: null,
     invalidateSessionCreation: vi.fn(),
     activateCreatedSession: vi.fn(),
+    hasOlderMessages: vi.fn(() => false),
+    loadOlderMessages: vi.fn(async () => null),
     getActiveOwner: vi.fn(() => ({
       agentId: mockSelectedAgent(),
       generation: 0,

@@ -40,6 +40,22 @@ export interface Message {
 export interface ChatHistory {
   messages: Message[];
   status?: ChatStatus; // Conversation status: idle or running
+  /** Paged reads only: older messages exist before this page. */
+  has_more?: boolean | null;
+  /** Paged reads only: id of this page's oldest message. Pass it as
+   *  `before` for the next older page, or as `since` to read from here to
+   *  the newest message again. */
+  oldest_cursor?: string | null;
+  /** False when the `since` message is gone and the newest page was
+   *  returned instead. */
+  since_found?: boolean | null;
+}
+
+/** Which part of a chat's history to read; none of them reads it all. */
+export interface ChatHistoryPageParams {
+  limit?: number;
+  before?: string;
+  since?: string;
 }
 
 export interface ChatResolution {

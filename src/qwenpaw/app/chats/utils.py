@@ -31,6 +31,7 @@ from qwenpaw.exceptions import (
 
 from ...config import load_config
 from ...config.timezone import detect_system_timezone
+from ...utils.tool_call_extra import TOOL_CALL_EXTRAS_METADATA_KEY
 from ...constant import (
     QWENPAW_MESSAGE_TAG_KEY,
     QWENPAW_USER_CONTENT_KEY,
@@ -728,13 +729,22 @@ def agentscope_msg_to_message(
         if finished_value:
             finished_value = _normalize_msg_timestamp(finished_value, user_tz)
 
+        # Every display message cut from this Msg carries a copy of the
+        # metadata.  The tool-call extras (provider signatures kept for the
+        # model) are large and nothing reads them from served history,
+        # where repeating them per block made up 97% of a response.
+        hidden_metadata = (
+            (QWENPAW_USER_CONTENT_KEY, TOOL_CALL_EXTRAS_METADATA_KEY)
+            if truncate_oversized_outputs
+            else (QWENPAW_USER_CONTENT_KEY,)
+        )
         metadata = {
             "original_id": msg.id,
             "original_name": msg.name,
             "metadata": {
                 key: value
                 for key, value in (msg.metadata or {}).items()
-                if key != QWENPAW_USER_CONTENT_KEY
+                if key not in hidden_metadata
             },
             "timestamp": ts_value,
             "finished_at": finished_value or None,

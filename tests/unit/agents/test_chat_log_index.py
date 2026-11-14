@@ -1,0 +1,138 @@
+# -*- coding: utf-8 -*-
+"""The chat log index gives the same messages as reading the whole log."""
+import json
+import os
+
+from agentscope.message import Msg, TextBlock
+
+from qwenpaw.agents import chat_log
+from qwenpaw.agents.chat_log_index import ChatLogIndex, get_chat_log_index
+
+
+def _text(text):
+    return TextBlock(type="text", text=text)
+
+
+def _msg(mid, role, *texts):
+    return Msg(
+        id=mid,
+        name=role,
+        role=role,
+        content=[_text(text) for text in texts],
+    ).to_dict()
+
+
+def _append(workspace, *dicts, marks=None):
+    chat_log.append_serialised(str(workspace), "s", list(dicts), marks=marks)
+
+
+def _path(workspace):
+    return chat_log.chat_log_path(str(workspace), "s")
+
+
+def _full(workspace):
+    return [
+        entry["msg"]
+        for entry in chat_log.merge_entries(
+            chat_log.read_log(str(workspace), "s"),
+        )
+    ]
+
+
+def _texts(data):
+    return [block["text"] for block in data["content"]]
+
+
+def test_index_matches_full_read_with_split_messages(tmp_path):
+    reply = _msg("r1", "assistant", "a")
+    _append(tmp_path, _msg("u1", "user", "hi"), reply)
+    # A later line of the same message carries only its new block.
+    more = _msg("r1", "assistant", "b")
+    _append(tmp_path, _msg("u2", "user", "again"), more)
+
+    index = get_chat_log_index(_path(tmp_path))
+
+    assert index.keys() == ["u1", "r1", "u2"]
+    read = index.read(index.keys())
+    full = {data["id"]: data for data in _full(tmp_path)}
+    assert {key: _texts(data) for key, data in read.items()} == {
+        key: _texts(data) for key, data in full.items()
+    }
+    assert _texts(read["r1"]) == ["a", "b"]
+    assert index.ordinal("u2") == 2
+    assert index.ordinal("missing") is None
+    assert index.size("r1") > index.size("u1")
+
+
+def test_index_reads_only_what_was_appended(tmp_path):
+    _append(tmp_path, _msg("u1", "user", "hi"))
+    index = ChatLogIndex(_path(tmp_path))
+    index.refresh()
+    scanned = index._scanned
+    assert scanned == os.path.getsize(_path(tmp_path))
+
+    _append(tmp_path, _msg("r1", "assistant", "a"))
+    seen = []
+    original = index._index_line
+    index._index_line = lambda raw, offset: (
+        seen.append(offset),
+        original(raw, offset),
+    )[1]
+    index.refresh()
+
+    assert seen == [scanned]
+    assert index.keys() == ["u1", "r1"]
+
+
+def test_index_starts_over_when_the_file_is_replaced(tmp_path):
+    _append(tmp_path, _msg("u1", "user", "hi"), _msg("r1", "assistant", "a"))
+    index = get_chat_log_index(_path(tmp_path))
+    assert index.keys() == ["u1", "r1"]
+
+    replacement = tmp_path / "new.jsonl"
+    replacement.write_text(
+        json.dumps({"ts": "t", "marks": [], "msg": _msg("x1", "user", "x")})
+        + "\n",
+        encoding="utf-8",
+    )
+    os.replace(replacement, _path(tmp_path))
+
+    assert get_chat_log_index(_path(tmp_path)).keys() == ["x1"]
+
+
+def test_index_waits_for_a_line_still_being_written(tmp_path):
+    _append(tmp_path, _msg("u1", "user", "hi"))
+    line = json.dumps({"ts": "t", "marks": [], "msg": _msg("r1", "assistant", "a")})
+    with _path(tmp_path).open("a", encoding="utf-8") as f:
+        f.write(line[:20])
+
+    index = get_chat_log_index(_path(tmp_path))
+    assert index.keys() == ["u1"]
+
+    with _path(tmp_path).open("a", encoding="utf-8") as f:
+        f.write(line[20:] + "\n")
+    index.refresh()
+    assert index.keys() == ["u1", "r1"]
+
+
+def test_index_skips_hints_and_keeps_messages_without_id_apart(tmp_path):
+    no_id = {"name": "user", "role": "user", "content": "plain"}
+    _append(tmp_path, _msg("h1", "user", "nudge"), marks=["hint"])
+    _append(tmp_path, dict(no_id), dict(no_id))
+    with _path(tmp_path).open("a", encoding="utf-8") as f:
+        f.write("not json\n\n")
+    _append(tmp_path, _msg("u1", "user", "hi"))
+
+    index = get_chat_log_index(_path(tmp_path))
+
+    keys = index.keys()
+    assert len(keys) == 3 and keys[2] == "u1"
+    assert keys[0] != keys[1]
+    assert len(index.read(keys)) == len(_full(tmp_path)) == 3
+
+
+def test_no_index_without_messages(tmp_path):
+    assert get_chat_log_index(_path(tmp_path)) is None
+    _path(tmp_path).parent.mkdir(parents=True)
+    _path(tmp_path).write_text("", encoding="utf-8")
+    assert get_chat_log_index(_path(tmp_path)) is None

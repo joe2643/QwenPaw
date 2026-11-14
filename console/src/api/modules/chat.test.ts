@@ -201,6 +201,19 @@ describe("chatApi CRUD", () => {
     );
   });
 
+  it("getChat can ask for one page of the history", async () => {
+    await chatApi.getChat("chat-1", { limit: 30, before: "m 1" });
+    expect(request).toHaveBeenCalledWith(
+      "/chats/chat-1?limit=30&before=m+1",
+      expect.objectContaining({ signal: undefined }),
+    );
+    await chatApi.getChat("chat-1", { since: "m2" });
+    expect(request).toHaveBeenLastCalledWith(
+      "/chats/chat-1?since=m2",
+      expect.objectContaining({ signal: undefined }),
+    );
+  });
+
   it("getChat can exclude PawApp-owned dialogue history", async () => {
     await chatApi.getChat("chat-1", { include_app_owned: false });
     expect(request).toHaveBeenCalledWith(

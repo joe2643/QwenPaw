@@ -4,6 +4,7 @@ import { buildAuthHeaders } from "../authHeaders";
 import type {
   ChatSpec,
   ChatHistory,
+  ChatHistoryPageParams,
   ChatResolution,
   ChatDeleteResponse,
   ChatUpdateRequest,
@@ -107,7 +108,10 @@ export const chatApi = {
 
   getChat: (
     chatId: string,
-    options?: { signal?: AbortSignal; include_app_owned?: boolean },
+    options?: {
+      signal?: AbortSignal;
+      include_app_owned?: boolean;
+    } & ChatHistoryPageParams,
   ) => {
     const searchParams = new URLSearchParams();
     if (options?.include_app_owned !== undefined)
@@ -115,6 +119,12 @@ export const chatApi = {
         "include_app_owned",
         String(options.include_app_owned),
       );
+    if (options?.limit !== undefined)
+      searchParams.append("limit", String(options.limit));
+    if (options?.before !== undefined)
+      searchParams.append("before", options.before);
+    if (options?.since !== undefined)
+      searchParams.append("since", options.since);
     const query = searchParams.toString();
     return request<ChatHistory>(
       `/chats/${encodeURIComponent(chatId)}${query ? `?${query}` : ""}`,
