@@ -12,6 +12,7 @@ export interface HarnessProvider {
     username?: string | null;
     email?: string | null;
     planType?: string;
+    plan?: string | null;
   } | null;
   runtime_path: string | null;
   runtime_source: string | null;

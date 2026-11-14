@@ -181,6 +181,64 @@ PROVIDER_CATALOG = (
             ],
         ),
     ),
+    ProviderCatalogItem(
+        "agy",
+        "Antigravity",
+        False,
+        HarnessCapabilities(
+            authentication=True,
+            model_selection=True,
+            reasoning_effort=True,
+            reasoning_stream=True,
+            tool_stream=True,
+            session_resume=True,
+            attachments=True,
+            qwenpaw_mcp_projection=True,
+            approval_presets=[
+                HarnessApprovalPreset(
+                    id="ask",
+                    name="Ask before actions",
+                    description=(
+                        "Ask before file changes and command execution."
+                    ),
+                    settings={"permission_mode": "default"},
+                ),
+                HarnessApprovalPreset(
+                    id="accept-edits",
+                    name="Accept edits",
+                    description=(
+                        "Allow file edits in the workspace and ask before "
+                        "commands."
+                    ),
+                    settings={"permission_mode": "accept-edits"},
+                ),
+                HarnessApprovalPreset(
+                    id="plan",
+                    name="Plan only",
+                    description="Plan carefully before executing a task.",
+                    settings={"permission_mode": "plan"},
+                ),
+                HarnessApprovalPreset(
+                    id="auto",
+                    name="Automatic",
+                    description=(
+                        "Allow edits and safe commands; ask before "
+                        "irreversible actions."
+                    ),
+                    settings={"permission_mode": "auto"},
+                ),
+                HarnessApprovalPreset(
+                    id="full-access",
+                    name="Full access",
+                    description=(
+                        "Approve every permission request without "
+                        "confirmation."
+                    ),
+                    settings={"permission_mode": "bypassPermissions"},
+                ),
+            ],
+        ),
+    ),
 )
 
 
@@ -198,7 +256,7 @@ def adapter_config_key(
 ) -> tuple[Any, ...]:
     """Return settings that require recreating one provider adapter."""
     values = settings or {}
-    if provider_id in {"codex", "qoder"}:
+    if provider_id in {"codex", "qoder", "agy"}:
         return (str(values.get("binary") or "").strip(),)
     return ()
 
@@ -221,6 +279,12 @@ def create_adapter(
                 raise
             return MissingDependencyAdapter("qoder", "Qoder")
         return QoderAdapter(state_dir=state_dir, binary=binary)
+    if provider_id == "agy":
+        binary = str((settings or {}).get("binary") or "").strip() or None
+        # Imported on first use: it loads the ACP SDK.
+        from .agy.adapter import AgyAdapter
+
+        return AgyAdapter(state_dir=state_dir, binary=binary)
     raise ValueError(f"Unsupported third-party agent backend: {provider_id}")
 
 

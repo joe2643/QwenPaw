@@ -343,4 +343,59 @@ describe("AgentBackendFields", () => {
       screen.queryByText("agent.backend.qoderConnect"),
     ).not.toBeInTheDocument();
   });
+
+  it("selects Antigravity and displays its plan when authenticated", async () => {
+    vi.mocked(harnessApi.status).mockImplementation(async (providerId) => ({
+      ...mockProvider,
+      id: providerId,
+      name: providerId === "agy" ? "Antigravity" : "Codex",
+      authenticated: providerId === "agy",
+      account:
+        providerId === "agy"
+          ? { type: "google", plan: "Google AI Ultra" }
+          : mockProvider.account,
+      runtime_path:
+        providerId === "agy"
+          ? "/home/user/.local/bin/agy"
+          : mockProvider.runtime_path,
+      runtime_source: "local-bin",
+    }));
+    renderWithProviders(<BackendForm />);
+    fireEvent.click(screen.getByText("agent.backend.thirdPartyTitle"));
+    fireEvent.click(screen.getByText("Antigravity"));
+
+    expect(
+      await screen.findByText(
+        "Antigravity CLI authenticated · Google AI Ultra",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("agent.backend.agyConnect"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("displays runtime probe error when installed but unauthenticated", async () => {
+    vi.mocked(harnessApi.status).mockImplementation(async (providerId) => ({
+      ...mockProvider,
+      id: providerId,
+      name: providerId === "agy" ? "Antigravity" : "Codex",
+      installed: true,
+      authenticated: false,
+      account: null,
+      error:
+        providerId === "agy"
+          ? "Antigravity CLI speaks ACP protocol version 2; this backend needs 1."
+          : null,
+    }));
+    renderWithProviders(<BackendForm />);
+    fireEvent.click(screen.getByText("agent.backend.thirdPartyTitle"));
+    fireEvent.click(screen.getByText("Antigravity"));
+
+    expect(
+      await screen.findByText(
+        "Antigravity CLI speaks ACP protocol version 2; this backend needs 1.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByText("agent.backend.agyAuthHint")).toBeInTheDocument();
+  });
 });

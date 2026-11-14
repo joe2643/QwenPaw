@@ -26,7 +26,7 @@ import styles from "./AgentBackendFields.module.less";
 
 const POLL_INTERVAL_MS = 2_000;
 
-type ProviderId = "codex" | "qoder";
+type ProviderId = "codex" | "qoder" | "agy";
 
 interface ProviderOption {
   id: ProviderId;
@@ -68,6 +68,19 @@ const PROVIDERS: ProviderOption[] = [
     notFoundKey: "agent.backend.qoderNotFound",
     authHintKey: "agent.backend.qoderAuthHint",
     connectKey: "agent.backend.qoderConnect",
+  },
+  {
+    id: "agy",
+    name: "Antigravity",
+    hintKey: "agent.backend.agyHint",
+    accountKey: "agent.backend.agyAccount",
+    binaryKey: "agent.backend.agyBinary",
+    binaryHelpKey: "agent.backend.agyBinaryHelp",
+    binaryPlaceholderKey: "agent.backend.agyBinaryPlaceholder",
+    detectedKey: "agent.backend.agyDetectedBinary",
+    notFoundKey: "agent.backend.agyNotFound",
+    authHintKey: "agent.backend.agyAuthHint",
+    connectKey: "agent.backend.agyConnect",
   },
 ];
 
@@ -211,7 +224,9 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
   const chatGptAuthenticated =
     provider?.authenticated && accountType === "chatgpt";
   const accountIdentity =
-    provider?.account?.email ?? provider?.account?.username;
+    provider?.account?.email ??
+    provider?.account?.username ??
+    provider?.account?.plan;
 
   const selectBackend = useCallback(
     (next: AgentBackend) => {
@@ -446,6 +461,11 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
                 )}
               </div>
             </div>
+            {!provider?.authenticated &&
+              provider?.installed &&
+              provider.error && (
+                <p className={styles.authError}>{provider.error}</p>
+              )}
             {!provider?.authenticated && provider?.installed && (
               <p className={styles.authHint}>
                 {t(selectedProvider.authHintKey)}
