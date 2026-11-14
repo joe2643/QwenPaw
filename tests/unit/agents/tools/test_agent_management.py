@@ -1193,6 +1193,88 @@ async def test_submit_to_agent_string_timeout_reaches_submit(monkeypatch):
     assert "[TIMEOUT: 30s]" in response.content[0].text
 
 
+def _capture_submit(monkeypatch) -> dict:
+    captured: dict = {}
+
+    def fake_submit(_base, payload, agent_id, _timeout, task_timeout=None):
+        captured["payload"] = payload
+        captured["agent_id"] = agent_id
+        return {
+            "task_id": "task-xyz",
+            "timeout": task_timeout,
+            "notify": "notify_on_finish" in payload,
+        }
+
+    monkeypatch.setattr(
+        agent_management,
+        "submit_agent_chat_task",
+        fake_submit,
+    )
+    monkeypatch.setattr(
+        agent_management,
+        "agent_exists",
+        lambda _to_agent, _base_url=None: True,
+    )
+    from qwenpaw.app import agent_context
+
+    for name, value in {
+        "agent_id": "default",
+        "session_id": "whatsapp:+100",
+        "root_session_id": "whatsapp:+100",
+        "user_id": "+100",
+        "channel": "whatsapp",
+        "channel_meta": {"chat_jid": "100@s.whatsapp.net"},
+    }.items():
+        monkeypatch.setattr(
+            agent_context,
+            f"get_current_{name}",
+            lambda value=value: value,
+        )
+    return captured
+
+
+async def test_submit_to_agent_asks_to_be_woken_in_its_conversation(
+    monkeypatch,
+):
+    captured = _capture_submit(monkeypatch)
+
+    response = await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="do work",
+    )
+
+    assert captured["payload"]["notify_on_finish"] == {
+        "agent_id": "default",
+        "session_id": "whatsapp:+100",
+        "user_id": "+100",
+        "channel": "whatsapp",
+        "channel_meta": {"chat_jid": "100@s.whatsapp.net"},
+        "depth": 1,
+    }
+    text = response.content[0].text
+    assert "you will be woken up to handle it" in text
+    assert "Do NOT wait or poll" in text
+
+
+@pytest.mark.parametrize("notify", [False, "false", "0"])
+async def test_submit_to_agent_without_notification_keeps_polling_advice(
+    monkeypatch,
+    notify,
+):
+    captured = _capture_submit(monkeypatch)
+
+    response = await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="do work",
+        notify=notify,
+    )
+
+    assert "notify_on_finish" not in captured["payload"]
+    text = response.content[0].text
+    assert "Wait at least 30 seconds, then check with:" in text
+    assert "woken up" not in text
+
+
 async def test_submit_to_agent_invalid_timeout_returns_error(monkeypatch):
     called = {"submit": False}
 
@@ -2409,3 +2491,44 @@ def test_spawn_subagent_schema_accepts_timeout_string_and_omission():
     jsonschema.validate({"task": "do work", "timeout": "1800"}, schema)
     jsonschema.validate({"task": "do work", "timeout": 1800}, schema)
     jsonschema.validate({"task": "do work"}, schema)
+
+
+async def test_submit_to_agent_notify_none_still_enables_wakeup(monkeypatch):
+    from qwenpaw.app.task_wake import WakeTarget
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        agent_management,
+        "agent_exists",
+        lambda _to_agent, _base_url=None: True,
+    )
+    monkeypatch.setattr(
+        "qwenpaw.app.task_wake.current_wake_target",
+        lambda: WakeTarget(
+            agent_id="caller-agent",
+            session_id="caller-session",
+            user_id="user-1",
+            channel="console",
+        ),
+    )
+
+    def fake_submit(_base, payload, _agent_id, _timeout, task_timeout=None):
+        captured["payload"] = payload
+        captured["task_timeout"] = task_timeout
+        return {"task_id": "task-123", "status": "queued"}
+
+    monkeypatch.setattr(
+        agent_management,
+        "submit_agent_chat_task",
+        fake_submit,
+    )
+
+    res = await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="run job",
+        notify=None,
+    )
+    assert "[TASK_ID: task-123]" in res.content[0].text
+    assert captured["payload"]["notify_on_finish"]["session_id"] == (
+        "caller-session"
+    )

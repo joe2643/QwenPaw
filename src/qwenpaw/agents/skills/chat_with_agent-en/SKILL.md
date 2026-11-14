@@ -34,7 +34,7 @@ If the **user explicitly asks to talk to a specific agent**, you should also use
 2. **If you can complete the task yourself, do not call another agent**
 3. **When continuing a conversation, you must pass `session_id`**
 4. **By default, prefer using `list_agents()` and `chat_with_agent(...)` for foreground conversations — do not resort to other methods**
-5. **If the task should run in the background, use `submit_to_agent(...)` to submit it, then `check_agent_task(...)` to check the status**
+5. **If the task should run in the background, use `submit_to_agent(...)` to submit it. Its result comes back to your conversation as a system notification when it finishes, so do not wait or poll; `check_agent_task(...)` is for looking at progress before then**
 
 ## Usage Flow
 
@@ -62,6 +62,7 @@ Follow this flow strictly when using this skill:
     - Default execution budget is **3600 seconds (1 hour)** when `task_timeout` is omitted
     - For work that may exceed 1 hour, pass an explicit positive `task_timeout` in seconds
     - Numeric strings such as `"7200"` are accepted
+    - When the task finishes you are woken up with a `<system-notification>` that carries its result; pass `notify=False` to collect the result yourself instead
   - `check_agent_task(...)`: check task status by `task_id`; returns the final result when complete
     - On timeout the task finishes as failed with an error like `Task timed out after Ns` (and `code=timeout` in the API payload)
 

@@ -34,7 +34,7 @@ metadata:
 2. **如果你自己能完成，就不要调用其他 agent**
 3. **需要保留上下文续聊时，必须传 `session_id`**
 4. **默认优先使用 `list_agents()` 和 `chat_with_agent(...)` 进行前台对话，不要绕到别的方式**
-5. **如果任务需要后台执行，使用 `submit_to_agent(...)` 提交，再用 `check_agent_task(...)` 查询状态**
+5. **如果任务需要后台执行，使用 `submit_to_agent(...)` 提交。任务完成后，结果会以系统通知的形式送回你的对话，不需要等待或轮询；`check_agent_task(...)` 只用于在完成前查看进度**
 
 ## 使用流程
 
@@ -62,6 +62,7 @@ metadata:
     - 省略 `task_timeout` 时，默认执行预算为 **3600 秒（1 小时）**
     - 预计超过 1 小时的任务，请显式传入正数秒
     - 也接受数字字符串，例如 `"7200"`
+    - 任务完成时你会被一条带有结果的 `<system-notification>` 唤醒；如需自行取回结果，可传入 `notify=False`
   - `check_agent_task(...)`：通过 `task_id` 查询任务状态，完成时返回最终结果
     - 超时后任务会以失败结束，错误类似 `Task timed out after Ns`（API 载荷中带 `code=timeout`）
 

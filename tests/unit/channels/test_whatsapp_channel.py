@@ -3482,3 +3482,70 @@ def test_keep_go_client_on_gc_detaches_the_stop_hook():
     gc.collect()
     assert stopped == []
     _wa_mod.keep_go_client_on_gc(object())  # neonize<0.5: nothing to detach
+
+
+# ---------------------------------------------------------------------
+# Requests that did not come from a WhatsApp message
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_synthetic_request_is_answered_in_the_chat_its_meta_names():
+    """A background-task notice is queued as a request built from the
+    conversation it belongs to: it has the chat's metadata but none of the
+    per-message handles (typing, ack, raw message) a real inbound carries.
+    The reply must still go to that chat."""
+    from qwenpaw.schemas import (
+        ContentType,
+        Event,
+        Message,
+        MessageType,
+        Role,
+        RunStatus,
+        TextContent,
+    )
+
+    async def _process(_request):
+        yield Event(
+            object="message",
+            status=RunStatus.Completed,
+            type="message.completed",
+            id="reply-1",
+            created_at=1234567890,
+            message=Message(
+                type=MessageType.MESSAGE,
+                role=Role.ASSISTANT,
+                content=[
+                    TextContent(type=ContentType.TEXT, text="Done."),
+                ],
+            ),
+        )
+
+    ch = _make_channel(process=_process)
+    ch.send_content_parts = AsyncMock()
+    meta = {
+        "platform": "whatsapp",
+        "chat_jid": "120363000000000000@g.us",
+        "is_group": True,
+        "task_wake_depth": 1,
+    }
+    request = ch.build_agent_request_from_user_content(
+        channel_id=ch.channel,
+        sender_id="+85200000000",
+        session_id="whatsapp:group:120363000000000000@g.us",
+        content_parts=[
+            TextContent(
+                type=ContentType.TEXT,
+                text="<system-notification>done</system-notification>",
+            ),
+        ],
+        channel_meta=meta,
+    )
+    request.channel_meta = meta
+
+    await ch._consume_request(request, request)
+
+    ch.send_content_parts.assert_awaited()
+    assert (
+        ch.send_content_parts.await_args.args[0] == "120363000000000000@g.us"
+    )

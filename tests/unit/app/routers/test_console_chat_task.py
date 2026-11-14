@@ -431,3 +431,164 @@ async def test_forked_task_stays_running_until_worktree_is_finalized(
     finally:
         (fork.worktree / ".hook-release").touch(exist_ok=True)
         await asyncio.gather(background_task, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------
+# Telling the submitter that the task finished
+# ---------------------------------------------------------------------
+
+_WAKE_TARGET = {
+    "agent_id": "main-agent",
+    "session_id": "whatsapp:+100",
+    "user_id": "+100",
+    "channel": "whatsapp",
+    "channel_meta": {"chat_jid": "100@s.whatsapp.net"},
+    "depth": 1,
+}
+
+
+async def _submit_with_stream(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    stream: Any,
+    *,
+    notify: bool = True,
+    timeout: float | None = None,
+) -> tuple[dict[str, Any], list[tuple[Any, Any, str]]]:
+    """Submit a task whose worker run is ``stream``; return the endpoint's
+    answer and the notices it schedules."""
+    workspace = _Workspace(tmp_path)
+    channel = _ConsoleChannel()
+    channel.stream_one = stream  # type: ignore[method-assign]
+
+    async def _get_channel(name: str) -> Any:
+        return channel if name == "console" else None
+
+    workspace.channel_manager.get_channel = _get_channel  # type: ignore
+
+    async def _get_workspace(_request: Any) -> _Workspace:
+        return workspace
+
+    scheduled: list[tuple[Any, Any, str]] = []
+    monkeypatch.setattr(console, "get_agent_for_request", _get_workspace)
+    monkeypatch.setattr(
+        console,
+        "schedule_wake",
+        lambda manager, target, text: scheduled.append(
+            (manager, target, text),
+        ),
+    )
+    payload: dict[str, Any] = {
+        "channel": "console",
+        "user_id": "main-agent",
+        "session_id": "main-agent:to:test-agent:1",
+        "input": [
+            {
+                "role": "user",
+                "type": "message",
+                "content": [{"type": "text", "text": "run"}],
+            },
+        ],
+    }
+    if notify:
+        payload["notify_on_finish"] = dict(_WAKE_TARGET)
+    if timeout is not None:
+        payload["timeout"] = timeout
+    request = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(multi_agent_manager="the-manager"),
+        ),
+    )
+    submitted = await console.post_console_chat_task(payload, request)
+    await _wait_for_task_to_finish(submitted["task_id"])
+    # The notice is scheduled from the task's done callback.
+    await asyncio.sleep(0)
+    return submitted, scheduled
+
+
+@pytest.mark.asyncio
+async def test_finished_task_notifies_the_conversation_that_submitted_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    async def stream(_payload: Any) -> AsyncGenerator[str, None]:
+        yield (
+            'data: {"type":"message","output":[{"type":"message",'
+            '"content":[{"type":"text","text":"All done."}]}]}\n\n'
+        )
+
+    submitted, scheduled = await _submit_with_stream(
+        monkeypatch,
+        tmp_path,
+        stream,
+    )
+
+    assert submitted["notify"] is True
+    ((manager, target, text),) = scheduled
+    assert manager == "the-manager"
+    assert target.agent_id == "main-agent"
+    assert target.session_id == "whatsapp:+100"
+    assert target.channel_meta == {"chat_jid": "100@s.whatsapp.net"}
+    assert f"Background task {submitted['task_id']}" in text
+    assert 'agent "test-agent" has finished (status: completed' in text
+    assert "All done." in text
+
+
+@pytest.mark.asyncio
+async def test_failed_task_notifies_with_the_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    async def stream(_payload: Any) -> AsyncGenerator[str, None]:
+        yield 'data: {"type":"message","output":[]}\n\n'
+        raise RuntimeError("worker model is unavailable")
+
+    _submitted, scheduled = await _submit_with_stream(
+        monkeypatch,
+        tmp_path,
+        stream,
+    )
+
+    ((_manager, _target, text),) = scheduled
+    assert "(status: failed" in text
+    assert "worker model is unavailable" in text
+
+
+@pytest.mark.asyncio
+async def test_timed_out_task_notifies_that_it_timed_out(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    async def stream(_payload: Any) -> AsyncGenerator[str, None]:
+        yield 'data: {"type":"message","output":[]}\n\n'
+        await asyncio.Event().wait()
+
+    _submitted, scheduled = await _submit_with_stream(
+        monkeypatch,
+        tmp_path,
+        stream,
+        timeout=1,
+    )
+
+    ((_manager, _target, text),) = scheduled
+    assert "(status: failed" in text
+    assert "timed out" in text
+
+
+@pytest.mark.asyncio
+async def test_task_without_a_target_notifies_nobody(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    async def stream(_payload: Any) -> AsyncGenerator[str, None]:
+        yield 'data: {"type":"message","output":[]}\n\n'
+
+    submitted, scheduled = await _submit_with_stream(
+        monkeypatch,
+        tmp_path,
+        stream,
+        notify=False,
+    )
+
+    assert submitted["notify"] is False
+    assert scheduled == []

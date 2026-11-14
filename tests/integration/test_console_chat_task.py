@@ -225,3 +225,124 @@ def test_chat_task_two_submissions_produce_distinct_ids(
             assert final["status"] == "finished", (tid, final)
     finally:
         unregister_mock_provider(app_server, provider_id)
+
+
+# ================================================================== #
+# C. Waking the submitter (1 test)
+# ================================================================== #
+
+
+def _session_messages(app_server, user_id: str, session_id: str) -> list:
+    """Messages of the console chat with this session id, if it exists."""
+    chats = app_server.api_request(
+        "GET",
+        "/api/chats",
+        params={"user_id": user_id, "channel": "console"},
+        timeout=_HTTP_TIMEOUT,
+    )
+    assert chats.status_code == 200, app_server.logs_tail()
+    chat = next(
+        (item for item in chats.json() if item["session_id"] == session_id),
+        None,
+    )
+    if chat is None:
+        return []
+    history = app_server.api_request(
+        "GET",
+        f"/api/chats/{chat['id']}",
+        timeout=_HTTP_TIMEOUT,
+    )
+    assert history.status_code == 200, app_server.logs_tail()
+    return history.json().get("messages") or []
+
+
+def _message_text(message: dict) -> str:
+    return "\n".join(
+        str(part.get("text") or "")
+        for part in message.get("content") or []
+        if isinstance(part, dict)
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.p1
+def test_chat_task_wakes_the_conversation_that_submitted_it(
+    app_server,
+    mock_llm,  # pylint: disable=redefined-outer-name
+) -> None:
+    """A finished task starts a turn in the submitter's own conversation.
+
+    Test purpose:
+      - ``notify_on_finish`` names the conversation ``submit_to_agent`` was
+        called from.  When the task finishes, that conversation receives a
+        system notification carrying the worker's result, and the agent
+        answers it without anybody polling.
+
+    API endpoints:
+    - POST /api/console/chat/task
+    - GET  /api/chats, GET /api/chats/{chat_id}
+    """
+    _srv, mock_url = mock_llm
+    unregister_mock_provider(app_server, MOCK_LLM_PROVIDER_ID)
+    provider_id = register_mock_provider(app_server, mock_url)
+    submitter_user = "integ-tc-wake-submitter"
+    submitter_session = "main-integ-tc-wake"
+    body = {
+        "channel": "console",
+        "user_id": "default",
+        "session_id": "default:to:default:integ-tc-wake",
+        "input": [
+            {
+                "role": "user",
+                "type": "message",
+                "content": [{"type": "text", "text": "do the long task"}],
+            },
+        ],
+        "notify_on_finish": {
+            "agent_id": "default",
+            "session_id": submitter_session,
+            "user_id": submitter_user,
+            "channel": "console",
+            "channel_meta": {},
+            "depth": 1,
+        },
+    }
+    try:
+        submit_resp = app_server.api_request(
+            "POST",
+            "/api/console/chat/task",
+            json=body,
+            timeout=_HTTP_TIMEOUT,
+        )
+        assert submit_resp.status_code == 200, app_server.logs_tail()
+        submitted = submit_resp.json()
+        assert submitted["notify"] is True, submitted
+        task_id = submitted["task_id"]
+        _wait_task_finished(app_server, task_id, timeout=25.0)
+
+        # Nothing asks for the result: the notice arrives on its own and
+        # the submitter's agent replies to it.
+        deadline = time.time() + 30.0
+        messages: list = []
+        while time.time() < deadline:
+            messages = _session_messages(
+                app_server,
+                submitter_user,
+                submitter_session,
+            )
+            if any(m.get("role") == "assistant" for m in messages):
+                break
+            time.sleep(0.3)
+        notices = [
+            _message_text(m) for m in messages if m.get("role") == "user"
+        ]
+        assert len(notices) == 1, (messages, app_server.logs_tail())
+        assert notices[0].startswith("<system-notification>"), notices
+        assert f"Background task {task_id}" in notices[0]
+        assert "<worker-output>" in notices[0]
+        assert 'agent "default" has finished (status: completed' in notices[0]
+        assert any(
+            m.get("role") == "assistant" for m in messages
+        ), app_server.logs_tail()
+    finally:
+        unregister_mock_provider(app_server, provider_id)

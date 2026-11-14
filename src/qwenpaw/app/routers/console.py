@@ -42,6 +42,7 @@ from ...config.config import ModelSlotConfig, load_agent_config
 from ...utils.io_utils import run_sync_io
 from ...utils.logging import LOG_FILE_PATH, sanitize_log_value
 from ..agent_context import get_agent_for_request
+from ..task_wake import WakeTarget, build_notification, schedule_wake
 from ..approvals.display import approval_display_fields
 from ..chats.models import ChatUpdate
 from ..chats.title_generator import generate_and_update_title
@@ -342,10 +343,14 @@ def _extract_session_and_payload(request_data: Union[AgentRequest, dict]):
     # Preserve request_context (e.g. session-level approval_level)
     if isinstance(request_data, AgentRequest):
         rc = getattr(request_data, "request_context", None)
+        root_sid = getattr(request_data, "root_session_id", None)
     else:
         rc = request_data.get("request_context")
+        root_sid = request_data.get("root_session_id")
     if isinstance(rc, dict) and rc:
         meta["request_context"] = rc
+    if isinstance(root_sid, str) and root_sid.strip():
+        meta["root_session_id"] = root_sid.strip()
 
     native_payload = {
         "channel_id": channel_id,
@@ -1214,6 +1219,21 @@ async def post_console_chat_task(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     task_id = f"task-{uuid.uuid4().hex[:12]}"
+    # Task-only field, like ``timeout``: the conversation to tell when the
+    # task finishes.  It is not part of the worker's request.
+    wake_target = WakeTarget.from_payload(
+        request_data.pop("notify_on_finish", None),
+    )
+    # Only a submission that asks to be told needs the other agents.
+    agent_manager = (
+        getattr(
+            getattr(getattr(request, "app", None), "state", None),
+            "multi_agent_manager",
+            None,
+        )
+        if wake_target is not None
+        else None
+    )
     native_payload = _extract_session_and_payload(request_data)
     session_id = console_channel.resolve_session_id(
         sender_id=native_payload["sender_id"],
@@ -1421,10 +1441,39 @@ async def post_console_chat_task(
 
     atask.add_done_callback(_stop_timeout_guard)
 
+    will_notify = wake_target is not None and agent_manager is not None
+
+    def _notify_submitter(_task: asyncio.Task) -> None:
+        if bg.status != "finished":
+            # The server is shutting down mid-task: there is no result.
+            return
+        elapsed = (
+            bg.finished_at - bg.started_at
+            if bg.finished_at and bg.started_at
+            else None
+        )
+        schedule_wake(
+            agent_manager,
+            wake_target,
+            build_notification(
+                task_id=task_id,
+                worker_agent=workspace.agent_id,
+                result=bg.result,
+                elapsed_seconds=elapsed,
+            ),
+        )
+
+    if will_notify:
+        atask.add_done_callback(_notify_submitter)
+
     async with _bg_lock:
         _bg_tasks[task_id] = bg
 
-    return {"task_id": task_id, "timeout": effective_timeout}
+    return {
+        "task_id": task_id,
+        "timeout": effective_timeout,
+        "notify": will_notify,
+    }
 
 
 @router.get(

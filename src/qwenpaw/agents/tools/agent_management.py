@@ -564,6 +564,22 @@ def format_background_submission_text(
     timeout = task_result.get("timeout")
     if timeout is not None:
         lines.append(f"[TIMEOUT: {timeout}s]")
+    if task_result.get("notify"):
+        lines.extend(
+            [
+                "",
+                "Task submitted successfully.",
+                "The subagent is working autonomously. Its result will be "
+                "delivered to this conversation as a system notification "
+                "when it finishes, and you will be woken up to handle it.",
+                "Do NOT wait or poll: carry on with other work, or end "
+                "your turn now.",
+                "To look at progress before then, or if the notification "
+                "has not come by the time you need the result: "
+                f"check_agent_task(task_id='{task_id}')",
+            ],
+        )
+        return "\n".join(lines)
     lines.extend(
         [
             "",
@@ -769,12 +785,15 @@ async def submit_to_agent(
     text: str,
     session_id: Optional[str] = None,
     task_timeout: float | int | str | None = None,
+    notify: bool | str | None = True,
 ) -> ToolChunk:
     """Submit a background message to another configured agent.
 
     This tool is the background-task counterpart to ``chat_with_agent``. It
     submits the request and returns immediately with task metadata instead of
-    waiting for the target agent to finish.
+    waiting for the target agent to finish. When the task finishes, its
+    result is delivered to this conversation as a system notification and
+    you are woken up to handle it, so there is no need to wait or poll.
 
     Args:
         to_agent (`str`):
@@ -792,6 +811,10 @@ async def submit_to_agent(
             ``DEFAULT_STREAM_TASK_TIMEOUT_SECONDS`` (3600). Must be a
             positive value when provided; pass a larger explicit value for
             long-running tasks.
+        notify (`bool`, optional):
+            Deliver the result to this conversation when the task finishes
+            (default). Pass ``False`` to collect the result yourself with
+            ``check_agent_task``.
 
     Returns:
         `ToolChunk`:
@@ -848,6 +871,13 @@ async def submit_to_agent(
         root_session_id=final_root_session,
     )
 
+    if _wants_notification(notify):
+        from ...app.task_wake import current_wake_target
+
+        wake_target = current_wake_target()
+        if wake_target is not None:
+            request_payload["notify_on_finish"] = wake_target.to_payload()
+
     result = await asyncio.to_thread(
         submit_agent_chat_task,
         None,
@@ -859,6 +889,18 @@ async def submit_to_agent(
     return _tool_text_response(
         format_background_submission_text(result, final_session_id),
     )
+
+
+def _wants_notification(notify: Any) -> bool:
+    """Read ``notify``; models sometimes send booleans as text or null."""
+    if notify is None:
+        return True
+    if isinstance(notify, str):
+        stripped = notify.strip().lower()
+        if not stripped:
+            return True
+        return stripped not in {"false", "0", "no", "off"}
+    return bool(notify)
 
 
 @tool_descriptor(
