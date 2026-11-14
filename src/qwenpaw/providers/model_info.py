@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal
+from typing import Any, Dict, List, Literal, get_args
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -30,6 +30,13 @@ def release_date(value: Any) -> str | None:
         return date.astimezone(timezone.utc).isoformat()
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def _accepts_none(annotation: Any) -> bool:
+    """Whether a field annotation allows None (``X | None``, ``Any``)."""
+    if annotation is Any or annotation is None or annotation is type(None):
+        return True
+    return type(None) in get_args(annotation)
 
 
 class ModelInfo(BaseModel):
@@ -179,6 +186,32 @@ class ModelInfo(BaseModel):
         "back in subsequent turns. When False the formatter omits "
         "reasoning_content from assistant wire messages.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_nulls_for_required_values(cls, data: Any) -> Any:
+        """Read ``null`` for a field that cannot be None as "not set".
+
+        Provider files written by an earlier build can hold
+        ``effective_max_input_length: null``.  One such value failed the
+        whole provider file, which then loaded as if it had never been
+        saved, and the next save replaced it: a custom provider vanished and
+        a built-in one lost its added models.
+        """
+        if not isinstance(data, dict):
+            return data
+        dropped = [
+            name
+            for name, value in data.items()
+            if value is None
+            and name in cls.model_fields
+            and not _accepts_none(cls.model_fields[name].annotation)
+        ]
+        if not dropped:
+            return data
+        return {
+            name: value for name, value in data.items() if name not in dropped
+        }
 
     @model_validator(mode="before")
     @classmethod
