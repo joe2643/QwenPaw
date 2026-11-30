@@ -158,7 +158,13 @@ def _detect_mime(data: bytes) -> str:
 
 def _markdown_to_signal(text: str) -> tuple[str, List[Dict[str, Any]]]:
     """Convert a limited markdown subset to plain text + Signal text-style
-    ranges (BOLD, ITALIC, MONOSPACE, STRIKETHROUGH)."""
+    ranges (BOLD, ITALIC, MONOSPACE, STRIKETHROUGH, SPOILER).
+
+    ``||text||`` becomes a SPOILER range (tap-to-reveal), matching the
+    Discord/Telegram convention.  The bars must hug non-space text so
+    shell snippets such as ``a || b`` are left alone.  Styles do not
+    nest: markdown inside a spoiler stays literal.
+    """
     text = re.sub(r"^#{1,6}\s+(.+)$", r"**\1**", text, flags=re.MULTILINE)
 
     patterns = [
@@ -169,6 +175,7 @@ def _markdown_to_signal(text: str) -> tuple[str, List[Dict[str, Any]]]:
         (re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)"), "ITALIC"),
         (re.compile(r"(?<!_)_(?!_)(.+?)(?<!_)_(?!_)"), "ITALIC"),
         (re.compile(r"~~(.+?)~~"), "STRIKETHROUGH"),
+        (re.compile(r"\|\|(?=\S)(.+?)(?<=\S)\|\|", re.DOTALL), "SPOILER"),
     ]
     all_matches: List[tuple[int, int, str, str]] = []
     for pat, style in patterns:

@@ -318,6 +318,29 @@ async def test_install_sticker_pack_surfaces_rpc_failure(
     assert "addStickerPack failed" in res.content[0].text
 
 
+async def test_install_sticker_pack_timeout_is_not_reported_as_failure(
+    fake_channel,
+    monkeypatch,
+) -> None:
+    """A timed-out install may still finish inside signal-cli, so the
+    tool must say "check before retrying" instead of "failed", and must
+    not record the pack as installed."""
+    from qwenpaw.app.channels.signal import sticker_pack_registry
+
+    upsert = AsyncMock()
+    monkeypatch.setattr(sticker_pack_registry, "upsert_pack", upsert)
+    fake_channel.client.add_sticker_pack.side_effect = TimeoutError()
+
+    res = await st.signal_install_sticker_pack("PACKID", "PACKKEY")
+
+    text = res.content[0].text
+    assert "timed out" in text
+    assert "may still finish" in text
+    assert "addStickerPack failed" not in text
+    fake_channel.client.add_sticker_pack.assert_awaited_once()
+    upsert.assert_not_awaited()
+
+
 # ─────────────────────────── create ────────────────────────────────
 
 
@@ -669,6 +692,25 @@ async def test_send_sticker_surfaces_rpc_failure(fake_channel) -> None:
     assert "failed" in res.content[0].text
 
 
+async def test_send_sticker_timeout_warns_against_resend(fake_channel) -> None:
+    """A timed-out send may already be delivered: the tool must tell the
+    agent not to resend, and must not resend by itself."""
+    fake_channel.client.send_sticker_message.side_effect = TimeoutError()
+
+    res = await st.signal_send_sticker(
+        "PACKID",
+        4,
+        "GROUPBASE64==",
+        is_group=True,
+    )
+
+    text = res.content[0].text
+    assert "timed out" in text
+    assert "Do NOT resend" in text
+    assert "failed" not in text
+    fake_channel.client.send_sticker_message.assert_awaited_once()
+
+
 # ─────────────────────────── channel-missing error path ─────────────
 
 
@@ -955,11 +997,18 @@ async def test_add_stickers_to_pack_merges_existing_and_new(
     assert payload["stickers"][0]["source_path"] == f"pack:{base_pack_id}:0"
     assert payload["stickers"][1]["source_path"] == f"pack:{base_pack_id}:1"
     assert payload["stickers"][2]["source_path"] == str(new_src)
+    # Existing pack bytes are re-uploaded as fetched; the new WebP
+    # input is auto-transcoded to PNG (same rule as create).
+    assert [s["transcoded"] for s in payload["stickers"]] == [
+        False,
+        False,
+        True,
+    ]
     # Staging dir should have the three numbered files + manifest.
     staged = Path(payload["staged_at"])
     assert (staged / "0.webp").is_file()
     assert (staged / "1.webp").is_file()
-    assert (staged / "2.webp").is_file()
+    assert (staged / "2.png").is_file()
     assert (staged / "manifest.json").is_file()
     manifest = json.loads((staged / "manifest.json").read_text())
     # Same manifest contract as create: ``file``/``contentType``/
@@ -968,8 +1017,65 @@ async def test_add_stickers_to_pack_merges_existing_and_new(
     assert manifest["stickers"] == [
         {"file": "0.webp", "contentType": "image/webp", "emoji": "🦀"},
         {"file": "1.webp", "contentType": "image/webp", "emoji": "🐚"},
-        {"file": "2.webp", "contentType": "image/webp", "emoji": "🦀"},
+        {"file": "2.png", "contentType": "image/png", "emoji": "🦀"},
     ]
+
+
+async def test_add_stickers_to_pack_transcodes_animated_webp_to_apng(
+    fake_channel,
+    tmp_path,
+) -> None:
+    """Growing a pack with an animated WebP must stage an APNG, not
+    the raw WebP: Signal Android only shows the first frame of an
+    animated WebP sticker.  Hit for real on 2026-11-30 — the grown
+    pack's new entry was uploaded as WebP and stopped animating."""
+    base_pack_id = "BASEANIM"
+    fake_channel.client.list_sticker_packs.return_value = [
+        {
+            "packId": base_pack_id,
+            "title": "Crabs",
+            "author": "Bob",
+            "stickers": [{"id": 0, "emoji": "🦀"}],
+        },
+    ]
+
+    async def _fake_get(pack_id, sid, dest_dir, **_kw):
+        from PIL import Image
+
+        p = dest_dir / f"old_{sid}.png"
+        Image.new("RGBA", (512, 512), (10, 20, 30, 255)).save(p, "PNG")
+        return p
+
+    fake_channel.client.get_sticker = _fake_get
+    fake_channel.client.upload_sticker_pack.return_value = (
+        "https://signal.art/addstickers/#pack_id=ANIMPACK&pack_key=AKEY"
+    )
+
+    src = _write_real_animated_webp(tmp_path / "anim.webp", frames=4)
+    res = await st.signal_add_stickers_to_pack(
+        base_pack_id,
+        new_stickers=[{"path": str(src), "emoji": "🌀"}],
+    )
+    text = res.content[0].text
+    payload = json.loads(text[text.index("{") :])
+    assert payload["pack_id"] == "ANIMPACK"
+    new_entry = payload["stickers"][1]
+    assert new_entry["transcoded"] is True
+    assert new_entry["source_path"] == str(src)
+
+    staged = Path(payload["staged_at"])
+    apng = staged / "1.png"
+    assert apng.is_file()
+    assert not (staged / "1.webp").exists()
+    data = apng.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert b"acTL" in data, "animation lost — staged file is not APNG"
+    manifest = json.loads((staged / "manifest.json").read_text())
+    assert manifest["stickers"][1] == {
+        "file": "1.png",
+        "contentType": "image/png",
+        "emoji": "🌀",
+    }
 
 
 async def test_add_stickers_to_pack_rejects_missing_base(

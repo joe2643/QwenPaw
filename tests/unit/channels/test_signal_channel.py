@@ -153,6 +153,31 @@ def test_markdown_monospace_and_italic() -> None:
     assert kinds == ["ITALIC", "MONOSPACE"]
 
 
+def test_markdown_double_bar_becomes_spoiler() -> None:
+    plain, styles = _markdown_to_signal("佢係 ||最終頭目|| 嚟㗎")
+    assert plain == "佢係 最終頭目 嚟㗎"
+    assert styles == [{"start": 3, "length": 4, "style": "SPOILER"}]
+
+
+def test_markdown_spoiler_can_span_lines() -> None:
+    plain, styles = _markdown_to_signal("||line one\nline two|| end")
+    assert plain == "line one\nline two end"
+    assert styles == [{"start": 0, "length": 17, "style": "SPOILER"}]
+
+
+def test_markdown_shell_or_is_not_spoiler() -> None:
+    text = "run a || b || c"
+    plain, styles = _markdown_to_signal(text)
+    assert plain == text
+    assert styles == []
+
+
+def test_markdown_bars_inside_code_stay_monospace() -> None:
+    plain, styles = _markdown_to_signal("try `||x||` now")
+    assert plain == "try ||x|| now"
+    assert styles == [{"start": 4, "length": 5, "style": "MONOSPACE"}]
+
+
 # ───────────────────────────── reply-to (quote) ──────────────────────
 
 
@@ -1220,6 +1245,58 @@ async def test_get_sticker_returns_none_without_key_when_fetch_fails(
 
     result = await client.get_sticker("PID" * 10, 0, tmp_path)
     assert result is None
+
+
+async def test_sticker_rpcs_wait_long_and_raise_on_timeout() -> None:
+    """``send`` (sticker) and ``addStickerPack`` must wait longer than the
+    15 s default, because the first send from a new pack downloads the
+    whole pack.  A timeout must surface as ``TimeoutError`` (the request
+    may still complete) instead of the ``None`` / ``False`` used for real
+    failures."""
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        _RPC_TIMEOUT,
+        SignalSubprocessClient,
+    )
+
+    client = SignalSubprocessClient(account="+1")
+    seen: List[tuple] = []
+
+    async def _slow_call(method, params=None, timeout=_RPC_TIMEOUT):
+        seen.append((method, timeout))
+        raise asyncio.TimeoutError()
+
+    client.call = _slow_call  # type: ignore[method-assign]
+
+    with pytest.raises(TimeoutError):
+        await client.send_sticker_message(
+            "GROUPBASE64==",
+            "PACKID",
+            3,
+            is_group=True,
+        )
+    with pytest.raises(TimeoutError):
+        await client.add_sticker_pack("PACKID", "PACKKEY")
+
+    assert [m for m, _ in seen] == ["send", "addStickerPack"]
+    assert all(t >= 60 for _, t in seen), seen
+
+
+async def test_sticker_rpc_errors_still_return_falsey() -> None:
+    """Non-timeout RPC errors keep the old contract: ``None`` for send,
+    ``False`` for install."""
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        SignalSubprocessClient,
+    )
+
+    client = SignalSubprocessClient(account="+1")
+
+    async def _broken_call(method, params=None, timeout=None):
+        raise RuntimeError("StickerPackNotFoundException")
+
+    client.call = _broken_call  # type: ignore[method-assign]
+
+    assert await client.send_sticker_message("+2", "PACKID", 0) is None
+    assert await client.add_sticker_pack("PACKID", "PACKKEY") is False
 
 
 # ───────────────────────── subprocess client: orphan reap ──────────

@@ -35,7 +35,16 @@ from urllib.parse import parse_qs, urlparse
 from agentscope.message import DataBlock, TextBlock, URLSource
 from agentscope.tool import ToolResponse
 
+from ...runtime.tool_registry import tool_descriptor
+
 logger = logging.getLogger(__name__)
+
+# Signal tools only make sense where a Signal channel is in play.  The
+# toolkit builder (``QwenPawLocalWorkspace.list_tools``) hides tools
+# whose ``requires_channels`` metadata excludes the inbound channel,
+# unless ``running.allow_cross_channel_signal_tools`` is set — the 7
+# extra tools otherwise bloat WhatsApp/Discord toolkits.
+_SIGNAL_CHANNELS = ("signal", "console")
 
 # Signal's upload service caps each sticker and enforces a square
 # layout — we preflight locally so failures come back as a specific
@@ -357,6 +366,19 @@ def _prune_staging_dir(staging_root: Path, keep: Path) -> None:
 # ── Public tool functions ────────────────────────────────────────────
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    requires_sandbox=("file_read", "file_write"),
+    tool_type="file",
+    target_param="input_path",
+    policy_name="SignalPrepareStickerWebp",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Convert an image to Signal sticker format",
+    ui_icon="🖼️",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_prepare_sticker_webp(
     input_path: str,
     output_path: str | None = None,
@@ -428,6 +450,17 @@ async def signal_prepare_sticker_webp(
     return _ok_text(str(out))
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalListStickerPacks",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="List Signal sticker packs",
+    ui_icon="🗂️",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_list_sticker_packs() -> ToolResponse:
     """List sticker packs known to this agent's Signal account.
 
@@ -555,6 +588,17 @@ async def signal_list_sticker_packs() -> ToolResponse:
     return _ok_text(json.dumps(summary, ensure_ascii=False, indent=2))
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalPreviewSticker",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Preview a Signal sticker",
+    ui_icon="👀",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_preview_sticker(
     pack_id: str,
     sticker_id: int,
@@ -621,6 +665,17 @@ async def signal_preview_sticker(
     )
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalInstallStickerPack",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Install a shared Signal sticker pack",
+    ui_icon="📥",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_install_sticker_pack(
     pack_id: str,
     pack_key: str,
@@ -660,7 +715,18 @@ async def signal_install_sticker_pack(
     if not pack_id or not pack_key:
         return _err("Error: both pack_id and pack_key are required.")
 
-    ok = await channel.client.add_sticker_pack(pack_id, pack_key)
+    try:
+        ok = await channel.client.add_sticker_pack(pack_id, pack_key)
+    except TimeoutError:
+        # signal-cli keeps working on a timed-out request, so this is
+        # "unknown", not "failed".  Skip the registry write and tell
+        # the agent to check before installing again.
+        return _err(
+            f"Warning: addStickerPack for pack {pack_id[:12]} timed out "
+            "waiting for signal-cli, but the install may still finish "
+            "in the background.  Do not reinstall straight away: wait "
+            "a little, then check signal_list_sticker_packs.",
+        )
     if not ok:
         return _err(
             f"Error: addStickerPack failed for pack {pack_id[:12]}. "
@@ -696,6 +762,17 @@ async def signal_install_sticker_pack(
     )
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalCreateStickerPack",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Upload a new Signal sticker pack",
+    ui_icon="📦",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_create_sticker_pack(
     title: str,
     author: str,
@@ -1030,6 +1107,17 @@ async def signal_create_sticker_pack(
     )
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalAddStickersToPack",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Add stickers to a Signal pack",
+    ui_icon="➕",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_add_stickers_to_pack(
     base_pack_id: str,
     new_stickers: list[dict],
@@ -1108,9 +1196,24 @@ async def signal_add_stickers_to_pack(
         )
 
     # Validate new stickers up front so we never partially stage a
-    # mix.  Same collector pattern as ``signal_create_sticker_pack``.
+    # mix.  Same collector pattern as ``signal_create_sticker_pack``,
+    # including the WebP → PNG/APNG auto-transcode: Signal Android
+    # only shows the first frame of an animated WebP sticker (and
+    # static WebP renders as a voice-message blob), so a grown pack
+    # must not carry raw WebP for the new entries either.
+    import tempfile
+
+    from .sticker_convert import (
+        StickerConversionError,
+        prepare_sticker_webp,
+    )
+
+    scratch_dir = Path(
+        tempfile.mkdtemp(prefix="signal-sticker-transcode-"),
+    )
     errors: list[str] = []
-    resolved_new: list[tuple[Path, str]] = []
+    # (effective_path, emoji, original_if_transcoded)
+    resolved_new: list[tuple[Path, str, Path | None]] = []
     for idx, item in enumerate(new_stickers):
         if not isinstance(item, dict):
             errors.append(
@@ -1126,12 +1229,39 @@ async def signal_add_stickers_to_pack(
             errors.append(f"[new {idx}] 'emoji' is required")
             continue
         p = Path(str(raw_path)).expanduser().resolve()
-        err = _validate_sticker_webp(p)
+        effective_path = p
+        original_for_log: Path | None = None
+        if p.is_file():
+            try:
+                with open(p, "rb") as f:
+                    magic_pre = f.read(16)
+            except OSError as e:
+                errors.append(f"[new {idx}] could not read sticker file: {e}")
+                continue
+            if _detect_sticker_format(magic_pre) != "png":
+                try:
+                    effective_path = prepare_sticker_webp(
+                        p,
+                        output_path=scratch_dir / f"_new_{idx}.sticker.png",
+                        output_format="png",
+                    )
+                    original_for_log = p
+                except (StickerConversionError, FileNotFoundError) as e:
+                    errors.append(f"[new {idx}] transcode failed: {e}")
+                    continue
+                except Exception as e:  # Pillow UnidentifiedImageError etc.
+                    errors.append(
+                        f"[new {idx}] transcode failed: "
+                        f"{type(e).__name__}: {e}",
+                    )
+                    continue
+        err = _validate_sticker_webp(effective_path)
         if err:
             errors.append(f"[new {idx}] {err}")
             continue
-        resolved_new.append((p, emoji))
+        resolved_new.append((effective_path, emoji, original_for_log))
     if errors:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
         return _err(
             "Error: new sticker validation failed:\n  " + "\n  ".join(errors),
         )
@@ -1187,7 +1317,7 @@ async def signal_add_stickers_to_pack(
                 },
             )
 
-        for src, emoji in resolved_new:
+        for src, emoji, original in resolved_new:
             with open(src, "rb") as f:
                 new_magic = f.read(16)
             new_fmt = _detect_sticker_format(new_magic) or "webp"
@@ -1199,7 +1329,8 @@ async def signal_add_stickers_to_pack(
                 {
                     "emoji": emoji,
                     "staged_path": str(target),
-                    "source_path": str(src),
+                    "source_path": str(original or src),
+                    "transcoded": original is not None,
                     "file": target.name,
                     "contentType": new_mime,
                 },
@@ -1231,6 +1362,10 @@ async def signal_add_stickers_to_pack(
         )
     except OSError as e:
         return _err(f"Error: failed to stage combined pack: {e}")
+    finally:
+        # Transcoded copies have been copied into staging (or the
+        # staging failed); either way the scratch dir is done.
+        shutil.rmtree(scratch_dir, ignore_errors=True)
 
     url = await channel.client.upload_sticker_pack(str(manifest_path))
     if not url:
@@ -1276,6 +1411,7 @@ async def signal_add_stickers_to_pack(
                 "id": i,
                 "emoji": entry["emoji"],
                 "source_path": entry["source_path"],
+                "transcoded": entry.get("transcoded", False),
                 "staged_path": entry["staged_path"],
             }
             for i, entry in enumerate(combined)
@@ -1340,6 +1476,17 @@ def _resolve_current_signal_target() -> tuple[str, bool] | None:
     return None
 
 
+@tool_descriptor(
+    enabled_by_default=False,
+    async_execution=True,
+    tool_type="internal",
+    policy_name="SignalSendSticker",
+    default_policy="allow",
+    policy_reason="Signal sticker tool (Signal channel only)",
+    ui_description="Send a Signal sticker",
+    ui_icon="🦀",
+    requires_channels=_SIGNAL_CHANNELS,
+)
 async def signal_send_sticker(
     pack_id: str,
     sticker_id: int,
@@ -1402,12 +1549,22 @@ async def signal_send_sticker(
             )
         target, is_group = resolved
 
-    ts = await channel.client.send_sticker_message(
-        target,
-        pack_id,
-        sid,
-        is_group=is_group,
-    )
+    try:
+        ts = await channel.client.send_sticker_message(
+            target,
+            pack_id,
+            sid,
+            is_group=is_group,
+        )
+    except TimeoutError:
+        # signal-cli finishes a timed-out send in the background, so a
+        # retry here delivers the sticker twice.
+        return _err(
+            f"Warning: sending sticker {pack_id[:12]}:{sid} to "
+            f"{target[:24]} timed out waiting for signal-cli, but it may "
+            "already have been delivered.  Do NOT resend it; ask the "
+            "user whether it arrived first.",
+        )
     if ts is None:
         return _err(
             f"Error: sending sticker {pack_id[:12]}:{sid} to {target[:24]} "

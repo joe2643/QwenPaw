@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 NotifyCallback = Callable[[Dict[str, Any]], Awaitable[None]]
 
 _RPC_TIMEOUT = 15.0
+# ``send`` with a sticker and ``addStickerPack`` can block while
+# signal-cli fetches a whole pack from the sticker CDN (the first send
+# from a freshly uploaded 18-sticker pack took longer than 15 s).
+# signal-cli still finishes such a request in the background, so a
+# short timeout reported a failure for a sticker that was delivered
+# and the agent's retry sent it twice.
+_STICKER_RPC_TIMEOUT = 120.0
 _BACKOFF_START = 5.0
 _BACKOFF_MAX = 60.0
 _TERM_GRACE_SEC = 3.0
@@ -460,16 +467,31 @@ class SignalSubprocessClient:
     ) -> bool:
         """Install a sticker pack by id + key.  Equivalent to
         tapping a signal.art share link.  Idempotent — re-installing
-        an already-installed pack returns success."""
+        an already-installed pack returns success.
+
+        Raises ``TimeoutError`` when signal-cli does not answer within
+        ``_STICKER_RPC_TIMEOUT``: the install may still complete in
+        the background, so callers must not report it as a plain
+        failure.
+        """
         try:
             await self.call(
                 "addStickerPack",
                 {"uri": _sticker_pack_uri(pack_id, pack_key)},
+                timeout=_STICKER_RPC_TIMEOUT,
             )
             return True
+        except TimeoutError:
+            logger.warning(
+                "signal: addStickerPack %s timed out after %.0fs "
+                "(signal-cli may still finish it)",
+                pack_id[:12],
+                _STICKER_RPC_TIMEOUT,
+            )
+            raise
         except Exception as e:
             logger.error(
-                "signal: addStickerPack %s failed: %s",
+                "signal: addStickerPack %s failed: %r",
                 pack_id[:12],
                 e,
             )
@@ -525,6 +547,10 @@ class SignalSubprocessClient:
         must correspond to a pack the *sender* has access to (either
         installed or uploaded by this account); the recipient auto-
         fetches the sticker from Signal's sticker CDN on receipt.
+
+        Raises ``TimeoutError`` when signal-cli does not answer within
+        ``_STICKER_RPC_TIMEOUT``: the sticker may already have been
+        delivered, so callers must not retry the send.
         """
         params: Dict[str, Any] = {
             "account": self._account,
@@ -553,10 +579,24 @@ class SignalSubprocessClient:
             params["sticker"],
         )
         try:
-            result = await self.call("send", params)
+            result = await self.call(
+                "send",
+                params,
+                timeout=_STICKER_RPC_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning(
+                "signal: send sticker %s:%s to %s timed out after %.0fs "
+                "(it may still be delivered)",
+                pack_id[:12],
+                sticker_id,
+                target[:20],
+                _STICKER_RPC_TIMEOUT,
+            )
+            raise
         except Exception as e:
             logger.error(
-                "signal: send sticker %s:%s to %s failed: %s",
+                "signal: send sticker %s:%s to %s failed: %r",
                 pack_id[:12],
                 sticker_id,
                 target[:20],

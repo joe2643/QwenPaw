@@ -28,6 +28,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _channel_allows(
+    descriptor: Any,
+    agent_config: Any,
+    request_context: dict[str, Any] | None,
+) -> bool:
+    """Apply a descriptor's ``requires_channels`` metadata gate.
+
+    Tools tagged with ``requires_channels`` (currently the ``signal_*``
+    sticker tools) are only exposed when the inbound channel is listed,
+    or when the agent opts in via
+    ``running.allow_cross_channel_signal_tools``.  Calls without a
+    request context (protocol listing, UI) are never narrowed.
+    """
+    channels = (getattr(descriptor, "metadata", None) or {}).get(
+        "requires_channels",
+    )
+    if not channels or request_context is None:
+        return True
+    running = getattr(agent_config, "running", None)
+    if getattr(running, "allow_cross_channel_signal_tools", False) is True:
+        return True
+    channel = str(request_context.get("channel") or "console")
+    return channel in set(channels)
+
+
 def _is_builtin_self_authorizing_tool(name: str, descriptor: Any) -> bool:
     """Check the callable and descriptor identities of a migration tool."""
     from ...agents.tools import migration_compatibility
@@ -122,6 +147,8 @@ class QwenPawLocalWorkspace(AgentScopeLocalWorkspace):
 
         tools: list[Any] = []
         for d in descs:
+            if not _channel_allows(d, agent_config, request_context):
+                continue
             try:
                 tools.append(
                     PolicyGuardedTool(
