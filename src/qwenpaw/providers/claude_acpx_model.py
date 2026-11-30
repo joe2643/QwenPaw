@@ -726,13 +726,10 @@ class _AcpxStreamAdapter:
         # runs through submit_turn's finally (proc.stdin.close +
         # _reap), keeping the subprocess from leaking.
         for it in (self._chunk_iter, self._line_iter):
-            if it is None:
-                continue
-            aclose = getattr(it, "aclose", None)
-            if aclose is None:
+            if it is None or getattr(it, "aclose", None) is None:
                 continue
             try:
-                await aclose()
+                await it.aclose()
             except Exception as e:  # noqa: BLE001
                 logger.debug("acpx stream cleanup: %s", e)
         if commit and not self._committed:

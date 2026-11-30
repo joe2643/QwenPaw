@@ -535,6 +535,8 @@ def get_model_supports_image(current_model: Any = None) -> bool:
     except Exception:
         pass
     return False
+
+
 def get_active_model_multimodal_raw() -> bool | None:
     """Return the effective multimodal capability flag for the active model.
 

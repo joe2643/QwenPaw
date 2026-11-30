@@ -2085,12 +2085,13 @@ class SignalChannel(BaseChannel):
             attachments=[file_path],
         )
         if sent_ts:
-            type_str = {
+            mime_by_type: dict[Any, str] = {
                 ContentType.IMAGE: "image/*",
                 ContentType.VIDEO: "video/*",
                 ContentType.AUDIO: "audio/*",
                 ContentType.FILE: "application/octet-stream",
-            }.get(t, "")
+            }
+            type_str = mime_by_type.get(t, "")
             chat_bucket_out = (
                 f"g:{to_handle}" if is_group else f"dm:{to_handle}"
             )

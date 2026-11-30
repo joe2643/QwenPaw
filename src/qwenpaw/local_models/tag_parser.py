@@ -389,7 +389,7 @@ def parse_tool_calls_from_text(text: str) -> TextWithToolCalls:
         # before reporting any unclosed-tag state.
         invoke_matches = list(_INVOKE_RE.finditer(text))
         if invoke_matches:
-            tool_calls = [
+            invoke_tool_calls = [
                 tc
                 for m in invoke_matches
                 if (tc := _parse_invoke_block(m.group(1), m.group(2)))
@@ -400,7 +400,7 @@ def parse_tool_calls_from_text(text: str) -> TextWithToolCalls:
             return TextWithToolCalls(
                 text_before=text_before,
                 text_after=text_after,
-                tool_calls=tool_calls,
+                tool_calls=invoke_tool_calls,
             )
 
         # No complete blocks.  Check for an unclosed opening tag.

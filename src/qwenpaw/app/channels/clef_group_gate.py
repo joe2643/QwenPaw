@@ -758,11 +758,7 @@ async def evaluate_group_message_with_clef(
             "text": h.get("body", ""),
         }
         ts_val = h.get("ts")
-        if (
-            isinstance(ts_val, (int, float))
-            and ts_val > 1_000_000_000
-            and now >= ts_val
-        ):
+        if isinstance(ts_val, (int, float)) and 1_000_000_000 < ts_val <= now:
             item["ts_ago_s"] = int(round(now - ts_val))
         history_items.append(item)
 

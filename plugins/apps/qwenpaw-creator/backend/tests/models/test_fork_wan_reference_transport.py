@@ -159,7 +159,9 @@ def test_token_plan_generated_reference_requires_public_transport(
         lambda: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/api/v1",
     )
     monkeypatch.setattr(
-        model_config, "get_video_api_key", lambda: "sk-sp-test"
+        model_config,
+        "get_video_api_key",
+        lambda: "sk-sp-test",
     )
     monkeypatch.setattr(
         model_config,

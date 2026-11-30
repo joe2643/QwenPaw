@@ -375,7 +375,7 @@ class HarnessRuntime:
                 if raw_path
                 else None
             )
-        field_map = {
+        field_map: dict[Any, tuple[str, str]] = {
             ContentType.FILE: ("file_url", "url"),
             ContentType.AUDIO: ("data", "audio_url"),
             ContentType.VIDEO: ("video_url", "url"),

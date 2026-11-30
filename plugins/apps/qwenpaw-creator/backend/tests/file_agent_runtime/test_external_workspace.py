@@ -84,7 +84,7 @@ def test_external_workspace_manifests_only_when_root_is_configured(
     monkeypatch.delenv("CREATOR_EXTERNAL_WORKSPACE_ROOT", raising=False)
     monkeypatch.delenv("CREATOR_EXTERNAL_WORKSPACE_CONFIG_PATH", raising=False)
     monkeypatch.setenv("CREATOR_DATA_ROOT", str(tmp_path / "creator-data"))
-    assert external_workspace_tool_manifests() == []
+    assert not external_workspace_tool_manifests()
 
     root = tmp_path / "short-pipeline"
     root.mkdir()

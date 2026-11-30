@@ -1869,8 +1869,7 @@ class IsolatedChannelProxy(BaseChannel):
             else getattr(payload, "channel_meta", None)
         ) or {}
         if not (
-            meta.get("response_handle")
-            or meta.get("_merged_response_handles")
+            meta.get("response_handle") or meta.get("_merged_response_handles")
         ):
             return
         try:

@@ -18,7 +18,7 @@ import os
 from typing import Any
 
 import httpx
-import mcp.types as types
+from mcp import types
 from mcp.server.lowlevel import Server
 from mcp.server.stdio import stdio_server
 

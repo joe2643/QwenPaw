@@ -133,10 +133,13 @@ async def messages(
     # so external SDK / Claude Code CLI clients alike round-trip
     # cleanly — passthrough is the right shape, but this one field
     # has to be massaged before forwarding.
-    body = {**body, "system": _inject_identity_system(
-        body.get("system"),
-        CLAUDE_CODE_IDENTITY,
-    )}
+    body = {
+        **body,
+        "system": _inject_identity_system(
+            body.get("system"),
+            CLAUDE_CODE_IDENTITY,
+        ),
+    }
 
     client_wants_stream = bool(body.get("stream", False))
 

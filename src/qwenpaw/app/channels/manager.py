@@ -790,8 +790,8 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
         manager._workspace_dir = workspace_dir
         manager._workspace_config = env_config
         try:
-            for key in env_channels:
-                if not channel_enabled(env_channels[key]):
+            for key, env_channel_cfg in env_channels.items():
+                if not channel_enabled(env_channel_cfg):
                     continue
                 context = _ChannelStartContext.capture(
                     manager,

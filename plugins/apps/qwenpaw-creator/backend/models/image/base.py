@@ -422,10 +422,7 @@ def image_model_prompt_guidance(model_name: str) -> str:
             "需先为它登记官方对应模型的能力，不可使用通用数值猜测。"
         )
     if capability.max_reference_images == 0:
-        return (
-            f"当前图片模型 `{normalized}` 的官方能力为仅文生图，"
-            "不支持输入参考图。"
-        )
+        return f"当前图片模型 `{normalized}` 的官方能力为仅文生图，" "不支持输入参考图。"
     if capability.family.startswith("qwen-image"):
         return (
             f"当前图片生成模型是 `{normalized}`，单次调用最多接受 "
@@ -437,8 +434,7 @@ def image_model_prompt_guidance(model_name: str) -> str:
         )
     return (
         f"当前图片生成模型是 `{normalized}`，官方文档限制单次最多 "
-        f"{capability.max_reference_images} 张输入参考图。"
-        + canonical_guidance
+        f"{capability.max_reference_images} 张输入参考图。" + canonical_guidance
     )
 
 

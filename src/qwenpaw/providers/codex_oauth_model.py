@@ -211,7 +211,7 @@ def _is_url_less_download_failure(error_body: str) -> bool:
     return bool(
         error_body
         and "Error while downloading" in error_body
-        and _URLLESS_DOWNLOAD_FAILURE_RE.search(error_body)
+        and _URLLESS_DOWNLOAD_FAILURE_RE.search(error_body),
     )
 
 
@@ -225,7 +225,7 @@ def _is_probably_ephemeral_media_url(url: str) -> bool:
     except Exception:
         return False
     if parsed.hostname in _EPHEMERAL_MEDIA_HOSTS and parsed.path.startswith(
-        "/media"
+        "/media",
     ):
         return True
     # Extra conservative signature: our media-server links carry both

@@ -395,7 +395,9 @@ class CodexAuth:
                 body = resp.json()
 
             new_access = body.get("access_token")
-            new_refresh = body.get("refresh_token") or self._creds.refresh_token
+            new_refresh = (
+                body.get("refresh_token") or self._creds.refresh_token
+            )
             new_id = body.get("id_token") or self._creds.id_token
             if not new_access:
                 raise RuntimeError(

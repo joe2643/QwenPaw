@@ -1170,9 +1170,13 @@ class OpenAIChatModelCompat(OpenAIChatModel):
         if terminal in _CONTEXT_OVERFLOW_FINISH_REASONS or (
             terminal in _TRUNCATED_FINISH_REASONS and not yielded_real_content
         ):
+            model_name = (
+                getattr(self, "model_name", None)
+                or getattr(self, "model", None)
+                or "unknown"
+            )
             raise ModelContextLengthExceededException(
-                model=getattr(self, "model_name", None)
-                or getattr(self, "model", "unknown"),
+                model=str(model_name),
                 details={
                     "finish_reason": terminal,
                     "provider_hint": "openai-compat stream",
