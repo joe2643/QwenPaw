@@ -12,7 +12,9 @@ visible from the pure notebook tests.
 from __future__ import annotations
 
 import json
+import logging
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -383,10 +385,72 @@ class TestBroadcastWiring:
             ],
         )
 
-        mode.on_conversation_reset(workspace=None)
+        await mode.on_conversation_reset(ctx)
 
         assert mode.notebook(ctx) is None
         assert broadcast.get_live_plan("default", "sess-A") == (True, None)
+
+    @pytest.mark.asyncio
+    async def test_command_handler_clear_awaits_plan_mode_reset(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from qwenpaw.agents.command_handler import CommandHandler
+
+        mode = PlanMode()
+        ctx = _ctx("sess-clear")
+        nb = mode.notebook(ctx, create=True)
+        await nb.create_plan(
+            name="p",
+            description="d",
+            expected_outcome="e",
+            subtasks=[
+                {
+                    "name": "s0",
+                    "description": "d",
+                    "expected_outcome": "e",
+                },
+            ],
+        )
+
+        agent = MagicMock()
+        agent.state = SimpleNamespace(
+            context=[],
+            summary="",
+            session_id="sess-clear",
+            middle_context={},
+        )
+        agent.memory_manager = None
+        prompt_ctx = SimpleNamespace(
+            session_id="sess-clear",
+            workspace=SimpleNamespace(
+                plugins=SimpleNamespace(modes=[mode]),
+            ),
+            agent=agent,
+        )
+        handler = CommandHandler(
+            agent_name="QwenPaw",
+            agent=agent,
+            prompt_context=prompt_ctx,
+        )
+
+        with caplog.at_level(
+            logging.WARNING,
+            logger="qwenpaw.agents.command_handler",
+        ):
+            await handler.handle_command("/clear")
+
+        reset_warnings = [
+            r for r in caplog.records if "reset raised" in r.getMessage()
+        ]
+        assert not reset_warnings, (
+            f"CommandHandler /clear raised while awaiting PlanMode reset: "
+            f"{reset_warnings[0].exc_info[1]!r}"
+            if reset_warnings and reset_warnings[0].exc_info
+            else f"unexpected warning: {reset_warnings}"
+        )
+        assert mode.notebook(ctx) is None
+        assert broadcast.get_live_plan("default", "sess-clear") == (True, None)
 
     @pytest.mark.asyncio
     async def test_sessions_are_isolated(self) -> None:

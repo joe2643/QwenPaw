@@ -149,7 +149,7 @@ class PlanMode(AgentMode):
             nb._qp_prev_plan_id = None
         nb._qp_had_plan = plan is not None
 
-    def on_conversation_reset(self, workspace: object) -> None:
+    async def on_conversation_reset(self, ctx: "HookContext") -> None:
         """Drop every notebook on ``/new`` and ``/clear``."""
         agent_id = get_current_agent_id()
         for key in list(self._notebooks):
