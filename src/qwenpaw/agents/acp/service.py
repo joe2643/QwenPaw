@@ -266,7 +266,7 @@ class ACPService:
                 stale_auth = bool(
                     auth_fp
                     and existing.auth_fingerprint
-                    and existing.auth_fingerprint != auth_fp
+                    and existing.auth_fingerprint != auth_fp,
                 )
                 idle = (
                     not existing.turn_lock.locked()

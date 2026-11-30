@@ -1152,8 +1152,8 @@ class AgyAdapter(HarnessAdapter):
             settings,
             need_context=has_bridged_mcp,
         )
-        isolate_session = (
-            host_context is not None or bool(capabilities.mcp_servers)
+        isolate_session = host_context is not None or bool(
+            capabilities.mcp_servers,
         )
         server_session_id = session_id if isolate_session else ""
         key = (
@@ -1944,18 +1944,33 @@ class AgyAdapter(HarnessAdapter):
             for k in ("channel_meta", "_channel_instance")
             if context.get(k) is not None
         }
-        pending = await service.create_pending_summary(
-            session_id=qwenpaw_session_id,
-            root_session_id=str(
-                context.get("root_session_id") or qwenpaw_session_id,
-            ),
-            owner_agent_id=str(context.get("root_agent_id") or agent_id),
-            user_id=str(context.get("user_id") or "default"),
-            channel=str(context.get("channel") or "console"),
-            agent_id=agent_id,
-            summary=summary,
-            **({"extra": extra} if extra else {}),
+        root_session_id = str(
+            context.get("root_session_id") or qwenpaw_session_id,
         )
+        owner_agent_id = str(context.get("root_agent_id") or agent_id)
+        user_id = str(context.get("user_id") or "default")
+        channel = str(context.get("channel") or "console")
+        if extra:
+            pending = await service.create_pending_summary(
+                session_id=qwenpaw_session_id,
+                root_session_id=root_session_id,
+                owner_agent_id=owner_agent_id,
+                user_id=user_id,
+                channel=channel,
+                agent_id=agent_id,
+                summary=summary,
+                extra=extra,
+            )
+        else:
+            pending = await service.create_pending_summary(
+                session_id=qwenpaw_session_id,
+                root_session_id=root_session_id,
+                owner_agent_id=owner_agent_id,
+                user_id=user_id,
+                channel=channel,
+                agent_id=agent_id,
+                summary=summary,
+            )
         decision = await service.wait_for_approval(
             pending,
             pending.timeout_seconds,
@@ -2131,7 +2146,7 @@ def _auth_stale(server: _Server, auth_fingerprint: str) -> bool:
     return bool(
         auth_fingerprint
         and server.auth_fingerprint
-        and server.auth_fingerprint != auth_fingerprint
+        and server.auth_fingerprint != auth_fingerprint,
     )
 
 

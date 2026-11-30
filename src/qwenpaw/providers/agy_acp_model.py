@@ -620,7 +620,7 @@ class _AgyAcpClient:
                 pass
             call_id = str(
                 getattr(update, "tool_call_id", "")
-                or f"call_{uuid.uuid4().hex[:12]}"
+                or f"call_{uuid.uuid4().hex[:12]}",
             )
             name = str(getattr(update, "title", None) or "tool")
             raw_input = getattr(update, "raw_input", None)
@@ -772,9 +772,10 @@ class AgyAcpSessionManager:
         self._binary = binary
         self._auth_fingerprint = auth_fingerprint
         self._lock = asyncio.Lock()
-        self._sessions: OrderedDict[tuple[str, ...], _AgySession] = (
-            OrderedDict()
-        )
+        self._sessions: OrderedDict[
+            tuple[str, ...],
+            _AgySession,
+        ] = OrderedDict()
         self._key_locks: dict[tuple[str, ...], asyncio.Lock] = {}
 
     async def _current_auth_fingerprint(self) -> str:
@@ -1210,7 +1211,7 @@ class AgyAcpSessionManager:
                         idle = idle + 1 if queue.qsize() == before else 0
 
                     stop_reason = str(
-                        getattr(res, "stop_reason", None) or "end_turn"
+                        getattr(res, "stop_reason", None) or "end_turn",
                     )
                     running = session.client.running_background_calls()
                     new_tools = len(session.client._tool_calls) > tools_before
@@ -1274,7 +1275,7 @@ class AgyAcpSessionManager:
 
             prompt_res = await prompt_task
             stop_reason = str(
-                getattr(prompt_res, "stop_reason", None) or "end_turn"
+                getattr(prompt_res, "stop_reason", None) or "end_turn",
             )
             state.finish_reason = _STOP_REASON_MAP.get(stop_reason, "stop")
             finish_chunk = _chat_chunk(
@@ -1395,7 +1396,9 @@ class AgyAcpSessionManager:
             except Exception:  # noqa: BLE001
                 pass
             if getattr(
-                session.process, "returncode", None
+                session.process,
+                "returncode",
+                None,
             ) is None and getattr(session.process, "pid", None):
                 _kill_process_tree(session.process.pid)
             _unregister_host_tools(session.host_token)
@@ -1414,7 +1417,7 @@ def _shutdown_global_agy_sessions() -> None:
         return
     AgyAcpSessionManager._GLOBAL = None  # pylint: disable=protected-access
     for sess in list(
-        mgr._sessions.values()
+        mgr._sessions.values(),
     ):  # pylint: disable=protected-access
         if getattr(sess.process, "pid", None):
             _kill_process_tree(sess.process.pid)
@@ -1566,7 +1569,7 @@ class AgyAcpChatModel(OpenAIChatModel):
                     state=state,
                 ):
                     delta = (chunk_dict.get("choices") or [{}])[0].get(
-                        "delta"
+                        "delta",
                     ) or {}
                     if delta.get("content"):
                         content_parts.append(str(delta["content"]))

@@ -198,7 +198,8 @@ def resolve_local_media_url(url: str) -> Optional[str]:
         return None
     if parsed.path.rstrip("/") != "/media":
         return None
-    token = (parse_qs(parsed.query).get("t") or [None])[0]
+    tokens = parse_qs(parsed.query).get("t")
+    token = tokens[0] if tokens else None
     if not token:
         return None
     try:

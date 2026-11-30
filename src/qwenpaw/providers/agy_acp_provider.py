@@ -251,7 +251,8 @@ async def probe_agy_acp(
             protocol_version=PROTOCOL_VERSION,
             client_capabilities=ClientCapabilities(),
             client_info=Implementation(
-                name="qwenpaw-agy-probe", version="0.1.0"
+                name="qwenpaw-agy-probe",
+                version="0.1.0",
             ),
         )
         agent_info = getattr(init, "agent_info", None)

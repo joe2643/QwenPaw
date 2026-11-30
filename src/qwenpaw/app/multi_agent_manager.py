@@ -377,8 +377,7 @@ class MultiAgentManager:
             return {
                 task
                 for task in tasks
-                if not task.done()
-                and task not in self._history_switch_waiters
+                if not task.done() and task not in self._history_switch_waiters
             }
 
         running = outgoing()
@@ -493,7 +492,8 @@ class MultiAgentManager:
                     self.assert_agent_available(agent_id)
                 await asyncio.sleep(_HISTORY_SWITCH_POLL_SECONDS)
         finally:
-            self._history_switch_waiters.discard(task)
+            if task is not None:
+                self._history_switch_waiters.discard(task)
         return True
 
     def _wake_stopped_conversations(self, agent_id: str) -> None:

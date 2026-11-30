@@ -269,17 +269,9 @@ def _has_audio_magic(path: Path) -> bool:
         return False
     return (
         head.startswith(b"ID3")
-        or (
-            len(head) >= 2
-            and head[0] == 0xFF
-            and (head[1] & 0xE0) == 0xE0
-        )
+        or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
         or head.startswith(b"OggS")
-        or (
-            len(head) >= 12
-            and head[:4] == b"RIFF"
-            and head[8:12] == b"WAVE"
-        )
+        or (len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE")
         or head.startswith(b"fLaC")
         or (len(head) >= 8 and head[4:8] == b"ftyp")
     )
@@ -291,9 +283,8 @@ def _has_video_magic(path: Path) -> bool:
             head = f.read(16)
     except OSError:
         return False
-    return (
-        (len(head) >= 8 and head[4:8] == b"ftyp")
-        or head.startswith(b"\x1a\x45\xdf\xa3")
+    return (len(head) >= 8 and head[4:8] == b"ftyp") or head.startswith(
+        b"\x1a\x45\xdf\xa3",
     )
 
 

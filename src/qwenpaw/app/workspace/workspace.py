@@ -465,7 +465,10 @@ class Workspace:  # pylint: disable=too-many-public-methods
         Drop-in replacement for the old ``Runner.stream_query()``.
         """
         switching = getattr(self._manager, "is_switching_history", None)
-        if switching is not None and switching(self.agent_id) is True:
+        is_switching = False
+        if switching is not None:
+            is_switching = switching(self.agent_id) is True
+        if is_switching:
             # The agent is moving onto Scroll history.  Wait for the move
             # instead of refusing the message, then let the instance that
             # serves now answer it.

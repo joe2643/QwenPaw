@@ -1615,7 +1615,11 @@ async def submit_background_coroutine_task(
     will_notify = wake_target is not None and agent_manager is not None
 
     def _notify_submitter(_task: asyncio.Task) -> None:
-        if bg.status != "finished":
+        if (
+            bg.status != "finished"
+            or wake_target is None
+            or agent_manager is None
+        ):
             return
         elapsed = (
             bg.finished_at - bg.started_at

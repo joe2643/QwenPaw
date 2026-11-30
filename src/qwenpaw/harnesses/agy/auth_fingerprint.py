@@ -197,7 +197,9 @@ def read_active_agy_auth_fingerprint(
             return ""
         if (effective_env.get("ANTIGRAVITY_GEMINI_DIR") or "").strip():
             return ""
-        if any((effective_env.get(name) or "").strip() for name in _SSH_ENV_VARS):
+        if any(
+            (effective_env.get(name) or "").strip() for name in _SSH_ENV_VARS
+        ):
             return _read_ssh_token_file(effective_env)
         if sys.platform == "darwin":
             return _read_darwin_keychain()

@@ -545,20 +545,33 @@ class QoderAdapter(HarnessAdapter):
             for k in ("channel_meta", "_channel_instance")
             if request_context.get(k) is not None
         }
-        pending = await service.create_pending_summary(
-            session_id=session_id,
-            root_session_id=str(
-                request_context.get("root_session_id") or session_id,
-            ),
-            owner_agent_id=str(
-                request_context.get("root_agent_id") or agent_id,
-            ),
-            user_id=str(request_context.get("user_id") or "default"),
-            channel=str(request_context.get("channel") or "console"),
-            agent_id=agent_id,
-            summary=summary,
-            **({"extra": extra} if extra else {}),
+        root_session_id = str(
+            request_context.get("root_session_id") or session_id,
         )
+        owner_agent_id = str(request_context.get("root_agent_id") or agent_id)
+        user_id = str(request_context.get("user_id") or "default")
+        channel = str(request_context.get("channel") or "console")
+        if extra:
+            pending = await service.create_pending_summary(
+                session_id=session_id,
+                root_session_id=root_session_id,
+                owner_agent_id=owner_agent_id,
+                user_id=user_id,
+                channel=channel,
+                agent_id=agent_id,
+                summary=summary,
+                extra=extra,
+            )
+        else:
+            pending = await service.create_pending_summary(
+                session_id=session_id,
+                root_session_id=root_session_id,
+                owner_agent_id=owner_agent_id,
+                user_id=user_id,
+                channel=channel,
+                agent_id=agent_id,
+                summary=summary,
+            )
         decision = await service.wait_for_approval(
             pending,
             pending.timeout_seconds,
