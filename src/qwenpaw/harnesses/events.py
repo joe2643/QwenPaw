@@ -34,6 +34,9 @@ class HarnessEventKind(str, Enum):
     TOOL_STARTED = "tool_started"
     TOOL_PROGRESS = "tool_progress"
     TOOL_COMPLETED = "tool_completed"
+    # A message sent during the turn has reached the agent.
+    # ``data["messages"]`` holds the ``SteerMessage`` objects.
+    USER_MESSAGE = "user_message"
     COMPLETED = "completed"
     CANCELLED = "cancelled"
     ERROR = "error"
@@ -75,6 +78,10 @@ class HarnessCommand(BaseModel):
     name: str
     description: str = ""
     accepts_arguments: bool = False
+    # The backend runs the command itself when a message starts with it:
+    # the message goes to it as an ordinary turn, with its events and its
+    # place in the conversation, instead of to ``run_command``.
+    prompt: bool = False
 
 
 class HarnessApprovalPreset(BaseModel):

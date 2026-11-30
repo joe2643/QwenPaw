@@ -103,6 +103,19 @@ check_agent_task(
 )
 ```
 
+### Running a Task as a Swarm (Antigravity agents only)
+
+An agent on the Antigravity backend can split a task over several agents that work in parallel. Ask for it with `command="swarm"`; do not write `/swarm` into `text` yourself. It uses much quota, so keep it for work that divides into independent pieces (several files, several questions). An agent on another backend rejects the parameter with an error that names the reason.
+
+```text
+submit_to_agent(
+  to_agent="<antigravity_agent_id>",
+  text="[Agent <your_agent_id> requesting] <the task, with the pieces that can run in parallel>",
+  command="swarm",
+  task_timeout=7200,
+)
+```
+
 
 ## Important Notes
 

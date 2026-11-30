@@ -528,7 +528,10 @@ class ACPHostedClient:
         if self.tool_parse_mode == "call_title":
             return title
         if kind == "execute":
-            return self._tool_input_text(state, update, "command") or title
+            return (
+                self._tool_input_text(state, update, "command", "CommandLine")
+                or title
+            )
         if kind == "read":
             return (
                 self._tool_input_text(
@@ -537,13 +540,21 @@ class ACPHostedClient:
                     "file_path",
                     "filePath",
                     "path",
+                    "Path",
                 )
                 or target
                 or title
             )
         if kind == "search":
             return (
-                self._tool_input_text(state, update, "path", "pattern")
+                self._tool_input_text(
+                    state,
+                    update,
+                    "path",
+                    "Path",
+                    "pattern",
+                    "query",
+                )
                 or target
                 or title
             )

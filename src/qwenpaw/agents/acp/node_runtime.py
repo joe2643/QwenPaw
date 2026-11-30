@@ -131,10 +131,26 @@ def resolve_node_runtime(
     return candidate
 
 
-def build_acp_process_env(base_env: dict[str, str]) -> dict[str, str]:
+_PRESERVED_ANTIGRAVITY_ENV_KEYS = frozenset({"ANTIGRAVITY_APP_DATA_DIR"})
+
+
+def build_acp_process_env(
+    base_env: dict[str, str],
+    *,
+    preserve_keys: frozenset[str] | set[str] = frozenset(),
+) -> dict[str, str]:
     from ...config import load_config
 
     env = dict(base_env)
+    # Strip parent Antigravity IDE/CLI session IPC variables (e.g.
+    # ANTIGRAVITY_LS_ADDRESS, ANTIGRAVITY_CSRF_TOKEN, ANTIGRAVITY_AGENT) so
+    # child ``agy acp`` spawns its own language server via ~/.gemini login
+    # instead of failing with "Authentication required" against a parent LS.
+    keep = _PRESERVED_ANTIGRAVITY_ENV_KEYS | set(preserve_keys)
+    for key in list(env):
+        if key.startswith("ANTIGRAVITY_") and key not in keep:
+            env.pop(key, None)
+
     node_path = _effective_node_path_for_process(
         load_config().acp.node_path,
         env,

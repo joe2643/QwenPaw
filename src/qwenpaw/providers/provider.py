@@ -63,6 +63,7 @@ FORK_BUILTIN_PROVIDER_IDS = frozenset(
     {
         "claude-oauth",
         "claude-acpx",
+        "agy-acp",
         "codex-oauth",
         "xai-oauth",
         "minimax-cn-openai",
@@ -856,7 +857,18 @@ class Provider(ProviderInfo, ABC):  # pylint: disable=too-many-public-methods
         Always returns a new dict so callers never mutate provider state.
         """
         self.check_model_billing(model_id)
-        for model in Provider.all_models(self):
+        configured = Provider.all_models(self)
+        known = {model.id for model in configured}
+        # A model the provider offers but nobody selected has settings of
+        # its own too (its output limit as the provider reports it).
+        # Without them it runs on the provider-wide default, which for a
+        # thinking model can be too small to finish a single reply.
+        offered = [
+            model
+            for model in getattr(self, "discovered_models", [])
+            if model.id not in known
+        ]
+        for model in configured + offered:
             if model.id == model_id:
                 result = (
                     self._deep_merge(

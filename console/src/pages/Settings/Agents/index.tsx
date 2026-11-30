@@ -5,7 +5,11 @@ import { useAppMessage } from "../../../hooks/useAppMessage";
 import { Plus as PlusOutlined } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { agentsApi } from "../../../api/modules/agents";
-import type { AgentSummary, CopyAgentRequest } from "../../../api/types/agents";
+import type {
+  AgentProfileConfig,
+  AgentSummary,
+  CopyAgentRequest,
+} from "../../../api/types/agents";
 import { useAgentStore } from "../../../stores/agentStore";
 import { useAgents } from "./useAgents";
 import { AgentModal, CopyAgentModal } from "./components";
@@ -28,6 +32,7 @@ export default function AgentsPage() {
   const { selectedAgent, setSelectedAgent } = useAgentStore();
   const [modalVisible, setModalVisible] = useState(false);
   const [editingAgent, setEditingAgent] = useState<AgentSummary | null>(null);
+  const editingConfigRef = useRef<AgentProfileConfig | null>(null);
   const [copyModalVisible, setCopyModalVisible] = useState(false);
   const [copyingAgent, setCopyingAgent] = useState<AgentSummary | null>(null);
   const [copying, setCopying] = useState(false);
@@ -38,6 +43,7 @@ export default function AgentsPage() {
   const { message } = useAppMessage();
 
   const handleCreate = () => {
+    editingConfigRef.current = null;
     setEditingAgent(null);
     form.resetFields();
     form.setFieldsValue({
@@ -55,8 +61,10 @@ export default function AgentsPage() {
     try {
       setSelectedSkills([]);
       const config = await agentsApi.getAgent(agent.id);
+      editingConfigRef.current = config;
       setEditingAgent(agent);
       const { mail, ...configRest } = config;
+      form.resetFields();
       form.setFieldsValue({
         ...configRest,
         mail_mode: mail
@@ -159,7 +167,13 @@ export default function AgentsPage() {
           ? workspaceRaw.trim() || undefined
           : workspaceRaw;
 
-      const { mail_mode, mail_credential, mail_push, ...rest } = values;
+      const {
+        mail_mode,
+        mail_credential,
+        mail_push,
+        backend_settings: formBackendSettings,
+        ...rest
+      } = values;
       // 0.2.0: the rules editor UI is hidden, so `mail_push.rules` is no
       // longer a registered form field and won't appear in validateFields()
       // results. Read the form store directly to pass legacy rules through
@@ -236,8 +250,63 @@ export default function AgentsPage() {
               ...(push ? { push } : {}),
             }
           : null;
+      const nextBackend = values.backend || "qwenpaw";
+      let backend_settings: Record<string, unknown> = {};
+      if (nextBackend !== "qwenpaw") {
+        const preservedSettings =
+          editingAgent &&
+          editingConfigRef.current?.backend === nextBackend &&
+          editingConfigRef.current?.backend_settings
+            ? { ...editingConfigRef.current.backend_settings }
+            : {};
+        const approvalKeys = [
+          "permission_mode",
+          "approval_policy",
+          "sandbox",
+        ] as const;
+        const explicitPermission =
+          (typeof formBackendSettings?.permission_mode === "string" &&
+            formBackendSettings.permission_mode.trim()) ||
+          (typeof formBackendSettings?.approval_policy === "string" &&
+            formBackendSettings.approval_policy.trim());
+        if (explicitPermission) {
+          for (const key of approvalKeys) {
+            delete preservedSettings[key];
+            const val = formBackendSettings?.[key];
+            if (typeof val === "string" && val.trim()) {
+              preservedSettings[key] = val.trim();
+            }
+          }
+        } else if (
+          !preservedSettings.permission_mode &&
+          !preservedSettings.approval_policy &&
+          String(
+            editingConfigRef.current?.approval_level ||
+              values.approval_level ||
+              "",
+          ).toUpperCase() === "OFF"
+        ) {
+          Object.assign(
+            preservedSettings,
+            nextBackend === "codex"
+              ? { sandbox: "danger-full-access", approval_policy: "never" }
+              : { permission_mode: "bypassPermissions" },
+          );
+        }
+        const binaryRaw = formBackendSettings?.binary;
+        const trimmedBinary =
+          typeof binaryRaw === "string" ? binaryRaw.trim() : "";
+        if (trimmedBinary) {
+          preservedSettings.binary = trimmedBinary;
+        } else {
+          delete preservedSettings.binary;
+        }
+        backend_settings = preservedSettings;
+      }
+
       const payload = {
         ...rest,
+        backend_settings,
         workspace_dir,
         mail,
       };
@@ -254,6 +323,7 @@ export default function AgentsPage() {
         message.success(`${t("agent.createSuccess")} (ID: ${result.id})`);
       }
 
+      editingConfigRef.current = null;
       setModalVisible(false);
       await loadAgents();
     } catch (error: unknown) {
@@ -339,7 +409,10 @@ export default function AgentsPage() {
         selectedSkills={selectedSkills}
         onSelectedSkillsChange={setSelectedSkills}
         onSave={handleSubmit}
-        onCancel={() => setModalVisible(false)}
+        onCancel={() => {
+          editingConfigRef.current = null;
+          setModalVisible(false);
+        }}
       />
 
       <CopyAgentModal

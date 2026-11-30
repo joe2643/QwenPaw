@@ -950,7 +950,10 @@ async def test_workspace_stop_continues_after_failed_plugin_revoke(
     old._started = old._start_attempted = True
     old._task_tracker = TaskTracker()
     old._service_manager = SimpleNamespace(stop_all=AsyncMock(), services={})
-    harness = SimpleNamespace(stop=AsyncMock())
+    harness = SimpleNamespace(
+        stop=AsyncMock(),
+        hand_over_memory=AsyncMock(),
+    )
     old._harness_runtime = harness
     registry.projector = WorkspaceProjector(lambda: [])
     registry.projector.track_workspace(old)
@@ -1003,6 +1006,7 @@ async def test_workspace_stop_retains_failed_harness_for_retry(registry):
     )
     harness = SimpleNamespace(
         stop=AsyncMock(side_effect=[RuntimeError("harness busy"), None]),
+        hand_over_memory=AsyncMock(),
     )
     old._harness_runtime = harness
     registry.projector = WorkspaceProjector(lambda: [])

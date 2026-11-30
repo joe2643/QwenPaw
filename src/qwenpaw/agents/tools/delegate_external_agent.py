@@ -1041,8 +1041,8 @@ async def delegate_external_agent(
             exact selected option id in `message`.
         runner (`str`):
             ACP runner name, for example `qwen_code`, `opencode`,
-            `claude_code` or `codex`. Not required for `action="list"` or
-            `action="status"` without a specific runner.
+            `claude_code`, `codex`, or `agy`. Not required for `action="list"`
+            or `action="status"` without a specific runner.
         message (`str`):
             The message to send to the external agent. Used for `start` and
             `message`. For `respond`, pass the exact selected permission option

@@ -2,7 +2,9 @@
 """Abstract base class for memory managers."""
 
 import asyncio
+import json
 import logging
+import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -21,6 +23,12 @@ from agentscope.tool import ToolChunk
 
 from ...constant import AUTO_MEMORY_SEARCH_BLOCK_IDS_KEY
 from ...app.crons.contracts import ServiceCronJob
+from ...utils.io_utils import (
+    get_path_lock,
+    read_json,
+    run_sync_io,
+    write_json_atomic,
+)
 
 logger = logging.getLogger(__name__)
 # The fixed sentence the pre-2.3.0 auto-memory recall carried as a visible
@@ -33,13 +41,82 @@ LEGACY_AUTO_MEMORY_SEARCH_TEXT = (
 AUTO_MEMORY_RECALL_OPEN_TAG = "<auto_memory_recall>"
 AUTO_MEMORY_RECALL_CLOSE_TAG = "</auto_memory_recall>"
 MAX_QUERY_CHARS = 50
+# How long stopping the worker may take in all.  The service is killed ten
+# seconds after it is asked to stop, and other things stop after this.
 AUTO_MEMORY_WORKER_CLOSE_TIMEOUT_SECONDS = 5.0
+# The part of that timeout kept back for a cancelled worker to unwind: a
+# nested agent call turns the cancellation into an ordinary return and then
+# finishes its own steps, which takes event-loop turns.  The drain wait gets
+# the rest.
+AUTO_MEMORY_WORKER_CANCEL_GRACE_SECONDS = 2.0
+# Auto-memory work an instance could not finish before it stopped, kept for
+# the next instance of the same agent.  Relative to ``working_dir``.
+AUTO_MEMORY_PENDING_FILE = Path("state") / "auto_memory_pending.json"
+# Saved work is given up once it was picked up this many times without
+# finishing.
+AUTO_MEMORY_MAX_RESUMES = 5
+# Saved work that a manager in this process is running right now.  A
+# reloaded agent has two managers for a moment, and neither may pick up
+# what the other still runs.
+_SAVED_TASKS_IN_FLIGHT: set[str] = set()
 MAX_AUTO_MEMORY_TASK_HISTORY = 100
 MAX_RUNTIME_TASK_HISTORY = 20
 MAX_RUNTIME_RESULT_CHARS = 4000
 MAX_RUNTIME_ERROR_CHARS = 240
 AUTO_MEMORY_TERMINAL_STATUSES = {"completed", "failed", "cancelled"}
 NO_RELEVANT_MEMORIES = "No relevant memories found."
+
+
+def _read_saved_tasks(path: Path) -> list[dict[str, Any]]:
+    """The saved auto-memory work in ``path``; empty when there is none.
+
+    A file that cannot be read (``OSError``) is left alone and the error
+    goes to the caller: writing over it would throw the work away.  A file
+    that is not valid JSON is moved aside.
+    """
+    try:
+        data = read_json(path)
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        aside = path.with_name(
+            f"{path.name}.invalid-{datetime.now(timezone.utc):%Y%m%d%H%M%S}",
+        )
+        path.replace(aside)
+        logger.warning(
+            "Saved auto-memory work was not valid JSON; moved aside to %s",
+            aside,
+            exc_info=True,
+        )
+        return []
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return []
+    return [task for task in tasks if isinstance(task, dict)]
+
+
+def _attempts(entry: dict[str, Any]) -> int:
+    """How many rounds of a saved task have begun."""
+    try:
+        return int(entry.get("attempts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _rewrite_saved_tasks(
+    path: Path,
+    change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+) -> None:
+    """Apply ``change`` to the saved work as one read-modify-write."""
+    before = _read_saved_tasks(path)
+    after = change(list(before))
+    if after == before and path.exists() == bool(after):
+        return
+    if after:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(path, {"version": 1, "tasks": after}, indent=None)
+    else:
+        path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -101,6 +178,13 @@ class BaseMemoryManager(ABC):
         ] = asyncio.Queue()
         self._auto_memory_worker_task: asyncio.Task | None = None
         self._auto_memory_worker_stopping = False
+        # Submitted work that has not ended yet, oldest first.
+        self._auto_memory_unfinished: dict[
+            str,
+            tuple[list[Msg], dict],
+        ] = {}
+        # Tasks the shutdown gave up waiting for.
+        self._auto_memory_cut_short: set[str] = set()
         self._memory_backend_owner: str | None = None
         memory_registry.track_instance(self)
 
@@ -439,27 +523,24 @@ class BaseMemoryManager(ABC):
             try:
                 info = self._auto_memory_task_info.get(task_id)
                 if info is None:
+                    self._auto_memory_unfinished.pop(task_id, None)
                     continue
 
                 info["status"] = "running"
                 logger.info("Auto-memory task %s started", task_id)
                 try:
-                    result = await self.auto_memory(
-                        messages=messages,
-                        **kwargs,
+                    await self._count_saved_round(info)
+                    await self._run_auto_memory_task(
+                        task_id,
+                        info,
+                        messages,
+                        kwargs,
                     )
-                    info["status"] = "completed"
-                    info["result"] = result
-                    logger.info("Auto-memory task %s completed", task_id)
-                except asyncio.CancelledError:
-                    info["status"] = "cancelled"
-                    logger.info("Auto-memory task %s cancelled", task_id)
-                    raise
-                except Exception as e:
-                    info["status"] = "failed"
-                    info["error"] = str(e)
-                    logger.error("Auto-memory task %s failed: %s", task_id, e)
                 finally:
+                    self._auto_memory_unfinished.pop(task_id, None)
+                    _SAVED_TASKS_IN_FLIGHT.discard(
+                        str(info.get("saved_id") or ""),
+                    )
                     info["finished_at"] = datetime.now(timezone.utc)
                     self._prune_auto_memory_task_info()
             finally:
@@ -471,11 +552,58 @@ class BaseMemoryManager(ABC):
             ):
                 return
 
+    async def _run_auto_memory_task(
+        self,
+        task_id: str,
+        info: dict[str, Any],
+        messages: list[Msg],
+        kwargs: dict,
+    ) -> None:
+        """Run one task and record how it ended."""
+        try:
+            result = await self.auto_memory(messages=messages, **kwargs)
+        except asyncio.CancelledError:
+            info["status"] = "cancelled"
+            logger.info("Auto-memory task %s cancelled", task_id)
+            raise
+        except Exception as e:
+            # Saved work stays saved: a later instance tries again, as
+            # often as AUTO_MEMORY_MAX_RESUMES allows.
+            info["status"] = "failed"
+            info["error"] = str(e)
+            logger.error("Auto-memory task %s failed: %s", task_id, e)
+            return
+        if task_id in self._auto_memory_cut_short:
+            # The shutdown cancelled this call.  A nested agent call can
+            # turn that into an ordinary, empty return: nothing was
+            # stored, so this is not a completed task.
+            info["status"] = "cancelled"
+            logger.info(
+                "Auto-memory task %s was cut short by shutdown; it stays "
+                "saved for the next start",
+                task_id,
+            )
+            return
+        info["status"] = "completed"
+        info["result"] = result
+        logger.info("Auto-memory task %s completed", task_id)
+        # Done: there is nothing left to redo.
+        await self._forget_saved_auto_memory(info)
+
     async def _shutdown_auto_memory_worker(
         self,
         timeout: float = AUTO_MEMORY_WORKER_CLOSE_TIMEOUT_SECONDS,
+        cancel_grace: float | None = None,
     ) -> bool:
         """Stop the auto-memory worker without allowing shutdown to hang.
+
+        Work that is not finished is written down first and stays saved
+        unless it ends inside the drain wait; the next instance of the
+        agent picks it up (:meth:`resume_saved_auto_memory`).  A model call
+        rarely fits into that wait, and the process may be killed during it.
+
+        ``timeout`` bounds the whole stop.  ``cancel_grace`` of it is kept
+        back for a cancelled worker to unwind; the drain wait gets the rest.
 
         The stopping flag is required in addition to ``Task.cancel()``:
         cancellation may be consumed by a nested model/job call. In that
@@ -486,34 +614,41 @@ class BaseMemoryManager(ABC):
         worker = self._auto_memory_worker_task
         if worker is None:
             return True
+        if cancel_grace is None:
+            cancel_grace = AUTO_MEMORY_WORKER_CANCEL_GRACE_SECONDS
 
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
+        drain_until = loop.time() + max(0.0, timeout - cancel_grace)
+        await self._save_unfinished_auto_memory()
+
         queue_drained = asyncio.create_task(
             self._auto_memory_task_queue.join(),
         )
         done, _pending = await asyncio.wait(
             {queue_drained},
-            timeout=max(0.0, deadline - loop.time()),
+            timeout=max(0.0, drain_until - loop.time()),
         )
         if not done:
             queue_drained.cancel()
             await asyncio.gather(queue_drained, return_exceptions=True)
+            unfinished, saved = self._cut_short_unfinished_auto_memory()
             logger.warning(
-                "Auto-memory queue did not drain within %.1fs; "
-                "cancelling remaining work: agent_id=%s",
-                timeout,
+                "Auto-memory queue did not drain within %.1fs; stopping "
+                "%d unfinished task(s), %d saved for the next start: "
+                "agent_id=%s",
+                max(0.0, timeout - cancel_grace),
+                unfinished,
+                saved,
                 self.agent_id,
             )
 
         if not worker.done():
             worker.cancel()
-            # Give cancellation an event-loop turn even when draining used the
-            # complete timeout budget.
+            # The worker unwinds in the window kept back for it.
             await asyncio.sleep(0)
             done, _pending = await asyncio.wait(
                 {worker},
-                timeout=max(0.0, deadline - loop.time()),
+                timeout=max(0.0, cancel_grace),
             )
             if not done:
                 # A second cancellation handles the common case where the
@@ -522,14 +657,32 @@ class BaseMemoryManager(ABC):
                 # bound: a coroutine is allowed to suppress cancellation.
                 worker.cancel()
                 logger.error(
-                    "Auto-memory worker did not stop within %.1fs: "
-                    "agent_id=%s",
-                    timeout,
+                    "Auto-memory worker did not stop within %.1fs of being "
+                    "cancelled: agent_id=%s",
+                    cancel_grace,
                     self.agent_id,
                 )
                 return False
 
-        while not self._auto_memory_task_queue.empty():
+        self._cut_short_unfinished_auto_memory()
+        self._auto_memory_worker_task = None
+        self._prune_auto_memory_task_info()
+        return True
+
+    def _cut_short_unfinished_auto_memory(self) -> tuple[int, int]:
+        """Give up on the running task and take the queued ones back.
+
+        Returns how many tasks were unfinished and how many of them are
+        saved for the next start.
+        """
+        task_ids = [
+            task_id
+            for task_id, info in self._auto_memory_task_info.items()
+            if info.get("status") == "running"
+            and task_id in self._auto_memory_unfinished
+        ]
+        self._auto_memory_cut_short.update(task_ids)
+        while True:
             try:
                 (
                     task_id,
@@ -538,15 +691,293 @@ class BaseMemoryManager(ABC):
                 ) = self._auto_memory_task_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
+            task_ids.append(task_id)
+            self._auto_memory_unfinished.pop(task_id, None)
             info = self._auto_memory_task_info.get(task_id)
-            if info is not None and info.get("status") == "pending":
-                info["status"] = "cancelled"
-                info["finished_at"] = datetime.now(timezone.utc)
+            if info is not None:
+                _SAVED_TASKS_IN_FLIGHT.discard(
+                    str(info.get("saved_id") or ""),
+                )
+                if info.get("status") == "pending":
+                    info["status"] = "cancelled"
+                    info["finished_at"] = datetime.now(timezone.utc)
             self._auto_memory_task_queue.task_done()
+        saved = sum(
+            1
+            for task_id in task_ids
+            if (self._auto_memory_task_info.get(task_id) or {}).get(
+                "saved_id",
+            )
+        )
+        return len(task_ids), saved
 
-        self._auto_memory_worker_task = None
-        self._prune_auto_memory_task_info()
+    # ------------------------------------------------------------------
+    # Work that outlives the instance
+    # ------------------------------------------------------------------
+
+    def _auto_memory_pending_path(self) -> Path | None:
+        """Where unfinished work is kept; None without a working dir."""
+        if not self.working_dir:
+            return None
+        return Path(self.working_dir) / AUTO_MEMORY_PENDING_FILE
+
+    def _saved_entry(
+        self,
+        messages: list[Msg],
+        kwargs: dict,
+        trigger: str,
+    ) -> dict[str, Any] | None:
+        """One task in the form it is written down; None if it cannot be."""
+        if not messages:
+            return None
+        try:
+            entry = {
+                "id": uuid.uuid4().hex,
+                "trigger": trigger,
+                "attempts": 0,
+                "saved_at": datetime.now(timezone.utc).isoformat(),
+                "messages": [
+                    message.model_dump(mode="json") for message in messages
+                ],
+                "kwargs": dict(kwargs),
+            }
+            # The same encoding as the write, so that one text the file
+            # cannot hold costs this task only and not the whole file.
+            json.dumps(entry, ensure_ascii=False).encode("utf-8")
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Auto-memory work cannot be written down and is lost if "
+                "this instance stops before finishing it: agent_id=%s",
+                self.agent_id,
+                exc_info=True,
+            )
+            return None
+        return entry
+
+    async def _edit_saved_auto_memory(
+        self,
+        change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+    ) -> bool:
+        """Change the saved work; False when it could not be written."""
+        path = self._auto_memory_pending_path()
+        if path is None:
+            return False
+        try:
+            async with get_path_lock(path):
+                await run_sync_io(_rewrite_saved_tasks, path, change)
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Saved auto-memory work could not be updated: %s",
+                path,
+                exc_info=True,
+            )
+            return False
         return True
+
+    async def _save_unfinished_auto_memory(self) -> None:
+        """Write down every task that has not ended and is not saved yet."""
+        entries: list[dict[str, Any]] = []
+        for task_id, work in self._auto_memory_unfinished.items():
+            messages, kwargs = work
+            info = self._auto_memory_task_info.get(task_id)
+            if info is None or info.get("saved_id"):
+                continue
+            entry = self._saved_entry(
+                messages,
+                kwargs,
+                str(info.get("trigger") or "manual"),
+            )
+            if entry is None:
+                continue
+            # Marked before the write: a task that ends meanwhile then
+            # removes its entry after the write, under the same file lock.
+            info["saved_id"] = entry["id"]
+            _SAVED_TASKS_IN_FLIGHT.add(entry["id"])
+            entries.append(entry)
+        if not entries:
+            return
+        if await self._edit_saved_auto_memory(lambda saved: saved + entries):
+            return
+        # Not on disk: these tasks are not saved after all.
+        unwritten = {entry["id"] for entry in entries}
+        _SAVED_TASKS_IN_FLIGHT.difference_update(unwritten)
+        for info in self._auto_memory_task_info.values():
+            if info.get("saved_id") in unwritten:
+                del info["saved_id"]
+
+    def _can_run_auto_memory(self) -> bool:
+        """Whether an auto-memory call can do its work right now.
+
+        Saved work is only picked up when it can: a backend that is not
+        ready returns empty-handed, which would count as done.
+        """
+        return True
+
+    async def _count_saved_round(self, info: dict[str, Any]) -> None:
+        """Note on a saved task that another round of it has begun."""
+        saved_id = info.get("saved_id")
+        if not saved_id:
+            return
+
+        def count(saved: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                {**entry, "attempts": _attempts(entry) + 1}
+                if entry.get("id") == saved_id
+                else entry
+                for entry in saved
+            ]
+
+        await self._edit_saved_auto_memory(count)
+
+    async def _forget_saved_auto_memory(self, info: dict[str, Any]) -> None:
+        """Drop a finished task from the saved work."""
+        saved_id = info.get("saved_id")
+        if not saved_id:
+            return
+        # Shielded: a cancellation that arrives now must not leave a
+        # finished task behind to be redone.
+        await asyncio.shield(
+            self._edit_saved_auto_memory(
+                lambda saved: [
+                    entry for entry in saved if entry.get("id") != saved_id
+                ],
+            ),
+        )
+
+    async def defer_auto_memory(
+        self,
+        messages: list[Msg],
+        *,
+        trigger: str = "manual",
+        **kwargs: Any,
+    ) -> bool:
+        """Write work down for the next instance instead of running it.
+
+        For an instance that is about to stop: a model call started now
+        would be cut short by the shutdown.  Returns False when the work
+        could not be written down; the caller then still has it.
+        """
+        entry = self._saved_entry(messages, kwargs, trigger)
+        if entry is None:
+            return False
+        return await self._edit_saved_auto_memory(
+            lambda saved: saved + [entry],
+        )
+
+    async def resume_saved_auto_memory(self) -> int:
+        """Submit the work an earlier instance of this agent wrote down.
+
+        Does nothing while the backend cannot run auto-memory.  Each task
+        stays saved until it is done, so a stop in the middle or a failed
+        call only costs another round, of which a task gets
+        ``AUTO_MEMORY_MAX_RESUMES``.  Returns the number of tasks
+        submitted; never raises.
+        """
+        if not self._can_run_auto_memory():
+            return 0
+        path = self._auto_memory_pending_path()
+        if path is None or self._auto_memory_worker_stopping:
+            return 0
+        claimed: list[dict[str, Any]] = []
+        given_up: list[dict[str, Any]] = []
+        try:
+            async with get_path_lock(path):
+                busy = frozenset(_SAVED_TASKS_IN_FLIGHT)
+
+                def claim(
+                    saved: list[dict[str, Any]],
+                ) -> list[dict[str, Any]]:
+                    kept = []
+                    for entry in saved:
+                        saved_id = str(entry.get("id") or "")
+                        if not saved_id:
+                            continue
+                        if saved_id in busy:
+                            kept.append(entry)
+                            continue
+                        if _attempts(entry) >= AUTO_MEMORY_MAX_RESUMES:
+                            given_up.append(entry)
+                            continue
+                        kept.append(entry)
+                        claimed.append(entry)
+                    return kept
+
+                await run_sync_io(_rewrite_saved_tasks, path, claim)
+                _SAVED_TASKS_IN_FLIGHT.update(e["id"] for e in claimed)
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Saved auto-memory work could not be read: %s",
+                path,
+                exc_info=True,
+            )
+            return 0
+
+        if given_up:
+            logger.warning(
+                "Auto-memory: %d saved task(s) given up after %d rounds "
+                "that never finished: agent_id=%s",
+                len(given_up),
+                AUTO_MEMORY_MAX_RESUMES,
+                self.agent_id,
+            )
+        resumed = 0
+        unusable: set[str] = set()
+        for entry in claimed:
+            saved_id = entry["id"]
+            try:
+                messages = [
+                    Msg.model_validate(message)
+                    for message in entry.get("messages") or []
+                ]
+                if not messages:
+                    raise ValueError("no messages")
+            except Exception:  # pylint: disable=broad-except
+                unusable.add(saved_id)
+                _SAVED_TASKS_IN_FLIGHT.discard(saved_id)
+                logger.warning(
+                    "Auto-memory: a saved task is unusable and is dropped: "
+                    "agent_id=%s",
+                    self.agent_id,
+                    exc_info=True,
+                )
+                continue
+            kwargs = entry.get("kwargs")
+            kwargs = dict(kwargs) if isinstance(kwargs, dict) else {}
+            for reserved in ("messages", "trigger"):
+                kwargs.pop(reserved, None)
+            try:
+                task_id = self.submit_auto_memory(
+                    messages,
+                    trigger=str(entry.get("trigger") or "manual"),
+                    **kwargs,
+                )
+            except Exception:  # pylint: disable=broad-except
+                # For example this instance began to stop meanwhile.  The
+                # task stays saved for the next one.
+                _SAVED_TASKS_IN_FLIGHT.discard(saved_id)
+                logger.warning(
+                    "Auto-memory: a saved task was not accepted and stays "
+                    "saved: agent_id=%s",
+                    self.agent_id,
+                    exc_info=True,
+                )
+                continue
+            self._auto_memory_task_info[task_id]["saved_id"] = saved_id
+            resumed += 1
+        if unusable:
+            await self._edit_saved_auto_memory(
+                lambda saved: [
+                    entry for entry in saved if entry.get("id") not in unusable
+                ],
+            )
+        if resumed:
+            logger.info(
+                "Auto-memory: picked up %d unfinished task(s) from an "
+                "earlier instance: agent_id=%s",
+                resumed,
+                self.agent_id,
+            )
+        return resumed
 
     def submit_auto_memory(
         self,
@@ -591,6 +1022,7 @@ class BaseMemoryManager(ABC):
         }
 
         # Enqueue for serial execution
+        self._auto_memory_unfinished[task_id] = (messages, kwargs)
         self._auto_memory_task_queue.put_nowait((task_id, messages, kwargs))
         return task_id
 

@@ -1,6 +1,6 @@
 import { ModelPickerPopover } from "./ModelPickerPopover";
 import { ProviderIcon } from "../../Settings/Models/components/ProviderIconComponent";
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useCallback, useRef, useState } from "react";
 import { Button, Spin } from "antd";
 import { ChevronRight } from "lucide-react";
 import type { ModelSlotConfig, ModelType } from "@/api/types";
@@ -29,10 +29,19 @@ export function ModelChoice({
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = controlledOpen ?? localOpen;
-  const setOpen = (next: boolean) => {
+  const callbacksRef = useRef({ onChange, onOpenChange });
+  callbacksRef.current = { onChange, onOpenChange };
+  const setOpen = useCallback((next: boolean) => {
     setLocalOpen(next);
-    onOpenChange?.(next);
-  };
+    callbacksRef.current.onOpenChange?.(next);
+  }, []);
+  const handlePick = useCallback(
+    (provider_id: string, model: string) => {
+      callbacksRef.current.onChange({ provider_id, model });
+      setOpen(false);
+    },
+    [setOpen],
+  );
   return (
     <ModelPickerPopover
       open={open}
@@ -58,10 +67,7 @@ export function ModelChoice({
                 embedded
                 modelType={modelType}
                 selectedSlot={value}
-                onPick={(provider_id, model) => {
-                  onChange({ provider_id, model });
-                  setOpen(false);
-                }}
+                onPick={handlePick}
               />
             </Suspense>
           )}

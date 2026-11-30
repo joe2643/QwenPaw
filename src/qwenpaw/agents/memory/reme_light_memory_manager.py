@@ -93,6 +93,9 @@ os.environ.setdefault("REME_DISABLE_LOGURU", "true")
 NO_MEMORY_RESULTS = "(no memory results)"
 INBOX_RESULT_HOOK_KEY = "qwenpaw_memory_result_hook"
 _REME_SESSION_ID_HASH_PREFIX = "qpsid_sha256_"
+# What closing ReMe always gets, even after a worker that used the whole
+# close timeout.  Closing normally takes well under a second.
+REME_CLOSE_MIN_SECONDS = 2.0
 _REME_LLM_ACTIONS = frozenset(
     {"auto_dream", "auto_memory", "daily_paper", "auto_fin"},
 )
@@ -330,9 +333,11 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
         if self._reme is None:
             return
 
+        self._model_ready = True
         try:
             await self._update_qwenpaw_model()
         except ProviderError as exc:
+            self._model_ready = False
             # A fresh installation has no active model until onboarding is
             # complete.  ReMe's provider-free jobs (for example BM25 reindex)
             # must still be available in that state.  Jobs that require an
@@ -352,9 +357,19 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
         except Exception:
             logger.exception("ReMe start failed")
             return
+        # What the previous instance could not finish before it stopped.
+        await self.resume_saved_auto_memory()
+
+    def _can_run_auto_memory(self) -> bool:
+        """ReMe is running and had a model when it started."""
+        return bool(
+            self._reme is not None
+            and getattr(self._reme, "is_started", False)
+            and getattr(self, "_model_ready", False),
+        )
 
     async def close(self) -> bool:
-        """Close the worker and ReMe within one shared deadline."""
+        """Close the worker, then ReMe, within a bounded time."""
         loop = asyncio.get_running_loop()
         timeout = AUTO_MEMORY_WORKER_CLOSE_TIMEOUT_SECONDS
         deadline = loop.time() + timeout
@@ -371,17 +386,21 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
                     shutdown_worker=False,
                 )
 
-        close_task = asyncio.create_task(close_reme())
-        done, _pending = await asyncio.wait(
-            {close_task},
-            timeout=max(0.0, deadline - loop.time()),
+        # ReMe gets what is left of the timeout, and never less than a
+        # short window of its own: a worker that had to be cut short has
+        # used the timeout up.
+        window = max(
+            deadline - loop.time(),
+            min(timeout, REME_CLOSE_MIN_SECONDS),
         )
+        close_task = asyncio.create_task(close_reme())
+        done, _pending = await asyncio.wait({close_task}, timeout=window)
         if not done:
             close_task.cancel()
             close_task.add_done_callback(_consume_detached_task_result)
             logger.error(
                 "ReMe did not close within %.1fs: agent_id=%s",
-                timeout,
+                window,
                 self.agent_id,
             )
             return False
@@ -995,6 +1014,7 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
         response = await self._run_reme_job(
             "auto_memory",
             needs_llm=True,
+            raise_on_error=True,
             messages=[message.model_dump(mode="json") for message in messages],
             session_id=_to_reme_session_id(session_id),
             memory_hint=str(kwargs.get("memory_hint") or ""),
@@ -1002,6 +1022,12 @@ class ReMeLightMemoryManager(BaseMemoryManager, MemoryActionProvider):
         )
         if response is None:
             return ""
+        if getattr(response, "success", True) is False:
+            # For example the model call failed.  Reported as a failure so
+            # that the task does not count as done and saved work is kept.
+            raise RuntimeError(
+                str(response.answer or "ReMe auto-memory failed")[:500],
+            )
         return str(response.answer or "")
 
     async def list_actions(self) -> dict[str, MemoryActionSpec]:

@@ -20,6 +20,7 @@ from qwenpaw.exceptions import (
 from .agent_startup import (
     AgentStartupStatus,
 )
+from .task_wake import build_resume_notice, schedule_wake
 from .workspace import Workspace
 from .workspace.service_factories import history_service_path
 from ..agents.context.scroll.sync import (
@@ -40,6 +41,18 @@ logger = logging.getLogger(__name__)
 _OLD_WORKSPACE_TASK_WAIT_SECONDS = 60.0
 _OLD_WORKSPACE_TASK_MAX_WAIT_ROUNDS = 24 * 60
 _OLD_WORKSPACE_CLEANUP_RETRY_SECONDS = 5.0
+# A move onto Scroll history needs the old instance's turns to end first.
+# Most end within seconds; one that does not is stopped after this long and
+# its conversation is woken on the new instance.  The agent refuses new
+# requests meanwhile, so the wait is kept short.
+_HISTORY_SWITCH_GRACE_SECONDS = 15.0
+# How long a stopped turn gets to unwind before the move goes on without it.
+_HISTORY_SWITCH_STOP_SECONDS = 30.0
+# A request that arrives during the move waits for it instead of failing.
+# The import of a long history can take minutes; past this the request gets
+# the error it used to get at once.
+_HISTORY_SWITCH_WAIT_SECONDS = 300.0
+_HISTORY_SWITCH_POLL_SECONDS = 0.25
 
 # Internal outcome of one reload attempt: the rebuild was based on a config
 # snapshot that a later write invalidated.  Never returned to callers.
@@ -168,6 +181,15 @@ class MultiAgentManager:
         self._unloaded_stop_tasks: Dict[str, asyncio.Task] = {}
         self._reloading_agents: Dict[str, int] = {}
         self._history_transition_agents: Set[str] = set()
+        #: Conversations whose turn a history switch stopped, per agent_id:
+        #: woken once the agent accepts requests again.
+        self._history_resume_targets: Dict[str, list] = {}
+        #: Stop requests of a history switch, kept until they have settled.
+        self._history_stop_tasks: Set[asyncio.Future] = set()
+        #: Tasks of requests that wait for a history switch to end: they
+        #: have not written anything, so the switch neither waits for them
+        #: nor stops them.
+        self._history_switch_waiters: Set[asyncio.Future] = set()
         self._config_generations: Dict[str, int] = {}
         self._operation_locks: dict[str, asyncio.Lock] = {}
         self._channel_delivery_locks: dict[str, asyncio.Lock] = {}
@@ -259,11 +281,54 @@ class MultiAgentManager:
         candidate.set_manager(self)
         await self._drain_history_writers(candidate)
         await candidate.start()
+        if old_instance:
+            await self._clear_chat_models_on_backend_switch(
+                old_instance,
+                candidate,
+            )
         await self._setup_workspace_plugins(candidate, str(workspace_dir))
         logger.info(
             f"New workspace instance started: {sanitize_log_value(agent_id)}",
         )
         return reusable
+
+    @staticmethod
+    async def _clear_chat_models_on_backend_switch(
+        old_instance: Workspace,
+        candidate: Workspace,
+    ) -> None:
+        """Drop the models conversations chose under the backend left.
+
+        A third-party backend ignores a conversation's own model, so the
+        choice would lie dormant there and come back to life on the
+        built-in backend, where the agent may by then run another model.
+        """
+
+        # Not ``config.backend``: the configuration follows agent.json,
+        # so after the save both instances report the new backend.
+        before = getattr(old_instance, "started_backend", None)
+        after = getattr(candidate, "started_backend", None)
+        if not before or not after or before == after:
+            return
+        try:
+            cleared = await candidate.chat_manager.clear_session_models()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Could not clear the conversations' own models of %s after "
+                "its backend changed",
+                sanitize_log_value(candidate.agent_id),
+                exc_info=True,
+            )
+            return
+        if cleared:
+            logger.info(
+                "Backend of %s changed (%s -> %s): cleared the own model of "
+                "%d conversation(s); they follow the agent's model again",
+                sanitize_log_value(candidate.agent_id),
+                before,
+                after,
+                cleared,
+            )
 
     async def _drain_history_writers(self, candidate: Workspace) -> None:
         """Finish outgoing saves before reconciling a different history sink."""
@@ -290,28 +355,151 @@ class MultiAgentManager:
         self._history_transition_agents.add(candidate.agent_id)
         # Even a previously used target must reconcile outgoing final saves.
         await run_sync_io(invalidate_agent_migration, candidate.workspace_dir)
-        tasks = set()
+        # task -> (its tracker, its run key, the conversation it answers);
+        # a cron job has no tracker.
+        turns: dict = {}
+        cron_jobs = set()
         for owner in owners:
-            tasks.update(
-                (
-                    await owner.task_tracker.snapshot_active_tasks(owner=owner)
-                ).values(),
-            )
+            tracker = owner.task_tracker
+            runs = await tracker.snapshot_active_runs(owner=owner)
+            for run_key, run in runs.items():
+                turns[run.task] = (tracker, run_key, run.resume_target)
             if owner.cron_manager is not None:
-                tasks.update(
+                cron_jobs.update(
                     owner.cron_manager.snapshot_active_tasks().values(),
                 )
+        tasks = set(turns) | cron_jobs
         if asyncio.current_task() in tasks:
             raise RuntimeError("An active request must schedule its reload")
+
+        def outgoing() -> set:
+            # A request that only waits for this switch is not a writer.
+            return {
+                task
+                for task in tasks
+                if not task.done()
+                and task not in self._history_switch_waiters
+            }
+
+        running = outgoing()
+        if not running:
+            return
         logger.info(
-            "Waiting for %d outgoing request(s) before Scroll migration: %s",
-            len(tasks),
+            "Waiting up to %.0fs for %d outgoing request(s) before Scroll "
+            "migration: %s",
+            _HISTORY_SWITCH_GRACE_SECONDS,
+            len(running),
             candidate.agent_id,
         )
-        await asyncio.gather(
-            *(asyncio.shield(task) for task in tasks),
-            return_exceptions=True,
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _HISTORY_SWITCH_GRACE_SECONDS
+        while running and loop.time() < deadline:
+            await asyncio.wait(
+                running,
+                timeout=min(
+                    _HISTORY_SWITCH_POLL_SECONDS,
+                    max(0.0, deadline - loop.time()),
+                ),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            running = outgoing()
+        if running:
+            await self._stop_for_history_switch(
+                candidate.agent_id,
+                {task: turns.get(task) for task in running},
+            )
+
+    async def _stop_for_history_switch(
+        self,
+        agent_id: str,
+        running: dict,
+    ) -> None:
+        """Stop what outlived the grace; note the conversations to wake.
+
+        A turn that never ends (a stalled third-party backend) would hold
+        the agent locked for as long as the process lives.  Its final save
+        runs on the cancel path, so the import still sees what it wrote.
+        """
+        stops = []
+        targets = self._history_resume_targets.setdefault(agent_id, [])
+        for task, turn in running.items():
+            if turn is None:
+                # A cron job: it runs again at its next scheduled time.
+                task.cancel("history_switch")
+                continue
+            tracker, run_key, target = turn
+            stop = asyncio.ensure_future(
+                tracker.request_stop(run_key, reason="history_switch"),
+            )
+            self._history_stop_tasks.add(stop)
+            stop.add_done_callback(self._history_stop_tasks.discard)
+            stops.append(stop)
+            if target is not None and target not in targets:
+                targets.append(target)
+        logger.warning(
+            "Stopping %d outgoing request(s) that did not end within %.0fs "
+            "so %s can move onto Scroll history; %d conversation(s) will be "
+            "woken afterwards",
+            len(running),
+            _HISTORY_SWITCH_GRACE_SECONDS,
+            sanitize_log_value(agent_id),
+            len(targets),
         )
+        _, unwinding = await asyncio.wait(
+            {*stops, *(t for t, turn in running.items() if turn is None)},
+            timeout=_HISTORY_SWITCH_STOP_SECONDS,
+        )
+        if unwinding:
+            # Late saves are picked up by the next import: the pending
+            # marker written above stays until one completes after them.
+            logger.error(
+                "%d outgoing request(s) of %s ignored the stop for %.0fs; "
+                "moving onto Scroll history without them",
+                len(unwinding),
+                sanitize_log_value(agent_id),
+                _HISTORY_SWITCH_STOP_SECONDS,
+            )
+
+    def is_switching_history(self, agent_id: str) -> bool:
+        """Whether the agent refuses requests while it moves onto Scroll
+        history."""
+        return agent_id in self._history_transition_agents
+
+    async def wait_for_history_switch(
+        self,
+        agent_id: str,
+        *,
+        give_up: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait while the agent moves onto Scroll history.
+
+        Returns False when it was not moving and True once the move is
+        over; the caller then asks which instance serves.  Raises the
+        refusal a request used to get at once when ``give_up`` says so or
+        the move outlasts :data:`_HISTORY_SWITCH_WAIT_SECONDS`.
+        """
+        if agent_id not in self._history_transition_agents:
+            return False
+        task = asyncio.current_task()
+        if task is not None:
+            self._history_switch_waiters.add(task)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _HISTORY_SWITCH_WAIT_SECONDS
+        try:
+            while agent_id in self._history_transition_agents:
+                if (give_up is not None and give_up()) or (
+                    loop.time() >= deadline
+                ):
+                    self.assert_agent_available(agent_id)
+                await asyncio.sleep(_HISTORY_SWITCH_POLL_SECONDS)
+        finally:
+            self._history_switch_waiters.discard(task)
+        return True
+
+    def _wake_stopped_conversations(self, agent_id: str) -> None:
+        """Start a new turn for each conversation a history switch stopped."""
+        for target in self._history_resume_targets.pop(agent_id, ()):
+            schedule_wake(self, target, build_resume_notice())
 
     @staticmethod
     async def _discard_reload_candidate(
@@ -667,9 +855,41 @@ class MultiAgentManager:
                 sanitize_log_value(agent_id),
                 sanitize_log_value(exc),
             )
-            return False
-        self._retired_instances.pop(id(instance), None)
-        return True
+            stopped = False
+        else:
+            self._retired_instances.pop(id(instance), None)
+            stopped = True
+        await self._resume_memory_work(instance, agent_id)
+        return stopped
+
+    async def _resume_memory_work(
+        self,
+        retired: Workspace,
+        agent_id: str,
+    ) -> None:
+        """Let the live instance run the auto-memory work that the retired
+        one wrote down when it stopped."""
+        if self._closing:
+            # Every instance is stopping; the next start picks it up.
+            return
+        live = self.agents.get(agent_id)
+        if live is None or live is retired:
+            return
+        resume = getattr(
+            getattr(live, "memory_manager", None),
+            "resume_saved_auto_memory",
+            None,
+        )
+        if resume is None:
+            return
+        try:
+            await resume()
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Saved auto-memory work was not picked up for %s",
+                sanitize_log_value(agent_id),
+                exc_info=True,
+            )
 
     async def _retry_retired_instance(
         self,
@@ -1392,6 +1612,8 @@ class MultiAgentManager:
             finally:
                 self._history_transition_agents.discard(agent_id)
                 await handoff.aclose()
+                # Whichever instance serves now, it accepts requests again.
+                self._wake_stopped_conversations(agent_id)
 
         logger.info(
             f"Workspace instance replaced: {sanitize_log_value(agent_id)}",

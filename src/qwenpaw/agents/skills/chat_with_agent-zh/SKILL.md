@@ -103,6 +103,19 @@ check_agent_task(
 )
 ```
 
+### 以 swarm 方式执行任务（仅限 Antigravity 后端的智能体）
+
+Antigravity 后端的智能体可以把一个任务拆给多个智能体并行处理。用 `command="swarm"` 提出，不要自己在 `text` 里写 `/swarm`。它很耗额度，只用于能拆成互不依赖的几块的工作（多个文件、多个问题）。其他后端的智能体会拒绝这个参数，并在错误信息里说明原因。
+
+```text
+submit_to_agent(
+  to_agent="<antigravity_agent_id>",
+  text="[Agent <your_agent_id> requesting] <任务内容，写明哪些部分可以并行>",
+  command="swarm",
+  task_timeout=7200,
+)
+```
+
 
 ## 注意事项
 

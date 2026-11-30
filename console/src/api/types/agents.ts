@@ -23,6 +23,8 @@ export interface AgentSummary {
   backend_capabilities?: Partial<HarnessCapabilities>;
   backend_model?: string | null;
   backend_reasoning_effort?: string | null;
+  backend_approval_settings?: Record<string, unknown>;
+  approval_level?: string;
   active_model?: ModelSlotConfig | null;
   /** PawApp id when this profile is an app-owned execution engine. */
   managed_by_app?: string | null;

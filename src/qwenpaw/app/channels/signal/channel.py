@@ -685,7 +685,10 @@ class SignalChannel(BaseChannel):
                     downloaded_media.append(
                         {
                             "path": str(sticker_path),
-                            "type": "image/webp",
+                            "type": self._guess_mime(
+                                sticker_path,
+                                fallback="image/webp",
+                            ),
                             "is_sticker": "1",
                             "emoji": str(sticker_info.get("emoji") or ""),
                         },
@@ -1202,7 +1205,7 @@ class SignalChannel(BaseChannel):
             )
         except Exception as e:
             logger.warning(
-                "signal: sticker fetch failed pack=%s id=%s: %s",
+                "signal: sticker fetch failed pack=%s id=%s: %r",
                 pack_id[:12],
                 sticker_id,
                 e,

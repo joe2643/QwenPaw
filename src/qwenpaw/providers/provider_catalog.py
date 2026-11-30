@@ -33,6 +33,7 @@ from .services.azure import AzureOpenAIProvider
 from .services.qwenpaw import QwenPawProvider
 from .services.mimo_plan import MiMoPlanProvider
 from .provider_discovery_policy import apply_discovery_policy
+from .agy_acp_provider import AGY_ACP_MODELS, AgyAcpProvider
 from .xai_oauth_provider import GROK_47_FAST_MODEL_ID, XaiOAuthProvider
 
 # -------------------------------------------------------
@@ -685,6 +686,26 @@ PROVIDER_CLAUDE_ACPX = AnthropicProvider(
     },
 )
 
+PROVIDER_AGY_ACP = AgyAcpProvider(
+    id="agy-acp",
+    name="Antigravity (ACP)",
+    base_url="acp://agy",
+    api_key="agy-acp",
+    api_key_prefix="",
+    require_api_key=False,
+    models=AGY_ACP_MODELS,
+    chat_model="OpenAIChatModel",
+    support_model_discovery=True,
+    freeze_url=True,
+    generate_kwargs={"max_tokens": 8192},
+    meta={
+        "api_key_hint": (
+            "No API key required — install Antigravity CLI (`agy`) and run "
+            "`agy acp --login` (or `agy`) once to authenticate."
+        ),
+    },
+)
+
 PROVIDER_GEMINI = GeminiProvider(
     id="gemini",
     name="Google Gemini",
@@ -846,6 +867,7 @@ BUILTIN_PROVIDERS: tuple[Provider, ...] = (
     PROVIDER_ANTHROPIC,
     PROVIDER_CLAUDE_OAUTH,
     PROVIDER_CLAUDE_ACPX,
+    PROVIDER_AGY_ACP,
     PROVIDER_CODEX_OAUTH,
     PROVIDER_XAI_OAUTH,
     PROVIDER_GEMINI,
@@ -884,6 +906,7 @@ for _provider in BUILTIN_PROVIDERS:
 
 __all__ = [
     "BUILTIN_PROVIDER_CATALOG_KEYS",
+    "AGY_ACP_MODELS",
     "ALIYUN_CODINGPLAN_MODELS",
     "ALIYUN_TOKENPLAN_MODELS",
     "ANTHROPIC_MODELS",
@@ -904,6 +927,7 @@ __all__ = [
     "MODELSCOPE_MODELS",
     "OPENAI_MODELS",
     "OPENCODE_MODELS",
+    "PROVIDER_AGY_ACP",
     "PROVIDER_ALIYUN_CODINGPLAN",
     "PROVIDER_ALIYUN_CODINGPLAN_INTL",
     "PROVIDER_ALIYUN_TOKENPLAN",

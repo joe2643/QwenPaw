@@ -362,6 +362,40 @@ class ModelRefusalException(AgentRuntimeErrorException):
         )
 
 
+class ModelOutputLimitException(AgentRuntimeErrorException):
+    """Raised when a response stops at its output limit before it has
+    produced any text or tool call: the whole allowance went on thinking.
+
+    Such a reply is only a thinking block.  Passed on as a normal reply,
+    the agent loop calls the model again with it as the last message and
+    the API answers 400 "The final block in an assistant message cannot be
+    thinking", which names neither the model nor the limit that is too
+    low.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        max_tokens: Optional[int] = None,
+        response_id: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        details = dict(details or {})
+        details["model_name"] = model_name
+        if max_tokens is not None:
+            details["max_tokens"] = max_tokens
+        if response_id:
+            details["response_id"] = response_id
+        limit = f" (max_tokens={max_tokens})" if max_tokens else ""
+        super().__init__(
+            "MODEL_OUTPUT_LIMIT",
+            f"Model '{model_name}' used its whole output allowance{limit} "
+            "on thinking and produced no text or tool call. Raise "
+            "max_tokens for this model or lower its thinking effort.",
+            details,
+        )
+
+
 class HookCycleError(AgentRuntimeErrorException):
     """Raised when ``before``/``after`` constraints contain a cycle."""
 

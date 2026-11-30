@@ -3,6 +3,8 @@
 """Tests for BaseMemoryManager abstract base class."""
 
 import asyncio
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -66,6 +68,19 @@ def _make_concrete_class():
 @pytest.fixture
 def manager_class():
     return _make_concrete_class()
+
+
+@pytest.fixture(autouse=True)
+def short_unwind_window(monkeypatch):
+    """A worker that never stops must not cost each test two seconds."""
+    monkeypatch.setattr(
+        base_memory_manager,
+        "AUTO_MEMORY_WORKER_CANCEL_GRACE_SECONDS",
+        0.2,
+    )
+    base_memory_manager._SAVED_TASKS_IN_FLIGHT.clear()
+    yield
+    base_memory_manager._SAVED_TASKS_IN_FLIGHT.clear()
 
 
 @pytest.fixture
@@ -410,6 +425,473 @@ class TestBaseMemoryManagerSubmitAutoMemory:
             },
         ]
         assert status["recent"]["last_error"] == "e" * 240
+
+
+def _batch(text: str) -> list[Msg]:
+    return [
+        Msg(name="user", role="user", content=[TextBlock(text=text)]),
+        Msg(
+            name="assistant",
+            role="assistant",
+            content=[TextBlock(text=f"about {text}")],
+        ),
+    ]
+
+
+def _saved(tmp_path: Path) -> list[dict]:
+    path = tmp_path / base_memory_manager.AUTO_MEMORY_PENDING_FILE
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))["tasks"]
+
+
+def _texts(messages) -> list[str]:
+    return [message.get_text_content() for message in messages]
+
+
+class TestAutoMemoryUnfinishedWork:
+    """Work an instance cannot finish before it stops is not thrown away."""
+
+    async def test_work_cut_short_by_shutdown_is_written_down(
+        self,
+        manager,
+        tmp_path,
+    ):
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        manager.auto_memory = blocked
+        manager.submit_auto_memory(
+            _batch("the deploy"),
+            trigger="harness",
+            session_id="chat-1",
+        )
+        await started.wait()
+
+        assert await manager._shutdown_auto_memory_worker(timeout=0.01)
+
+        (entry,) = _saved(tmp_path)
+        assert entry["trigger"] == "harness"
+        assert entry["kwargs"] == {"session_id": "chat-1"}
+        assert [m["role"] for m in entry["messages"]] == ["user", "assistant"]
+
+    async def test_a_swallowed_cancellation_does_not_count_as_done(
+        self,
+        manager,
+        tmp_path,
+    ):
+        """The live failure: a nested agent call turns the cancellation into
+        an ordinary empty return, so the task looked completed while nothing
+        was stored."""
+        started = asyncio.Event()
+
+        async def swallow(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                return ""
+
+        manager.auto_memory = swallow
+        task_id = manager.submit_auto_memory(_batch("x"), session_id="chat-1")
+        await started.wait()
+
+        assert await manager._shutdown_auto_memory_worker(timeout=0.01)
+
+        assert manager._auto_memory_task_info[task_id]["status"] == "cancelled"
+        assert len(_saved(tmp_path)) == 1
+
+    async def test_queued_work_is_written_down_too(self, manager, tmp_path):
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        manager.auto_memory = blocked
+        manager.submit_auto_memory(_batch("one"), session_id="chat-1")
+        manager.submit_auto_memory(_batch("two"), session_id="chat-2")
+        await started.wait()
+
+        assert await manager._shutdown_auto_memory_worker(timeout=0.01)
+
+        assert [e["kwargs"]["session_id"] for e in _saved(tmp_path)] == [
+            "chat-1",
+            "chat-2",
+        ]
+
+    async def test_work_is_written_down_before_the_wait(
+        self,
+        manager,
+        tmp_path,
+    ):
+        """The process may be killed during the wait."""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow(*_args, **_kwargs):
+            started.set()
+            await release.wait()
+            return "saved"
+
+        manager.auto_memory = slow
+        manager.submit_auto_memory(_batch("one"), session_id="chat-1")
+        await started.wait()
+
+        shutdown = asyncio.create_task(
+            manager._shutdown_auto_memory_worker(timeout=5),
+        )
+        for _ in range(200):
+            if _saved(tmp_path):
+                break
+            await asyncio.sleep(0.01)
+        assert len(_saved(tmp_path)) == 1
+        assert not shutdown.done()
+
+        # Finished inside the wait after all: nothing is left to redo.
+        release.set()
+        assert await shutdown is True
+        assert not _saved(tmp_path)
+
+    async def test_a_cancelled_worker_gets_time_to_unwind(self, manager):
+        """Unwinding takes event-loop turns; the drain wait may have used
+        its whole window already."""
+        started = asyncio.Event()
+
+        async def slow_to_unwind(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.sleep(3600)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.05)
+                return ""
+
+        manager.auto_memory = slow_to_unwind
+        manager.submit_auto_memory(_batch("x"), session_id="chat-1")
+        await started.wait()
+
+        assert await manager._shutdown_auto_memory_worker(timeout=0.01)
+        assert manager._auto_memory_worker_task is None
+
+    async def test_the_next_instance_redoes_saved_work(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        manager.auto_memory = blocked
+        manager.submit_auto_memory(
+            _batch("the deploy"),
+            trigger="harness",
+            session_id="chat-1",
+        )
+        await started.wait()
+        await manager._shutdown_auto_memory_worker(timeout=0.01)
+
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        seen: list[tuple[list[str], dict]] = []
+
+        async def record(messages, **kwargs):
+            seen.append((_texts(messages), kwargs))
+            return "saved"
+
+        successor.auto_memory = record
+
+        assert await successor.resume_saved_auto_memory() == 1
+        await successor._auto_memory_task_queue.join()
+        await asyncio.sleep(0.05)
+
+        assert seen == [
+            (["the deploy", "about the deploy"], {"session_id": "chat-1"}),
+        ]
+        (info,) = successor._auto_memory_task_info.values()
+        assert info["trigger"] == "harness"
+        assert info["status"] == "completed"
+        assert not _saved(tmp_path)
+        await successor._shutdown_auto_memory_worker(timeout=0.5)
+
+    async def test_saved_work_is_not_picked_up_twice(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        """A reloaded agent has two managers for a moment."""
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+        release = asyncio.Event()
+        calls = 0
+
+        async def slow(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            return "saved"
+
+        first = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        second = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        first.auto_memory = slow
+        second.auto_memory = slow
+
+        assert await first.resume_saved_auto_memory() == 1
+        assert await second.resume_saved_auto_memory() == 0
+        assert await first.resume_saved_auto_memory() == 0
+
+        release.set()
+        await first._auto_memory_task_queue.join()
+        assert calls == 1
+        await first._shutdown_auto_memory_worker(timeout=0.5)
+
+    async def test_deferred_work_is_written_down_without_running(
+        self,
+        manager,
+        tmp_path,
+    ):
+        manager.auto_memory = AsyncMock(return_value="saved")
+
+        assert await manager.defer_auto_memory(
+            _batch("the deploy"),
+            trigger="harness",
+            session_id="chat-1",
+        )
+
+        manager.auto_memory.assert_not_awaited()
+        assert manager._auto_memory_worker_task is None
+        (entry,) = _saved(tmp_path)
+        assert entry["trigger"] == "harness"
+        assert entry["kwargs"] == {"session_id": "chat-1"}
+
+    async def test_work_interrupted_again_stays_saved(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = blocked
+        assert await successor.resume_saved_auto_memory() == 1
+        await started.wait()
+        assert await successor._shutdown_auto_memory_worker(timeout=0.01)
+
+        (entry,) = _saved(tmp_path)
+        assert entry["attempts"] == 1
+
+    async def test_saved_work_is_given_up_after_repeated_interruptions(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+        caplog,
+    ):
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+        path = tmp_path / base_memory_manager.AUTO_MEMORY_PENDING_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["tasks"][0]["attempts"] = (
+            base_memory_manager.AUTO_MEMORY_MAX_RESUMES
+        )
+        path.write_text(json.dumps(data), encoding="utf-8")
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = AsyncMock(return_value="saved")
+
+        with caplog.at_level("WARNING"):
+            assert await successor.resume_saved_auto_memory() == 0
+
+        successor.auto_memory.assert_not_awaited()
+        assert not _saved(tmp_path)
+        assert "given up" in caplog.text
+
+    async def test_a_file_that_is_not_json_is_moved_aside(
+        self,
+        manager,
+        tmp_path,
+    ):
+        path = tmp_path / base_memory_manager.AUTO_MEMORY_PENDING_FILE
+        path.parent.mkdir(parents=True)
+        path.write_text("{not json", encoding="utf-8")
+
+        assert await manager.resume_saved_auto_memory() == 0
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+
+        assert len(_saved(tmp_path)) == 1
+        (aside,) = path.parent.glob(f"{path.name}.invalid-*")
+        assert aside.read_text(encoding="utf-8") == "{not json"
+
+    async def test_a_file_that_cannot_be_read_is_left_alone(
+        self,
+        manager,
+        tmp_path,
+        monkeypatch,
+    ):
+        """Writing over it would throw the saved work away."""
+        assert await manager.defer_auto_memory(_batch("kept"), session_id="s")
+        path = tmp_path / base_memory_manager.AUTO_MEMORY_PENDING_FILE
+        before = path.read_bytes()
+
+        def unreadable(_path):
+            raise PermissionError("no access")
+
+        monkeypatch.setattr(base_memory_manager, "read_json", unreadable)
+
+        assert await manager.resume_saved_auto_memory() == 0
+        deferred = await manager.defer_auto_memory(_batch("x"), session_id="s")
+
+        assert deferred is False
+        assert path.read_bytes() == before
+
+    async def test_one_text_the_file_cannot_hold_costs_one_task(
+        self,
+        manager,
+        tmp_path,
+    ):
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        manager.auto_memory = blocked
+        manager.submit_auto_memory(_batch("fine"), session_id="chat-1")
+        manager.submit_auto_memory(_batch("bad \ud83d"), session_id="chat-2")
+        await started.wait()
+
+        assert await manager._shutdown_auto_memory_worker(timeout=0.01)
+
+        assert [e["kwargs"]["session_id"] for e in _saved(tmp_path)] == [
+            "chat-1",
+        ]
+
+    async def test_work_the_stopping_instance_still_runs_is_not_picked_up(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        """On a reload the new instance runs while the old one drains."""
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        manager.auto_memory = blocked
+        manager.submit_auto_memory(_batch("x"), session_id="chat-1")
+        await started.wait()
+        shutdown = asyncio.create_task(
+            manager._shutdown_auto_memory_worker(timeout=0.6),
+        )
+        for _ in range(200):
+            if _saved(tmp_path):
+                break
+            await asyncio.sleep(0.01)
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = AsyncMock(return_value="saved")
+
+        # Written down, but the old instance has not given up on it yet.
+        assert len(_saved(tmp_path)) == 1
+        assert await successor.resume_saved_auto_memory() == 0
+
+        assert await shutdown is True
+        assert await successor.resume_saved_auto_memory() == 1
+        await successor._auto_memory_task_queue.join()
+        await asyncio.sleep(0.05)
+        assert not _saved(tmp_path)
+        await successor._shutdown_auto_memory_worker(timeout=0.5)
+
+    async def test_a_failed_round_keeps_the_work_saved(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        """For example the model is rate limited right after a restart."""
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = AsyncMock(side_effect=RuntimeError("429"))
+
+        assert await successor.resume_saved_auto_memory() == 1
+        await successor._auto_memory_task_queue.join()
+        await asyncio.sleep(0.05)
+
+        (info,) = successor._auto_memory_task_info.values()
+        assert info["status"] == "failed"
+        (entry,) = _saved(tmp_path)
+        assert entry["attempts"] == 1
+        await successor._shutdown_auto_memory_worker(timeout=0.5)
+
+    async def test_only_work_that_began_a_round_is_charged_for_it(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        """Tasks queued behind an interrupted one have not had their turn."""
+        for name in ("one", "two", "three"):
+            assert await manager.defer_auto_memory(
+                _batch(name),
+                session_id=name,
+            )
+        started = asyncio.Event()
+
+        async def blocked(*_args, **_kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = blocked
+        assert await successor.resume_saved_auto_memory() == 3
+        await started.wait()
+        assert await successor._shutdown_auto_memory_worker(timeout=0.01)
+
+        assert [
+            (e["kwargs"]["session_id"], e["attempts"])
+            for e in _saved(tmp_path)
+        ] == [("one", 1), ("two", 0), ("three", 0)]
+
+    async def test_saved_work_waits_until_the_backend_can_run_it(
+        self,
+        manager,
+        manager_class,
+        tmp_path,
+    ):
+        assert await manager.defer_auto_memory(_batch("x"), session_id="s")
+        successor = manager_class(working_dir=str(tmp_path), agent_id="bot")
+        successor.auto_memory = AsyncMock(return_value="")
+        successor._can_run_auto_memory = lambda: False
+
+        assert await successor.resume_saved_auto_memory() == 0
+
+        successor.auto_memory.assert_not_awaited()
+        assert len(_saved(tmp_path)) == 1
+
+    async def test_nothing_is_written_without_a_working_directory(
+        self,
+        manager_class,
+        tmp_path,
+        monkeypatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        manager = manager_class(working_dir="", agent_id="bot")
+
+        deferred = await manager.defer_auto_memory(_batch("x"), session_id="s")
+
+        assert deferred is False
+        assert await manager.resume_saved_auto_memory() == 0
+        assert not list(tmp_path.iterdir())
 
 
 class TestAutoMemorySearchSanitization:

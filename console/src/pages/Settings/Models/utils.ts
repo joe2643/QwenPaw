@@ -10,6 +10,7 @@ const EXTERNAL_CREDENTIAL_PROVIDER_IDS = new Set([
   "codex-oauth",
   "xai-oauth",
   "claude-acpx",
+  "agy-acp",
 ]);
 
 export function usesExternalCredentials(

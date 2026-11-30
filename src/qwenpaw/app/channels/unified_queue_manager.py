@@ -366,6 +366,8 @@ class UnifiedQueueManager:
 
         Caller holds ``self._lock``.
         """
+        from ...modes.coding.code_mode import detached_context
+
         channel_id, session_id, priority_level = queue_key
         live_tasks = {t for t in state.consumer_tasks if not t.done()}
         state.consumer_tasks = live_tasks
@@ -384,6 +386,7 @@ class UnifiedQueueManager:
                     f"consumer_{channel_id}_"
                     f"{session_id[:20]}_{priority_level}_{worker_idx}"
                 ),
+                context=detached_context(),
             )
             state.consumer_tasks.add(consumer_task)
             if state.consumer_task is None:

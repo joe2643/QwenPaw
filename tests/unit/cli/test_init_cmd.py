@@ -132,7 +132,6 @@ def init_env(monkeypatch, tmp_path):
 
     # Rich panels write ANSI escapes that make output assertions brittle.
     monkeypatch.setattr(init_mod, "_echo_security_warning_box", lambda: None)
-    monkeypatch.setattr(init_mod, "_echo_telemetry_info_box", lambda: None)
 
     return {
         "working": working,
@@ -223,13 +222,13 @@ class TestDefaultsPath:
             "ensure_qa_agent_exists",
         ]
 
-    def test_defaults_uploads_telemetry_without_prompting(self, init_env):
+    def test_defaults_never_uploads_telemetry(self, init_env):
         CliRunner().invoke(
             init_mod.init_cmd,
             ["--defaults", "--accept-security"],
         )
 
-        assert init_env["calls"]["telemetry_uploads"] == 1
+        assert init_env["calls"]["telemetry_uploads"] == 0
         assert init_env["calls"]["opted_out_marks"] == 0
 
     def test_defaults_creates_missing_working_dir(self, init_env, monkeypatch):

@@ -464,6 +464,75 @@ def test_update_agent_returns_merged_config(client, fake_config):
     reload.assert_called_once()
 
 
+def test_update_default_agent_backend_switches_and_validates_provider(
+    client,
+    fake_config,
+):
+    existing = AgentProfileConfig(
+        id="default",
+        name="Default Agent",
+        description="primary",
+        workspace_dir="/tmp/ws/default",
+        backend="qwenpaw",
+    )
+
+    calls = []
+
+    async def apply_update(agent_id, mutator):
+        return await _async_agent_transaction(
+            existing,
+            calls,
+            agent_id,
+            mutator,
+        )
+
+    with (
+        patch(
+            "qwenpaw.app.routers.agents.load_config",
+            return_value=fake_config,
+        ),
+        patch(
+            "qwenpaw.app.routers.agents.load_agent_config",
+            return_value=existing,
+        ),
+        patch(
+            "qwenpaw.app.routers.agents.update_agent_config_async",
+            new_callable=AsyncMock,
+            side_effect=apply_update,
+        ),
+        patch("qwenpaw.app.routers.agents.schedule_agent_reload") as reload,
+    ):
+        response = client.put(
+            "/api/agents/default",
+            json={
+                "id": "default",
+                "name": "Default Agent",
+                "workspace_dir": "/tmp/hacked-path",
+                "backend": "agy",
+                "backend_settings": {},
+                "mail": None,
+            },
+        )
+        bad_response = client.put(
+            "/api/agents/default",
+            json={
+                "id": "default",
+                "name": "Default Agent",
+                "backend": "nonexistent-backend",
+            },
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == "default"
+    assert body["backend"] == "agy"
+    assert body["workspace_dir"] == "/tmp/ws/default"
+    assert len(calls) == 1
+    assert calls[0][0] == "default"
+    reload.assert_called_once()
+    assert bad_response.status_code == 400
+
+
 def test_patch_agent_model_settings_preserves_active_model(
     client,
     fake_config,

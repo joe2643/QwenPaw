@@ -74,6 +74,65 @@ describe("useModelSelectorData", () => {
     expect(onActiveModels).toHaveBeenCalledTimes(1);
     expect(onActiveModels).toHaveBeenCalledWith(refreshed);
   });
+
+  it("does not refetch when onActiveModels changes identity across renders", async () => {
+    const initialActive: ActiveModelsInfo = {
+      active_llm: { provider_id: "openai", model: "gpt-initial" },
+    };
+    const refreshedActive: ActiveModelsInfo = {
+      active_llm: { provider_id: "openai", model: "gpt-refreshed" },
+    };
+    const providers = [
+      {
+        id: "openai",
+        name: "OpenAI",
+      } as ProviderInfo,
+    ];
+    vi.mocked(modelSelectorApi.loadModelSelectorData).mockImplementation(
+      async (_agent, _source, _session, onProviders, onActive) => {
+        onProviders?.(providers);
+        onActive?.(initialActive);
+        return {
+          providers,
+          activeModels: initialActive,
+          loadError: false,
+        };
+      },
+    );
+    vi.mocked(modelSelectorApi.loadActiveModels).mockResolvedValue(
+      refreshedActive,
+    );
+
+    const firstCallback = vi.fn();
+    const secondCallback = vi.fn();
+    const { result, rerender } = renderHook(
+      ({ onActiveModels }) =>
+        useModelSelectorData({ agentId: "default", onActiveModels }),
+      { initialProps: { onActiveModels: firstCallback } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false);
+      expect(result.current.providers).toEqual(providers);
+    });
+    expect(modelSelectorApi.loadModelSelectorData).toHaveBeenCalledTimes(1);
+    expect(firstCallback).toHaveBeenCalledTimes(1);
+    expect(firstCallback).toHaveBeenCalledWith(initialActive);
+
+    rerender({ onActiveModels: secondCallback });
+
+    expect(result.current.loading).toBe(false);
+    expect(modelSelectorApi.loadModelSelectorData).toHaveBeenCalledTimes(1);
+    expect(secondCallback).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await result.current.refreshActiveModels();
+    });
+
+    expect(firstCallback).toHaveBeenCalledTimes(1);
+    expect(secondCallback).toHaveBeenCalledTimes(1);
+    expect(secondCallback).toHaveBeenCalledWith(refreshedActive);
+  });
 });
 
 it("restores the selected session model and discards late previous results", async () => {

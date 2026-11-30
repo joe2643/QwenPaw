@@ -24,19 +24,69 @@ class AgyEventMapper:
     what changed, so the name and the latest output are kept per call.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, steer_prefix: str = "") -> None:
         self._names: dict[str, str] = {}
         self._outputs: dict[str, str] = {}
-        self._open: set[str] = set()
+        # Calls that have not finished, in the order they started, with the
+        # last status reported for each.
+        self._open: dict[str, str] = {}
+        # Whether the prompt being answered has produced text yet.
+        self._text_in_prompt = False
+        # What a message sent while the turn is running begins with, and
+        # how many of those the CLI has yet to repeat.
+        self._steer_prefix = steer_prefix
+        self._steers_due = 0
+
+    def begin_prompt(self, steered: bool = False) -> None:
+        """Note that a new message is being sent to the session.
+
+        ``steered`` marks one sent while the turn is running.  The model
+        gets it at its next step; the CLI repeats it at that point, which
+        is reported as a ``USER_MESSAGE`` event.  It is known by how it
+        begins: it may be sent before the CLI has repeated the message
+        before it.
+        """
+        self._text_in_prompt = False
+        if steered:
+            self._steers_due += 1
+
+    def drop_steer(self) -> None:
+        """Forget a steered message the CLI did not take.
+
+        It will never repeat that one.
+        """
+        self._steers_due = max(0, self._steers_due - 1)
 
     def convert(self, update: Any) -> list[HarnessEvent]:
         """Convert one ``session/update`` payload."""
         kind = _field(update, "session_update", "sessionUpdate")
         if kind == "agent_message_chunk":
-            return _text_event(
+            events = _text_event(
                 HarnessEventKind.TEXT_DELTA,
                 _block_text(_field(update, "content")),
             )
+            self._text_in_prompt = self._text_in_prompt or bool(events)
+            return events
+        if kind == "user_message_chunk":
+            if (
+                self._steers_due
+                and self._steer_prefix
+                and _block_text(_field(update, "content")).startswith(
+                    self._steer_prefix,
+                )
+            ):
+                # Sent during the turn, and the model has it from here on.
+                self._steers_due -= 1
+                self._text_in_prompt = False
+                return [HarnessEvent(kind=HarnessEventKind.USER_MESSAGE)]
+            # The CLI repeats the message it was sent before it answers.
+            # Text that came before that is not the answer: the CLI wrote
+            # it on its own after the last turn, when something it had left
+            # running finished, and held it back until now.
+            if self._text_in_prompt:
+                self._text_in_prompt = False
+                return _text_event(HarnessEventKind.TEXT_DELTA, "\n\n")
+            return []
         if kind == "agent_thought_chunk":
             return _text_event(
                 HarnessEventKind.REASONING_DELTA,
@@ -50,6 +100,17 @@ class AgyEventMapper:
         if kind in {"tool_call", "tool_call_update"}:
             return self._tool(update)
         return []
+
+    def unfinished(self) -> list[str]:
+        """Ids of the tool calls that are running, in the order they began.
+
+        A call that waits for an approval is not running yet.
+        """
+        return [
+            call_id
+            for call_id, status in self._open.items()
+            if status == "in_progress"
+        ]
 
     def close(self) -> list[HarnessEvent]:
         """Finish tool calls the turn left open, as when it was cancelled.
@@ -78,7 +139,7 @@ class AgyEventMapper:
         if call_id not in self._names:
             name = _tool_name(update)
             self._names[call_id] = name
-            self._open.add(call_id)
+            self._open[call_id] = ""
             events.append(
                 HarnessEvent(
                     kind=HarnessEventKind.TOOL_STARTED,
@@ -91,8 +152,10 @@ class AgyEventMapper:
         if output:
             self._outputs[call_id] = output
         status = str(_field(update, "status") or "")
+        if status and call_id in self._open:
+            self._open[call_id] = status
         if status in _FINISHED and call_id in self._open:
-            self._open.discard(call_id)
+            del self._open[call_id]
             events.append(
                 HarnessEvent(
                     kind=HarnessEventKind.TOOL_COMPLETED,

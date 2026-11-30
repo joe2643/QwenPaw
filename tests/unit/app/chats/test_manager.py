@@ -571,3 +571,32 @@ async def test_concurrent_writes_are_serialized(manager: ChatManager):
 
     all_ids = {c.id for c in await manager.list_chats()}
     assert all_ids == {s.id for s in specs}
+
+
+# ---------------------------------------------------------------------------
+# clear_session_models: the model a conversation chose for itself
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_clear_session_models_drops_every_conversations_choice(
+    manager: ChatManager,
+):
+    chosen = await manager.create_chat(_make_spec(session_id="whatsapp:g1"))
+    plain = await manager.create_chat(_make_spec(session_id="signal:g2"))
+    await manager.set_project_dir(chosen.id, "/srv/project")
+    await manager.set_session_model(
+        chosen.id,
+        {"provider_id": "agy-acp", "model": "gemini-4-carbon-high"},
+    )
+
+    cleared = await manager.clear_session_models()
+
+    assert cleared == 1
+    meta = (await manager.get_chat(chosen.id)).meta
+    assert "model" not in meta["runtime_context"]
+    assert "thinking" not in meta["runtime_context"]
+    # What else the conversation keeps there is not touched.
+    assert meta["runtime_context"]["project_dir"] == "/srv/project"
+    assert (await manager.get_chat(plain.id)).meta == plain.meta
+    assert await manager.clear_session_models() == 0

@@ -1098,3 +1098,50 @@ def test_legacy_migration_reads_the_legacy_dir_from_the_fake_home(
     # the legacy tree is copied, never moved, and nothing is written outside wd
     assert (copaw / "SOUL.md").read_text("utf-8") == marker
     assert list(home.iterdir()) == [copaw]
+
+
+def test_legacy_fallback_llm_model_moves_into_fallback_models() -> None:
+    from qwenpaw.config.config import AgentProfileConfig
+
+    cfg = AgentProfileConfig.model_validate(
+        {
+            "id": "a",
+            "name": "a",
+            "fallback_llm_model": {
+                "provider_id": "claude-oauth",
+                "model": "claude-opus-5-5",
+            },
+        },
+    )
+
+    assert [(s.provider_id, s.model) for s in cfg.fallback_models] == [
+        ("claude-oauth", "claude-opus-5-5"),
+    ]
+    assert "fallback_llm_model" not in cfg.model_dump()
+
+
+def test_legacy_fallback_llm_model_does_not_override_the_chain() -> None:
+    from qwenpaw.config.config import AgentProfileConfig
+
+    cfg = AgentProfileConfig.model_validate(
+        {
+            "id": "a",
+            "name": "a",
+            "fallback_llm_model": {"provider_id": "x", "model": "old"},
+            "fallback_models": [{"provider_id": "y", "model": "new"}],
+        },
+    )
+
+    assert [(s.provider_id, s.model) for s in cfg.fallback_models] == [
+        ("y", "new"),
+    ]
+
+
+def test_empty_legacy_fallback_llm_model_is_dropped() -> None:
+    from qwenpaw.config.config import AgentProfileConfig
+
+    cfg = AgentProfileConfig.model_validate(
+        {"id": "a", "name": "a", "fallback_llm_model": None},
+    )
+
+    assert cfg.fallback_models == []

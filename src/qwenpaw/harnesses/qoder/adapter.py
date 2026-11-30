@@ -540,6 +540,11 @@ class QoderAdapter(HarnessAdapter):
         )
         service = get_approval_service()
         agent_id = str(request_context.get("agent_id") or "default")
+        extra = {
+            k: request_context[k]
+            for k in ("channel_meta", "_channel_instance")
+            if request_context.get(k) is not None
+        }
         pending = await service.create_pending_summary(
             session_id=session_id,
             root_session_id=str(
@@ -552,6 +557,7 @@ class QoderAdapter(HarnessAdapter):
             channel=str(request_context.get("channel") or "console"),
             agent_id=agent_id,
             summary=summary,
+            **({"extra": extra} if extra else {}),
         )
         decision = await service.wait_for_approval(
             pending,

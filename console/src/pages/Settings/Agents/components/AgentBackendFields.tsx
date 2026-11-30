@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, Form, Input, Tooltip } from "antd";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Button, Form, Input, Select, Tooltip } from "antd";
 import {
   Blocks,
   Check,
@@ -18,7 +18,11 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { harnessApi, type HarnessProvider } from "@/api/modules/harness";
+import {
+  harnessApi,
+  type HarnessApprovalPreset,
+  type HarnessProvider,
+} from "@/api/modules/harness";
 import type { AgentBackend } from "@/api/types/agents";
 import { useAppMessage } from "@/hooks/useAppMessage";
 import { copyText } from "@/utils/clipboard";
@@ -84,6 +88,120 @@ const PROVIDERS: ProviderOption[] = [
   },
 ];
 
+const FALLBACK_APPROVAL_PRESETS: Record<ProviderId, HarnessApprovalPreset[]> = {
+  codex: [
+    {
+      id: "ask",
+      name: "Ask before changes",
+      description: "Allow workspace changes and ask before elevated actions.",
+      settings: { sandbox: "workspace-write", approval_policy: "on-request" },
+    },
+    {
+      id: "read-only",
+      name: "Read only",
+      description: "Inspect files without changing them.",
+      settings: { sandbox: "read-only", approval_policy: "on-request" },
+    },
+    {
+      id: "workspace",
+      name: "Workspace access",
+      description: "Allow workspace changes without confirmation.",
+      settings: { sandbox: "workspace-write", approval_policy: "never" },
+    },
+    {
+      id: "full-access",
+      name: "Full access",
+      description: "Allow unrestricted local execution without confirmation.",
+      settings: { sandbox: "danger-full-access", approval_policy: "never" },
+    },
+  ],
+  qoder: [
+    {
+      id: "ask",
+      name: "Ask before actions",
+      description: "Ask before file changes and command execution.",
+      settings: { permission_mode: "default" },
+    },
+    {
+      id: "accept-edits",
+      name: "Accept edits",
+      description: "Allow file edits while keeping other safeguards.",
+      settings: { permission_mode: "acceptEdits" },
+    },
+    {
+      id: "plan",
+      name: "Plan only",
+      description: "Analyze and plan without changing files.",
+      settings: { permission_mode: "plan" },
+    },
+    {
+      id: "auto",
+      name: "Automatic",
+      description: "Let Qoder decide which safe actions can run.",
+      settings: { permission_mode: "auto" },
+    },
+    {
+      id: "full-access",
+      name: "Full access",
+      description: "Skip permission checks in a trusted workspace.",
+      settings: { permission_mode: "bypassPermissions" },
+    },
+  ],
+  agy: [
+    {
+      id: "ask",
+      name: "Ask before actions",
+      description: "Ask before file changes and command execution.",
+      settings: { permission_mode: "default" },
+    },
+    {
+      id: "accept-edits",
+      name: "Accept edits",
+      description: "Allow file edits in the workspace and ask before commands.",
+      settings: { permission_mode: "accept-edits" },
+    },
+    {
+      id: "plan",
+      name: "Plan only",
+      description: "Plan carefully before executing a task.",
+      settings: { permission_mode: "plan" },
+    },
+    {
+      id: "auto",
+      name: "Automatic",
+      description:
+        "Allow edits and safe commands; ask before irreversible actions.",
+      settings: { permission_mode: "auto" },
+    },
+    {
+      id: "full-access",
+      name: "Full access",
+      description: "Approve every permission request without confirmation.",
+      settings: { permission_mode: "bypassPermissions" },
+    },
+  ],
+};
+
+function resolveApprovalPreset(
+  presets: HarnessApprovalPreset[],
+  settings?: Record<string, unknown>,
+  approvalLevel?: string,
+): HarnessApprovalPreset | undefined {
+  if (settings?.permission_mode || settings?.approval_policy) {
+    return (
+      presets.find((preset) =>
+        Object.entries(preset.settings).every(
+          ([key, value]) => settings?.[key] === value,
+        ),
+      ) ?? presets[0]
+    );
+  }
+  if (String(approvalLevel || "").toUpperCase() === "OFF") {
+    return presets.find((preset) => preset.id === "full-access") ?? presets[0];
+  }
+  return presets[0];
+}
+
 interface AgentBackendFieldsProps {
   form: ReturnType<typeof Form.useForm>[0];
   open: boolean;
@@ -98,6 +216,12 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
   const { message } = useAppMessage();
   const backend =
     (Form.useWatch("backend", form) as AgentBackend | undefined) ?? "qwenpaw";
+  const backendSettings = Form.useWatch("backend_settings", form) as
+    | Record<string, unknown>
+    | undefined;
+  const approvalLevel = Form.useWatch("approval_level", form) as
+    | string
+    | undefined;
   const selectedProvider = providerOption(backend);
   const [provider, setProvider] = useState<HarnessProvider | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -228,16 +352,35 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
     provider?.account?.username ??
     provider?.account?.plan;
 
+  const approvalPresets = useMemo(() => {
+    const dynamic = provider?.capabilities.approval_presets;
+    return dynamic?.length
+      ? dynamic
+      : FALLBACK_APPROVAL_PRESETS[selectedProvider.id];
+  }, [provider?.capabilities.approval_presets, selectedProvider.id]);
+
+  const selectedPreset = useMemo(
+    () =>
+      resolveApprovalPreset(approvalPresets, backendSettings, approvalLevel),
+    [approvalLevel, approvalPresets, backendSettings],
+  );
+
   const selectBackend = useCallback(
     (next: AgentBackend) => {
       const switchingProvider =
         next !== "qwenpaw" && next !== form.getFieldValue("backend");
-      form.setFieldsValue({
-        backend: next,
-        ...(next === "qwenpaw" || switchingProvider
-          ? { backend_settings: {} }
-          : {}),
-      });
+      form.setFieldValue("backend", next);
+      if (next === "qwenpaw") {
+        form.setFieldValue("backend_settings", {});
+      } else if (switchingProvider) {
+        const providerId = providerOption(next).id;
+        const preset = resolveApprovalPreset(
+          FALLBACK_APPROVAL_PRESETS[providerId],
+          undefined,
+          form.getFieldValue("approval_level") as string | undefined,
+        );
+        form.setFieldValue("backend_settings", { ...(preset?.settings ?? {}) });
+      }
     },
     [form],
   );
@@ -245,6 +388,9 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
   return (
     <section className={styles.section}>
       <Form.Item name="backend" hidden>
+        <Input />
+      </Form.Item>
+      <Form.Item name="approval_level" hidden>
         <Input />
       </Form.Item>
 
@@ -336,6 +482,47 @@ export function AgentBackendFields({ form, open }: AgentBackendFieldsProps) {
           </div>
 
           <div className={styles.providerConfig}>
+            <Form.Item name={["backend_settings", "permission_mode"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={["backend_settings", "approval_policy"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item name={["backend_settings", "sandbox"]} hidden>
+              <Input />
+            </Form.Item>
+            <Form.Item label={t("agent.backend.approvalMode")}>
+              <Select
+                aria-label={t("agent.backend.approvalMode")}
+                value={selectedPreset?.id}
+                onChange={(presetId) => {
+                  const chosen = approvalPresets.find(
+                    (item) => item.id === presetId,
+                  );
+                  if (!chosen) return;
+                  const existing =
+                    (form.getFieldValue("backend_settings") as
+                      | Record<string, unknown>
+                      | undefined) ?? {};
+                  const currentBinary =
+                    typeof existing.binary === "string" &&
+                    existing.binary.trim()
+                      ? existing.binary.trim()
+                      : undefined;
+                  form.setFieldValue("backend_settings", {
+                    ...(currentBinary ? { binary: currentBinary } : {}),
+                    ...chosen.settings,
+                  });
+                }}
+                options={approvalPresets.map((preset) => ({
+                  value: preset.id,
+                  label: t(
+                    `agent.backend.approvalPresets.${preset.id}.name`,
+                    preset.name,
+                  ),
+                }))}
+              />
+            </Form.Item>
             <Form.Item
               name={["backend_settings", "binary"]}
               label={

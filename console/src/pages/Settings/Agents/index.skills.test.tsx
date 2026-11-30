@@ -6,6 +6,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderWithProviders } from "@/test/common_setup";
 import AgentsPage from "./index";
 
+const defaultTestAgent = {
+  id: "existing-agent",
+  name: "Existing Agent",
+  description: "Existing description",
+  workspace_dir: "/workspace/existing-agent",
+  enabled: true,
+  backend: "qwenpaw",
+};
+
 const mocks = vi.hoisted(() => ({
   agent: {
     id: "existing-agent",
@@ -14,6 +23,15 @@ const mocks = vi.hoisted(() => ({
     workspace_dir: "/workspace/existing-agent",
     enabled: true,
     backend: "qwenpaw",
+  } as {
+    id: string;
+    name: string;
+    description: string;
+    workspace_dir: string;
+    enabled: boolean;
+    backend: string;
+    approval_level?: string;
+    backend_settings?: Record<string, unknown>;
   },
   getAgent: vi.fn(),
   createAgent: vi.fn(),
@@ -69,6 +87,7 @@ vi.mock("./components/AgentBackendFields", () => ({
 describe("agent skill creation workflow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.agent = { ...defaultTestAgent };
     mocks.getAgent.mockResolvedValue(mocks.agent);
     mocks.createAgent.mockResolvedValue({ id: "new-agent" });
     mocks.updateAgent.mockResolvedValue(mocks.agent);
@@ -197,6 +216,125 @@ describe("agent skill creation workflow", () => {
     await waitFor(() => {
       expect(mocks.createAgent).toHaveBeenCalledWith(
         expect.objectContaining({ backend: "codex", skill_names: [] }),
+      );
+    });
+  });
+
+  it("allows editing the default agent backend via UI", async () => {
+    const user = userEvent.setup();
+    const defaultAgent = {
+      id: "default",
+      name: "Default Agent",
+      description: "Primary agent",
+      workspace_dir: "/workspace/default",
+      enabled: true,
+      backend: "qwenpaw",
+    };
+    mocks.agent = defaultAgent;
+    mocks.getAgent.mockResolvedValue(defaultAgent);
+    mocks.updateAgent.mockResolvedValue({ ...defaultAgent, backend: "codex" });
+
+    renderWithProviders(<AgentsPage />);
+    await user.click(screen.getByRole("button", { name: "common.edit" }));
+    await screen.findByText("agent.editTitle");
+
+    await user.click(screen.getByRole("radio", { name: "External backend" }));
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+
+    await waitFor(() => {
+      expect(mocks.updateAgent).toHaveBeenCalledWith(
+        "default",
+        expect.objectContaining({
+          backend: "codex",
+          backend_settings: {},
+          mail: null,
+        }),
+      );
+    });
+  });
+
+  it("preserves backend_settings on same backend and clears on native switch", async () => {
+    const user = userEvent.setup();
+    const codexAgent = {
+      id: "default",
+      name: "Default Agent",
+      description: "Primary agent",
+      workspace_dir: "/workspace/default",
+      enabled: true,
+      backend: "codex",
+      backend_settings: { model: "gpt-5", reasoning_effort: "high" },
+    };
+    mocks.agent = codexAgent;
+    mocks.getAgent.mockResolvedValue(codexAgent);
+    mocks.updateAgent.mockResolvedValue(codexAgent);
+
+    renderWithProviders(<AgentsPage />);
+    await user.click(screen.getByRole("button", { name: "common.edit" }));
+    await screen.findByText("agent.editTitle");
+
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+    await waitFor(() => {
+      expect(mocks.updateAgent).toHaveBeenCalledWith(
+        "default",
+        expect.objectContaining({
+          backend: "codex",
+          backend_settings: { model: "gpt-5", reasoning_effort: "high" },
+        }),
+      );
+    });
+
+    mocks.updateAgent.mockClear();
+    await user.click(screen.getByRole("button", { name: "common.edit" }));
+    await screen.findByText("agent.editTitle");
+    await user.click(screen.getByRole("radio", { name: "Native backend" }));
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+
+    await waitFor(() => {
+      expect(mocks.updateAgent).toHaveBeenCalledWith(
+        "default",
+        expect.objectContaining({
+          backend: "qwenpaw",
+          backend_settings: {},
+        }),
+      );
+    });
+  });
+
+  it("auto-fills full-access settings when approval_level OFF agent switches backend", async () => {
+    const user = userEvent.setup();
+    const offDefaultAgent = {
+      id: "default",
+      name: "Default Agent",
+      description: "Primary agent",
+      workspace_dir: "/workspace/default",
+      enabled: true,
+      backend: "qwenpaw",
+      approval_level: "OFF",
+    };
+    mocks.agent = offDefaultAgent;
+    mocks.getAgent.mockResolvedValue(offDefaultAgent);
+    mocks.updateAgent.mockResolvedValue({
+      ...offDefaultAgent,
+      backend: "codex",
+    });
+
+    renderWithProviders(<AgentsPage />);
+    await user.click(screen.getByRole("button", { name: "common.edit" }));
+    await screen.findByText("agent.editTitle");
+
+    await user.click(screen.getByRole("radio", { name: "External backend" }));
+    await user.click(screen.getByRole("button", { name: "common.save" }));
+
+    await waitFor(() => {
+      expect(mocks.updateAgent).toHaveBeenCalledWith(
+        "default",
+        expect.objectContaining({
+          backend: "codex",
+          backend_settings: {
+            sandbox: "danger-full-access",
+            approval_policy: "never",
+          },
+        }),
       );
     });
   });

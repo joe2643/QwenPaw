@@ -228,3 +228,76 @@ class TestConversationDataclass:
         )
         assert conv.chat_id == "c1"
         assert conv.prompt_task is None
+        assert conv.auth_fingerprint == ""
+
+
+@pytest.mark.asyncio
+async def test_acp_service_recycles_idle_agy_session_on_auth_change(
+    monkeypatch,
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    spawned = []
+    closed = []
+
+    class _FakeConn:
+        def __init__(self, sid: str) -> None:
+            self.sid = sid
+
+        async def initialize(self, **_kwargs):
+            from acp import PROTOCOL_VERSION
+
+            return SimpleNamespace(protocol_version=PROTOCOL_VERSION)
+
+        async def new_session(self, **_kwargs):
+            return SimpleNamespace(session_id=self.sid)
+
+        async def close_session(self, *, session_id: str):
+            closed.append(session_id)
+
+    @asynccontextmanager
+    async def _fake_spawn(*_args, **_kwargs):
+        conn = _FakeConn(f"s-{len(spawned) + 1}")
+        proc = SimpleNamespace(pid=None, returncode=None)
+        spawned.append((conn, proc))
+        yield conn, proc
+        proc.returncode = 0
+
+    monkeypatch.setattr(acp_service, "spawn_agent_process", _fake_spawn)
+
+    current_fp = "agy:acct1"
+    service = acp_service.ACPService(
+        config=ACPConfig(),
+        auth_fingerprint=lambda: current_fp,
+    )
+    try:
+        conv1 = await service._get_or_create_session(
+            chat_id="chat-1",
+            agent="agy",
+            cwd="/tmp",
+            require_existing=False,
+        )
+        assert conv1.acp_session_id == "s-1"
+
+        same = await service._get_or_create_session(
+            chat_id="chat-1",
+            agent="agy",
+            cwd="/tmp",
+            require_existing=True,
+        )
+        assert same is conv1
+
+        current_fp = "agy:acct2"
+        conv2 = await service._get_or_create_session(
+            chat_id="chat-1",
+            agent="agy",
+            cwd="/tmp",
+            require_existing=True,
+        )
+        assert conv2 is not conv1
+        assert conv2.acp_session_id == "s-2"
+        assert closed == ["s-1"]
+        assert spawned[0][1].returncode == 0
+    finally:
+        await service.close_all_sessions()

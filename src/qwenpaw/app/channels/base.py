@@ -44,6 +44,7 @@ from .schema import ChannelType
 from .access_control import get_access_control_store
 from ...config.utils import load_config
 from ...utils.logging import sanitize_log_value
+from ..task_wake import wake_target_for_request
 
 # Optional callback to enqueue payload (set by manager)
 EnqueueCallback = Optional[Callable[[Any], None]]
@@ -862,6 +863,11 @@ class BaseChannel(ABC):
                 owner=self._workspace,
                 channel_id=self.channel,
                 on_finished=(self._workspace.chat_manager.mark_chat_finished),
+                # Woken again if the system has to stop this turn.
+                resume_target=wake_target_for_request(
+                    getattr(self._workspace, "agent_id", ""),
+                    request,
+                ),
             )
 
             if is_new:

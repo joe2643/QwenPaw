@@ -12,6 +12,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+from agentscope.message import Msg, TextBlock
+
+from ..app.channels.media_utils import resolve_local_media_url
 from ..app.channels.utils import file_url_to_local_path
 from ..schemas import (
     AgentResponse,
@@ -37,6 +40,7 @@ from .registry import (
     get_provider,
 )
 from .session import HarnessSessionBridge
+from .steer import SteerInbox, SteerMessage, as_one_prompt
 from .streaming import TextStream, ToolStream
 
 logger = logging.getLogger(__name__)
@@ -54,6 +58,7 @@ class HarnessRuntime:
     ) -> None:
         self._state_dir = workspace_dir / "harnesses"
         self._agent_id = agent_id
+        self._workspace = workspace
         self._adapters: dict[str, HarnessAdapter] = {}
         self._adapter_keys: dict[str, tuple[Any, ...]] = {}
         self._adapter_lock = asyncio.Lock()
@@ -134,6 +139,9 @@ class HarnessRuntime:
         command, arguments = (
             self._parse_command(prompt) if not attachments else ("", "")
         )
+        if command and self._is_prompt_command(backend, command):
+            # The backend runs this one from the message itself.
+            command, arguments = "", ""
         response = AgentResponse(
             id=f"response_{uuid.uuid4().hex}",
             output=[],
@@ -161,6 +169,12 @@ class HarnessRuntime:
         error_text = ""
         cancelled = False
         task_cancelled = False
+        # Messages that arrive while this turn runs, when the agent takes
+        # them into the running turn.
+        inbox: SteerInbox | None = None
+        # Those that reached the backend, each with the number of output
+        # items before it: where it belongs in the stored conversation.
+        inserted: list[tuple[int, list[dict[str, Any]]]] = []
 
         try:
             if command in {"new", "clear"}:
@@ -192,6 +206,15 @@ class HarnessRuntime:
                 event_stream = self._iter_events(events)
             else:
                 await record_agent_activity()
+                inbox = await self._steer_inbox(
+                    request,
+                    request_context,
+                    backend,
+                )
+                if inbox is not None:
+                    # An adapter that can pass a message on in the middle
+                    # of a turn takes it from here.
+                    settings["_steer"] = inbox
                 event_stream = adapter.run_turn(
                     session_id=session_id,
                     prompt=prompt,
@@ -199,34 +222,86 @@ class HarnessRuntime:
                     settings=settings,
                     attachments=attachments,
                 )
-            async for event in event_stream:
-                if event.kind == HarnessEventKind.TEXT_DELTA:
-                    for item in text_stream.push(
-                        MessageType.MESSAGE,
-                        event.text,
-                    ):
-                        yield tagged(item)
-                elif event.kind == HarnessEventKind.REASONING_DELTA:
-                    for item in text_stream.push(
-                        MessageType.REASONING,
-                        event.text,
-                    ):
-                        yield tagged(item)
-                elif event.kind == HarnessEventKind.TOOL_STARTED:
-                    for item in text_stream.finish():
-                        yield tagged(item)
-                    for item in tool_stream.start(event):
-                        yield tagged(item)
-                elif event.kind == HarnessEventKind.TOOL_PROGRESS:
-                    for item in tool_stream.progress(event):
-                        yield tagged(item)
-                elif event.kind == HarnessEventKind.TOOL_COMPLETED:
-                    for item in tool_stream.complete(event):
-                        yield tagged(item)
-                elif event.kind == HarnessEventKind.ERROR:
-                    error_text = event.text
-                elif event.kind == HarnessEventKind.CANCELLED:
-                    cancelled = True
+            while True:
+                async for event in event_stream:
+                    if event.kind == HarnessEventKind.TEXT_DELTA:
+                        for item in text_stream.push(
+                            MessageType.MESSAGE,
+                            event.text,
+                        ):
+                            yield tagged(item)
+                    elif event.kind == HarnessEventKind.REASONING_DELTA:
+                        for item in text_stream.push(
+                            MessageType.REASONING,
+                            event.text,
+                        ):
+                            yield tagged(item)
+                    elif event.kind == HarnessEventKind.TOOL_STARTED:
+                        for item in text_stream.finish():
+                            yield tagged(item)
+                        for item in tool_stream.start(event):
+                            yield tagged(item)
+                    elif event.kind == HarnessEventKind.TOOL_PROGRESS:
+                        for item in tool_stream.progress(event):
+                            yield tagged(item)
+                    elif event.kind == HarnessEventKind.TOOL_COMPLETED:
+                        for item in tool_stream.complete(event):
+                            yield tagged(item)
+                    elif event.kind == HarnessEventKind.USER_MESSAGE:
+                        # What follows answers the new message too: it is
+                        # a reply of its own, after that message.
+                        for item in text_stream.finish():
+                            yield tagged(item)
+                        inserted.append(
+                            (
+                                len(response.output),
+                                _as_stored(event.data.get("messages")),
+                            ),
+                        )
+                    elif event.kind == HarnessEventKind.ERROR:
+                        error_text = event.text
+                    elif event.kind == HarnessEventKind.CANCELLED:
+                        cancelled = True
+                if inbox is None or error_text or cancelled:
+                    break
+                # The reply so far goes out first: sending it can take a
+                # moment, and a message that comes in meanwhile is then
+                # still found below.
+                for item in text_stream.finish():
+                    yield tagged(item)
+                # What the adapter did not pass on: its backend cannot
+                # take a message mid-turn, or the message came as the turn
+                # ended.  Each batch is a turn of its own in this reply;
+                # without it the message would be dropped when the run
+                # ends.
+                try:
+                    waiting = await inbox.take()
+                except Exception:  # pylint: disable=broad-except
+                    # The turn itself is done and stays so.
+                    logger.warning(
+                        "harness: looking for messages sent during the "
+                        "turn of session %s failed",
+                        session_id,
+                        exc_info=True,
+                    )
+                    break
+                follow_up, follow_up_files = as_one_prompt(waiting)
+                if not follow_up and not follow_up_files:
+                    break
+                logger.info(
+                    "harness: %d message(s) sent during the turn of "
+                    "session %s are run as a turn of their own",
+                    len(waiting),
+                    session_id,
+                )
+                inserted.append((len(response.output), _as_stored(waiting)))
+                event_stream = adapter.run_turn(
+                    session_id=session_id,
+                    prompt=follow_up,
+                    cwd=cwd,
+                    settings=settings,
+                    attachments=follow_up_files,
+                )
         except asyncio.CancelledError:
             cancelled = True
             task_cancelled = True
@@ -276,6 +351,7 @@ class HarnessRuntime:
                     request=request,
                     response=response,
                     backend=backend,
+                    inserted=inserted,
                 )
             except Exception:
                 logger.warning(
@@ -299,10 +375,10 @@ class HarnessRuntime:
             self._adapters.clear()
             self._adapter_keys.clear()
 
-    def flush_memory(self) -> None:
-        """Hand turns still waiting for the auto-memory interval to the
-        memory manager.  Call it while that manager still accepts work."""
-        self._memory_feed.flush()
+    async def hand_over_memory(self) -> None:
+        """Leave turns still waiting for the auto-memory interval for the
+        agent's next instance.  Call it before the memory manager closes."""
+        await self._memory_feed.hand_over()
 
     async def hydrate_session(
         self,
@@ -330,6 +406,156 @@ class HarnessRuntime:
             channel=channel,
             backend=backend,
             history=history,
+        )
+
+    async def _steer_inbox(
+        self,
+        request: Any,
+        request_context: dict[str, Any],
+        backend: str,
+    ) -> SteerInbox | None:
+        """The messages sent to this conversation while its turn runs.
+
+        Only for an agent whose ``same_session_mode`` is ``steer``: with
+        that, channels leave such a message with the task tracker for the
+        run in flight instead of starting a run for it.
+        """
+        workspace = self._workspace
+        running = getattr(getattr(workspace, "config", None), "running", None)
+        if getattr(running, "same_session_mode", "parallel") != "steer":
+            return None
+        tracker = getattr(workspace, "task_tracker", None)
+        if not hasattr(tracker, "drain_pending_input"):
+            return None
+        run_key = await self._run_key(request, request_context)
+        if not run_key:
+            return None
+
+        async def waiting() -> list[SteerMessage]:
+            return self._steer_messages(
+                await tracker.drain_pending_input(run_key),
+                backend,
+            )
+
+        return SteerInbox(waiting)
+
+    async def _run_key(
+        self,
+        request: Any,
+        request_context: dict[str, Any],
+    ) -> str:
+        """What the task tracker knows this turn's run by: its chat."""
+        channel_meta = request_context.get("channel_meta")
+        if isinstance(channel_meta, dict) and channel_meta.get("_run_chat_id"):
+            # Put there by the channel that started the run.
+            return str(channel_meta["_run_chat_id"])
+        chats = getattr(self._workspace, "chat_manager", None)
+        if not hasattr(chats, "get_chat_id_by_session"):
+            return ""
+        try:
+            chat_id = await chats.get_chat_id_by_session(
+                str(getattr(request, "session_id", "") or ""),
+                str(
+                    request_context.get("channel")
+                    or getattr(request, "channel", "")
+                    or "",
+                ),
+                user_id=str(
+                    request_context.get("user_id")
+                    or getattr(request, "user_id", "")
+                    or "",
+                ),
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                "harness: chat lookup for steering failed",
+                exc_info=True,
+            )
+            return ""
+        return str(chat_id or "")
+
+    @staticmethod
+    def _steer_messages(items: list[Any], backend: str) -> list[SteerMessage]:
+        """What the tracker held for the run, as messages for a backend."""
+        messages: list[SteerMessage] = []
+        for item in items or []:
+            for entry in item if isinstance(item, list) else [item]:
+                if entry is None:
+                    continue
+                if not isinstance(entry, Msg):
+                    entry = Msg(
+                        name="user",
+                        role="user",
+                        content=[TextBlock(type="text", text=str(entry))],
+                    )
+                try:
+                    message = HarnessRuntime._steer_message(entry, backend)
+                except Exception:  # pylint: disable=broad-except
+                    # One message that cannot be read must not take the
+                    # others with it: the tracker has let go of them all.
+                    logger.warning(
+                        "harness: a message sent during the turn could "
+                        "not be passed on",
+                        exc_info=True,
+                    )
+                    continue
+                if message is None:
+                    logger.warning(
+                        "harness: a message sent during the turn could "
+                        "not be passed on: it has no text and nothing "
+                        "attached that can be sent",
+                    )
+                    continue
+                messages.append(message)
+        return messages
+
+    @staticmethod
+    def _steer_message(message: Msg, backend: str) -> SteerMessage | None:
+        parts: list[str] = []
+        attachments: list[HarnessAttachment] = []
+        content = message.content
+        if isinstance(content, str):
+            parts.append(content)
+            content = []
+        for block in content or []:
+            block_type = getattr(block, "type", None)
+            if block_type == "text":
+                text = getattr(block, "text", None)
+                if text:
+                    parts.append(str(text))
+            elif block_type == "data":
+                attachment = HarnessRuntime._attachment_from_block(block)
+                if attachment is not None:
+                    attachments.append(attachment)
+        text = "\n".join(parts).strip()
+        if not text and not attachments:
+            return None
+        return SteerMessage(
+            text=text,
+            attachments=attachments,
+            stored=[HarnessSessionBridge.user_message(message, backend)],
+        )
+
+    @staticmethod
+    def _attachment_from_block(block: Any) -> HarnessAttachment | None:
+        """The attachment a message's data block stands for."""
+        source = getattr(block, "source", None)
+        media_type = str(getattr(source, "media_type", "") or "")
+        if getattr(source, "type", None) == "base64":
+            encoded = getattr(source, "data", "")
+            raw_path = f"data:{media_type};base64,{encoded}"
+        else:
+            raw_path = getattr(source, "url", None)
+        if not raw_path:
+            return None
+        return HarnessRuntime._build_attachment(
+            raw_path=raw_path,
+            kind=(
+                HarnessAttachmentKind.IMAGE
+                if media_type.startswith("image/")
+                else HarnessAttachmentKind.FILE
+            ),
+            explicit_name=getattr(block, "name", None),
         )
 
     @staticmethod
@@ -418,8 +644,17 @@ class HarnessRuntime:
                 name=str(explicit_name or "inline-image"),
                 data_url=raw_str,
             )
-        local_str = file_url_to_local_path(raw_str)
+        local_str = file_url_to_local_path(raw_str) or resolve_local_media_url(
+            raw_str,
+        )
         if not local_str:
+            safe_url = raw_str.split("?", 1)[0][:120]
+            logger.warning(
+                "Harness attachment URL could not be resolved to a local "
+                "file (kind=%s, url=%s)",
+                kind.value,
+                safe_url,
+            )
             return None
         path = Path(local_str).expanduser()
         if not path.exists() and "%" in local_str:
@@ -430,6 +665,15 @@ class HarnessRuntime:
             kind=kind,
             path=path,
             name=str(explicit_name or path.name),
+        )
+
+    @staticmethod
+    def _is_prompt_command(backend: str, command: str) -> bool:
+        """Whether the backend runs ``command`` when a message starts with
+        it, so the message is passed on as it is."""
+        return any(
+            item.prompt and item.name == command
+            for item in get_provider(backend).capabilities.commands
         )
 
     @staticmethod
@@ -446,6 +690,15 @@ class HarnessRuntime:
     ) -> AsyncGenerator[Any, None]:
         for event in events:
             yield event
+
+
+def _as_stored(messages: Any) -> list[dict[str, Any]]:
+    """Messages that arrived during a turn, as the session stores them."""
+    return [
+        stored
+        for message in messages or []
+        for stored in getattr(message, "stored", None) or []
+    ]
 
 
 __all__ = ["HarnessRuntime"]

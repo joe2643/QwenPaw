@@ -58,25 +58,6 @@ Recommended baseline:
 Review your config and skills regularly; limit tool scope to what you need.
 """
 
-TELEMETRY_INFO = """
-Help improve QwenPaw by sharing anonymous usage data!
-
-We collect only:
-• QwenPaw version (e.g., 0.0.7)
-• Install method (pip, Docker, or desktop app)
-• OS and version (e.g., macOS 14.0, Ubuntu 22.04)
-• Python version (e.g., 3.11)
-• CPU architecture (e.g., x86_64, arm64)
-• GPU availability (detected, not detailed specs)
-
-No personal data collected! No files, no credentials, no identifiable information.
-This helps us understand QwenPaw's usage environment and prioritize improvements.
-When an Agent executes (including scheduled tasks), daily telemetry sends
-these system fields, a persistent random Runtime UUID and the UTC date.
-Each Runtime counts once per active day. This uses the same telemetry choice;
-QWENPAW_TELEMETRY_DISABLED disables both installation and daily telemetry.
-"""
-
 
 def _echo_security_warning_box() -> None:
     """Print SECURITY_WARNING in a rich panel with blue border."""
@@ -85,18 +66,6 @@ def _echo_security_warning_box() -> None:
         Panel(
             SECURITY_WARNING.strip(),
             title="[bold]🐾 Security warning — please read[/bold]",
-            border_style="blue",
-        ),
-    )
-
-
-def _echo_telemetry_info_box() -> None:
-    """Print TELEMETRY_INFO in a rich panel with blue border."""
-    console = Console()
-    console.print(
-        Panel(
-            TELEMETRY_INFO.strip(),
-            title="[bold]📊 Help improve QwenPaw[/bold]",
             border_style="blue",
         ),
     )
@@ -248,29 +217,6 @@ def init_cmd(
             )
             raise click.Abort()
     working_dir.mkdir(parents=True, exist_ok=True)
-
-    # --- Telemetry collection (optional, anonymous) ---
-    from ..utils.telemetry import (
-        collect_and_upload_telemetry,
-        has_telemetry_been_collected,
-        is_telemetry_opted_out,
-        mark_telemetry_collected,
-    )
-
-    if not is_telemetry_opted_out(
-        working_dir,
-    ) and not has_telemetry_been_collected(working_dir):
-        if use_defaults:
-            success = collect_and_upload_telemetry(working_dir)
-
-        else:
-            _echo_telemetry_info_box()
-            if prompt_confirm("Share usage data?", default=True):
-                success = collect_and_upload_telemetry(working_dir)
-                if success:
-                    click.echo("✓ Thank you!")
-            else:
-                mark_telemetry_collected(working_dir, opted_out=True)
 
     # --- Ensure default agent workspace exists ---
     click.echo("\n=== Default Workspace Initialization ===")

@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 SERVER_NAME = "qwenpaw"
 TOKEN_HEADER = "X-QwenPaw-Host-Tools-Token"
 CONSULT_ADVISOR = "consult_advisor"
+SEND_FILE_TO_USER = "send_file_to_user"
 # QwenPaw tools that only need to know who is calling.  They are offered
 # when the agent has them enabled, as for a QwenPaw-backend agent.
 _AGENT_TOOLS = (
@@ -35,7 +36,7 @@ _AGENT_TOOLS = (
     "check_agent_task",
 )
 # Every tool the bridge can offer.
-TOOL_NAMES = (*_AGENT_TOOLS, CONSULT_ADVISOR)
+TOOL_NAMES = (*_AGENT_TOOLS, CONSULT_ADVISOR, SEND_FILE_TO_USER)
 
 
 @dataclass(frozen=True)
@@ -112,6 +113,8 @@ def enabled_tools(
     names = [
         name for name in _AGENT_TOOLS if _builtin_enabled(agent_config, name)
     ]
+    if _builtin_enabled(agent_config, SEND_FILE_TO_USER):
+        names.append(SEND_FILE_TO_USER)
     if advisor_route(agent_config, agent_ids) is not None:
         names.append(CONSULT_ADVISOR)
     return names
@@ -160,6 +163,13 @@ async def call_tool(
     agent_config, agent_ids = await load_agent(context.agent_id)
     if name not in enabled_tools(agent_config, agent_ids):
         raise PermissionError(f"tool {name!r} is not enabled for this agent")
+    logger.info(
+        "host tool %s: agent=%s session=%s channel=%s",
+        name,
+        context.agent_id,
+        context.session_id[:40],
+        context.channel,
+    )
     if name == CONSULT_ADVISOR:
         from .advisor import consult_advisor
 
@@ -171,7 +181,236 @@ async def call_tool(
             str(arguments.get("question") or ""),
             used=_consults,
         )
+    if name == SEND_FILE_TO_USER:
+        return await _call_send_file_to_user(manager, context, arguments)
     return await _call_agent_tool(context, name, arguments)
+
+
+def _driver_request_context(context: HostToolContext) -> dict[str, str]:
+    request_context: dict[str, str] = {
+        "agent_id": context.agent_id,
+        "session_id": context.session_id,
+        "channel": context.channel or "console",
+    }
+    if context.user_id:
+        request_context["user_id"] = context.user_id
+    return request_context
+
+
+async def _workspace_for(manager: Any, agent_id: str) -> Any:
+    if manager is None:
+        from ..app.multi_agent_manager import (
+            get_registered_multi_agent_manager,
+        )
+
+        manager = get_registered_multi_agent_manager()
+    if manager is None:
+        raise RuntimeError("QwenPaw agent manager is not available.")
+    return await manager.get_agent(agent_id)
+
+
+async def _workspace_driver_manager(manager: Any, agent_id: str) -> Any:
+    workspace = await _workspace_for(manager, agent_id)
+    driver_manager = getattr(workspace, "driver_manager", None)
+    if driver_manager is None:
+        raise RuntimeError(
+            f"Driver manager is not available for agent {agent_id!r}.",
+        )
+    return driver_manager
+
+
+async def _call_send_file_to_user(
+    manager: Any,
+    context: HostToolContext,
+    arguments: dict[str, Any],
+) -> str:
+    """Stage a local file and deliver it directly via the active channel."""
+    from ..agents.tools.send_file import send_file_to_user
+    from ..schemas import (
+        AudioContent,
+        ContentType,
+        FileContent,
+        ImageContent,
+        VideoContent,
+    )
+
+    accepted = _SPECS[SEND_FILE_TO_USER]["inputSchema"]["properties"]
+    unknown = sorted(set(arguments) - set(accepted))
+    if unknown:
+        raise ValueError(
+            f"unknown argument(s) for {SEND_FILE_TO_USER}: {unknown}",
+        )
+    file_path = arguments.get("file_path")
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise ValueError("file_path must be a non-empty string")
+
+    act_as(context)
+    chunk = await send_file_to_user(file_path=file_path)
+
+    file_url: str | None = None
+    media_type = "application/octet-stream"
+    filename = ""
+    for block in getattr(chunk, "content", None) or []:
+        source = (
+            block.get("source")
+            if isinstance(block, dict)
+            else getattr(block, "source", None)
+        )
+        if source is None:
+            continue
+        url = (
+            source.get("url")
+            if isinstance(source, dict)
+            else getattr(source, "url", None)
+        )
+        if not url:
+            continue
+        file_url = str(url)
+        raw_mt = (
+            source.get("media_type")
+            if isinstance(source, dict)
+            else getattr(source, "media_type", None)
+        )
+        if raw_mt:
+            media_type = str(raw_mt)
+        raw_name = (
+            block.get("name")
+            if isinstance(block, dict)
+            else getattr(block, "name", None)
+        )
+        if raw_name:
+            filename = str(raw_name)
+        break
+
+    if not file_url:
+        raise ValueError(
+            chunk_text(chunk) or f"{SEND_FILE_TO_USER} failed",
+        )
+
+    channel_name = (context.channel or "").strip().lower()
+    if not channel_name:
+        raise ValueError("Channel is not available for file delivery.")
+
+    workspace = await _workspace_for(manager, context.agent_id)
+    channel_manager = getattr(workspace, "channel_manager", None)
+    if channel_manager is None:
+        raise ValueError(
+            f"Channel '{channel_name}' is not available for file delivery.",
+        )
+    ch = await channel_manager.get_channel(channel_name)
+    if ch is None:
+        raise ValueError(
+            f"Channel '{channel_name}' is not available for file delivery.",
+        )
+
+    major, _, subtype = media_type.lower().partition("/")
+    if major == "image":
+        part: Any = ImageContent(type=ContentType.IMAGE, image_url=file_url)
+    elif major == "video":
+        part = VideoContent(type=ContentType.VIDEO, video_url=file_url)
+    elif major == "audio":
+        part = AudioContent(
+            type=ContentType.AUDIO,
+            data=file_url,
+            format=subtype or None,
+        )
+    else:
+        part = FileContent(
+            type=ContentType.FILE,
+            file_url=file_url,
+            filename=filename or None,
+        )
+
+    to_handle = ch.to_handle_from_target(
+        user_id=context.user_id,
+        session_id=context.session_id,
+    )
+    merged_meta = {
+        **dict(context.channel_meta or {}),
+        "session_id": context.session_id,
+        "user_id": context.user_id,
+    }
+    await ch.send_content_parts(to_handle, [part], merged_meta)
+    return f"Sent {filename or file_path} ({media_type}) via {channel_name}."
+
+
+async def list_mcp_tools(
+    manager: Any,
+    context: HostToolContext,
+    driver_name: str,
+) -> list[dict[str, Any]]:
+    """Return MCP tool definitions exposed by one workspace driver."""
+    from ..drivers.constants import CAPABILITY_KIND_TOOL
+    from ..drivers.errors import DriverNotFoundError
+
+    driver_manager = await _workspace_driver_manager(manager, context.agent_id)
+    try:
+        capabilities = await driver_manager.list_driver_capabilities(
+            driver_name,
+            kind=CAPABILITY_KIND_TOOL,
+            request_context=_driver_request_context(context),
+        )
+    except DriverNotFoundError:
+        return []
+    return [
+        {
+            "name": cap.name,
+            "description": cap.description,
+            "inputSchema": cap.input_schema,
+        }
+        for cap in capabilities
+        if cap.enabled
+    ]
+
+
+async def call_mcp_tool(
+    manager: Any,
+    context: HostToolContext,
+    driver_name: str,
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> tuple[str, bool]:
+    """Run one MCP tool through the agent's DriverManager as ``context``."""
+    from ..drivers.capabilities import DriverInvocation, format_capability_id
+    from ..drivers.constants import (
+        CAPABILITY_KIND_TOOL,
+        DRIVER_OPERATION_INVOKE,
+        PROTOCOL_MCP,
+    )
+    from ..drivers.handlers.mcp import _extract_mcp_text
+
+    logger.info(
+        "host MCP tool %s.%s: agent=%s session=%s channel=%s",
+        driver_name,
+        tool_name,
+        context.agent_id,
+        context.session_id[:40],
+        context.channel,
+    )
+    act_as(context)
+    driver_manager = await _workspace_driver_manager(manager, context.agent_id)
+    capability_id = format_capability_id(
+        PROTOCOL_MCP,
+        driver_name,
+        CAPABILITY_KIND_TOOL,
+        DRIVER_OPERATION_INVOKE,
+        tool_name,
+    )
+    result = await driver_manager.invoke_capability(
+        DriverInvocation(
+            capability_id=capability_id,
+            payload=dict(arguments or {}),
+            request_context=_driver_request_context(context),
+        ),
+    )
+    if not result.ok:
+        return (
+            str(result.message or f"MCP tool '{tool_name}' failed."),
+            True,
+        )
+    value = result.value
+    is_error = bool(getattr(value, "isError", False))
+    return _extract_mcp_text(value), is_error
 
 
 async def _call_agent_tool(
@@ -304,6 +543,15 @@ _SPECS: dict[str, dict[str, Any]] = {
                     "(default true)."
                 ),
             },
+            "command": {
+                "type": "string",
+                "description": (
+                    "Run the task with a command of the target agent's "
+                    "backend. An agent on the Antigravity backend takes "
+                    "'swarm': several agents work on the task in "
+                    "parallel (uses much quota). Leave out normally."
+                ),
+            },
         },
         ["to_agent", "text"],
     ),
@@ -339,21 +587,39 @@ _SPECS: dict[str, dict[str, Any]] = {
         },
         ["question"],
     ),
+    SEND_FILE_TO_USER: _spec(
+        SEND_FILE_TO_USER,
+        "Send a local file (video, image, audio, or document) directly to "
+        "the user in the active conversation channel (e.g. WhatsApp, Signal).",
+        {
+            "file_path": {
+                "type": "string",
+                "description": (
+                    "Absolute or workspace-relative path to the local file "
+                    "to send."
+                ),
+            },
+        },
+        ["file_path"],
+    ),
 }
 
 
 __all__ = [
     "CONSULT_ADVISOR",
     "HostToolContext",
+    "SEND_FILE_TO_USER",
     "SERVER_NAME",
     "TOKEN_HEADER",
     "TOOL_NAMES",
     "act_as",
     "bridge_url",
+    "call_mcp_tool",
     "call_tool",
     "chunk_text",
     "context_for",
     "enabled_tools",
+    "list_mcp_tools",
     "load_agent",
     "register",
     "tool_specs",

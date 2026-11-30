@@ -126,6 +126,23 @@ def _iter_signal_cli_pids(
     return hits
 
 
+_SAFE_PACK_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_STICKER_CACHE_EXTS = ("webp", "png", "gif", "jpg")
+
+
+def _detect_sticker_ext(data: bytes) -> str:
+    """Detect image file extension from magic bytes, defaulting to ``webp``."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    return "webp"
+
+
 def _sticker_pack_uri(pack_id: str, pack_key: str) -> str:
     """Canonical sticker-pack install URI signal-cli's ``addStickerPack``
     expects.  Same fragment layout Signal Desktop ships in ``signal.art``
@@ -158,6 +175,8 @@ class SignalSubprocessClient:
         self._reader_task: Optional[asyncio.Task] = None
         self._stderr_task: Optional[asyncio.Task] = None
         self._supervisor_task: Optional[asyncio.Task] = None
+        self._notify_queue: Optional[asyncio.Queue[Dict[str, Any]]] = None
+        self._notify_task: Optional[asyncio.Task] = None
         self._pending: Dict[int, asyncio.Future] = {}
         self._next_id = 1
         self._on_notify: Optional[NotifyCallback] = None
@@ -224,6 +243,14 @@ class SignalSubprocessClient:
                 pass
             self._supervisor_task = None
         await self._terminate_proc()
+        if self._notify_task:
+            self._notify_task.cancel()
+            try:
+                await self._notify_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._notify_task = None
+        self._notify_queue = None
         self._connected.clear()
         # Fail any remaining pending futures
         self._fail_pending(
@@ -359,13 +386,70 @@ class SignalSubprocessClient:
             # Typing is best-effort
             pass
 
+    def _signal_cli_data_dir(self) -> Path:
+        """Return signal-cli's active config/data directory."""
+        if self._data_dir is not None:
+            return self._data_dir
+        return Path.home() / ".local" / "share" / "signal-cli"
+
+    def _copy_local_sticker(
+        self,
+        pack_id: str,
+        sticker_id: int,
+        dest_dir: Path,
+    ) -> Optional[Path]:
+        """Fast path: copy a sticker already cached by signal-cli under
+        ``<data_dir>/stickers/<pack_id>/<sticker_id>`` into ``dest_dir``.
+
+        signal-cli auto-downloads inbound sticker packs to its local store
+        before emitting the ``receive`` notification.  Copying into
+        ``dest_dir`` keeps media-server signing working while avoiding a
+        redundant base64 ``getSticker`` JSON-RPC round-trip.
+        """
+        if sticker_id < 0 or not _SAFE_PACK_ID_RE.fullmatch(pack_id):
+            return None
+        stickers_dir = self._signal_cli_data_dir() / "stickers"
+        candidate = stickers_dir / pack_id / str(sticker_id)
+        try:
+            if not candidate.is_file():
+                return None
+            if not candidate.resolve().is_relative_to(stickers_dir.resolve()):
+                return None
+            raw = candidate.read_bytes()
+        except OSError as e:
+            logger.warning(
+                "signal: failed reading local sticker %s:%s: %r",
+                pack_id[:12],
+                sticker_id,
+                e,
+            )
+            return None
+        if not raw:
+            return None
+        ext = _detect_sticker_ext(raw)
+        dest = dest_dir / f"signal_sticker_{pack_id[:8]}_{sticker_id}.{ext}"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            if not dest.is_file() or dest.stat().st_size != len(raw):
+                dest.write_bytes(raw)
+            return dest
+        except OSError as e:
+            logger.warning(
+                "signal: failed copying local sticker %s:%s into %s: %r",
+                pack_id[:12],
+                sticker_id,
+                dest_dir,
+                e,
+            )
+            return None
+
     async def download_attachment(
         self,
         attachment_id: str,
         dest_dir: Path,
     ) -> Optional[Path]:
         """Download an attachment. signal-cli >=0.13 autosaves to
-        ~/.local/share/signal-cli/attachments/<id>; we try that first, then
+        <data_dir>/attachments/<id>; we try that first, then
         fall back to the getAttachment RPC (which returns base64 data).
 
         The returned path is **always** placed under ``dest_dir`` —
@@ -379,9 +463,7 @@ class SignalSubprocessClient:
         """
         # Fast path: file already saved by signal-cli — copy into
         # dest_dir so media-server signing + resolve_media_url work.
-        default_dir = (
-            Path.home() / ".local" / "share" / "signal-cli" / "attachments"
-        )
+        default_dir = self._signal_cli_data_dir() / "attachments"
         candidate = default_dir / attachment_id
         if candidate.is_file():
             try:
@@ -641,15 +723,34 @@ class SignalSubprocessClient:
         re-download (useful only when a previous cache write was
         truncated for some reason).
         """
-        dest = dest_dir / f"signal_sticker_{pack_id[:8]}_{sticker_id}.webp"
-        if not refresh and dest.is_file() and dest.stat().st_size > 0:
-            logger.debug(
-                "signal: sticker cache hit %s:%s → %s",
-                pack_id[:12],
+        if not refresh:
+            for ext in _STICKER_CACHE_EXTS:
+                cached = (
+                    dest_dir
+                    / f"signal_sticker_{pack_id[:8]}_{sticker_id}.{ext}"
+                )
+                if cached.is_file() and cached.stat().st_size > 0:
+                    logger.debug(
+                        "signal: sticker cache hit %s:%s → %s",
+                        pack_id[:12],
+                        sticker_id,
+                        cached,
+                    )
+                    return cached
+
+            local_dest = self._copy_local_sticker(
+                pack_id,
                 sticker_id,
-                dest,
+                dest_dir,
             )
-            return dest
+            if local_dest is not None:
+                logger.debug(
+                    "signal: sticker local cache hit %s:%s → %s",
+                    pack_id[:12],
+                    sticker_id,
+                    local_dest,
+                )
+                return local_dest
 
         params = {"packId": pack_id, "stickerId": sticker_id}
 
@@ -668,9 +769,16 @@ class SignalSubprocessClient:
                     )
                     result = await _rpc()
                 except Exception as retry_exc:
+                    local_dest = self._copy_local_sticker(
+                        pack_id,
+                        sticker_id,
+                        dest_dir,
+                    )
+                    if local_dest is not None:
+                        return local_dest
                     logger.warning(
                         "signal: getSticker %s:%s failed even after "
-                        "addStickerPack: %s",
+                        "addStickerPack: %r",
                         pack_id[:12],
                         sticker_id,
                         retry_exc,
@@ -678,7 +786,7 @@ class SignalSubprocessClient:
                     return None
             else:
                 logger.warning(
-                    "signal: getSticker %s:%s failed: %s",
+                    "signal: getSticker %s:%s failed: %r",
                     pack_id[:12],
                     sticker_id,
                     e,
@@ -703,15 +811,25 @@ class SignalSubprocessClient:
         try:
             raw = base64.b64decode(payload)
         except Exception as e:
-            logger.error("signal: sticker base64 decode failed: %s", e)
+            logger.error("signal: sticker base64 decode failed: %r", e)
             return None
 
+        ext = _detect_sticker_ext(raw)
+        dest = dest_dir / f"signal_sticker_{pack_id[:8]}_{sticker_id}.{ext}"
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(raw)
+            if refresh:
+                for old_ext in _STICKER_CACHE_EXTS:
+                    if old_ext != ext:
+                        stale = (
+                            dest_dir
+                            / f"signal_sticker_{pack_id[:8]}_{sticker_id}.{old_ext}"
+                        )
+                        stale.unlink(missing_ok=True)
             return dest
         except OSError as e:
-            logger.error("signal: sticker write failed: %s", e)
+            logger.error("signal: sticker write failed: %r", e)
             return None
 
     async def whoami(self) -> Optional[Dict[str, Any]]:
@@ -1038,7 +1156,8 @@ class SignalSubprocessClient:
         except Exception as e:
             logger.exception("signal: failed to spawn: %s", e)
             return False
-        # Start reader / stderr tasks
+        # Start reader / stderr / notify tasks
+        self._ensure_notify_worker()
         self._reader_task = asyncio.create_task(
             self._read_stdout(),
             name="signal_reader",
@@ -1154,6 +1273,40 @@ class SignalSubprocessClient:
         except Exception:
             logger.exception("signal: stderr task crashed")
 
+    def _ensure_notify_worker(self) -> asyncio.Queue[Dict[str, Any]]:
+        """Lazily start the FIFO worker that runs ``_on_notify`` off the
+        stdout reader task so inbound handlers can safely issue JSON-RPC
+        calls (``getSticker``, ``addStickerPack``, ``getAttachment``)
+        without deadlocking ``_read_stdout``.
+        """
+        if self._notify_queue is None:
+            self._notify_queue = asyncio.Queue()
+        if self._notify_task is None or self._notify_task.done():
+            self._notify_task = asyncio.create_task(
+                self._run_notify_loop(),
+                name="signal_notify",
+            )
+        return self._notify_queue
+
+    async def _run_notify_loop(self) -> None:
+        queue = self._notify_queue
+        if queue is None:
+            return
+        try:
+            while True:
+                params = await queue.get()
+                try:
+                    if self._on_notify:
+                        await self._on_notify(params)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("signal: on_notify handler failed")
+                finally:
+                    queue.task_done()
+        except asyncio.CancelledError:
+            return
+
     async def _dispatch(self, msg: Dict[str, Any]) -> None:
         # Response to a pending call
         if "id" in msg and (
@@ -1178,15 +1331,13 @@ class SignalSubprocessClient:
                 else:
                     fut.set_result(msg.get("result"))
             return
-        # Inbound notification
+        # Inbound notification — hand off to the FIFO notify worker instead
+        # of awaiting inline on ``_read_stdout`` (see _ensure_notify_worker).
         method = msg.get("method")
         if method == "receive":
             params = msg.get("params") or {}
             if self._on_notify:
-                try:
-                    await self._on_notify(params)
-                except Exception:
-                    logger.exception("signal: on_notify handler failed")
+                self._ensure_notify_worker().put_nowait(params)
             return
         # Anything else — just log
         logger.debug("signal: ignored stdout frame: %s", json.dumps(msg)[:200])

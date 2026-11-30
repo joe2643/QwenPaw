@@ -571,7 +571,6 @@ class AgentBuilder:
             ),
             effective_skills=effective_skills,
             governor=governor,
-            model_config=self.build_fallback_model_config(agent_config),
         )
 
         if agent_config.coding_mode.enabled:
@@ -669,60 +668,6 @@ class AgentBuilder:
             if hasattr(innermost, "formatter"):
                 innermost.formatter = formatter
         return model, formatter
-
-    def build_fallback_model_config(self, agent_config: Any) -> Any:
-        """Build an agentscope ``ModelConfig`` carrying the per-agent
-        fallback LLM, or ``None`` when no fallback is configured.
-
-        The fallback goes through the same factory as the primary
-        (retry / rate-limit / token-recording wrappers included), so
-        ``Agent._call_model`` fails over to a fully-equipped model.
-        Build failures degrade to no-fallback rather than blocking the
-        primary agent — a broken fallback slot must not take the agent
-        down with it.
-        """
-        slot = getattr(agent_config, "fallback_llm_model", None)
-        if slot is None or not (slot.provider_id and slot.model):
-            return None
-        primary = getattr(agent_config, "active_model", None)
-        if (
-            primary is not None
-            and primary.provider_id == slot.provider_id
-            and primary.model == slot.model
-        ):
-            _logger.warning(
-                "fallback-llm: slot equals the active model "
-                "(%s/%s) — ignoring",
-                slot.provider_id,
-                slot.model,
-            )
-            return None
-        try:
-            from ..agents.model_factory import create_model_and_formatter
-
-            fallback_model, _ = create_model_and_formatter(
-                agent_id=agent_config.id,
-                model_slot_override=slot,
-            )
-        except Exception:
-            _logger.warning(
-                "fallback-llm: failed to build %s/%s — continuing "
-                "without a fallback model",
-                slot.provider_id,
-                slot.model,
-                exc_info=True,
-            )
-            return None
-
-        from agentscope.agent import ModelConfig
-
-        _logger.info(
-            "fallback-llm: %s/%s armed for agent %s",
-            slot.provider_id,
-            slot.model,
-            agent_config.id,
-        )
-        return ModelConfig(fallback_model=fallback_model)
 
     @staticmethod
     def _init_governor(

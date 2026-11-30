@@ -103,6 +103,10 @@ BUILTIN_DISCOVERY_POLICIES: dict[str, ProviderDiscoveryPolicy] = {
         requires_auth=False,
         reason="acpx has no model-list endpoint; models are configured.",
     ),
+    "agy-acp": ProviderDiscoveryPolicy(
+        "provider_specific",
+        requires_auth=False,
+    ),
     "codex-oauth": ProviderDiscoveryPolicy(
         "provider_specific",
         requires_auth=False,

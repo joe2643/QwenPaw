@@ -1247,6 +1247,74 @@ async def test_get_sticker_returns_none_without_key_when_fetch_fails(
     assert result is None
 
 
+async def test_get_sticker_uses_local_signal_cli_cache_and_detects_format(
+    tmp_path,
+) -> None:
+    """Fast path: signal-cli autosaves inbound stickers under
+    ``<data_dir>/stickers/<pack_id>/<sticker_id>`` (often PNG/APNG or GIF).
+    ``get_sticker`` copies them into ``dest_dir`` with the detected extension
+    without issuing any JSON-RPC call.
+    """
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        SignalSubprocessClient,
+    )
+
+    data_dir = tmp_path / "signal_data"
+    png_pack = "e7ed66afeee9ab3da0cb7d3356ddf2a5"
+    gif_pack = "451eb50a2a6f117391e5833f09e541ee"
+    (data_dir / "stickers" / png_pack).mkdir(parents=True)
+    (data_dir / "stickers" / gif_pack).mkdir(parents=True)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    gif_bytes = b"GIF89a" + b"\x00" * 32
+    (data_dir / "stickers" / png_pack / "14").write_bytes(png_bytes)
+    (data_dir / "stickers" / gif_pack / "1").write_bytes(gif_bytes)
+
+    client = SignalSubprocessClient(account="+1", data_dir=data_dir)
+
+    async def _forbid_rpc(method, params=None, timeout=None):
+        raise AssertionError(f"RPC should not fire when local file exists: {method}")
+
+    client.call = _forbid_rpc  # type: ignore[method-assign]
+
+    dest_dir = tmp_path / "media"
+    png_path = await client.get_sticker(png_pack, 14, dest_dir)
+    gif_path = await client.get_sticker(gif_pack, 1, dest_dir)
+
+    assert png_path == dest_dir / f"signal_sticker_{png_pack[:8]}_14.png"
+    assert png_path.read_bytes() == png_bytes
+    assert gif_path == dest_dir / f"signal_sticker_{gif_pack[:8]}_1.gif"
+    assert gif_path.read_bytes() == gif_bytes
+
+    # Second call hits dest_dir cache even if signal-cli's copy disappears.
+    (data_dir / "stickers" / png_pack / "14").unlink()
+    cached_png = await client.get_sticker(png_pack, 14, dest_dir)
+    assert cached_png == png_path
+
+
+async def test_get_sticker_rejects_path_traversal_on_local_lookup(
+    tmp_path,
+) -> None:
+    """Malformed pack_id must never escape ``<data_dir>/stickers``."""
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        SignalSubprocessClient,
+    )
+
+    data_dir = tmp_path / "signal_data"
+    (data_dir / "stickers").mkdir(parents=True)
+    secret = data_dir / "0"
+    secret.write_bytes(b"\x89PNG\r\n\x1a\nsecret")
+
+    client = SignalSubprocessClient(account="+1", data_dir=data_dir)
+
+    async def _fail_rpc(method, params=None, timeout=None):
+        raise RuntimeError("nope")
+
+    client.call = _fail_rpc  # type: ignore[method-assign]
+
+    result = await client.get_sticker("..", 0, tmp_path / "media")
+    assert result is None
+
+
 async def test_sticker_rpcs_wait_long_and_raise_on_timeout() -> None:
     """``send`` (sticker) and ``addStickerPack`` must wait longer than the
     15 s default, because the first send from a new pack downloads the
@@ -1297,6 +1365,167 @@ async def test_sticker_rpc_errors_still_return_falsey() -> None:
 
     assert await client.send_sticker_message("+2", "PACKID", 0) is None
     assert await client.add_sticker_pack("PACKID", "PACKKEY") is False
+
+
+async def test_get_sticker_falls_back_to_local_after_add_sticker_pack(
+    tmp_path,
+) -> None:
+    """When ``getSticker`` RPC fails even after ``addStickerPack``, fall back
+    to the pack file that ``addStickerPack`` just synced to disk.
+    """
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        SignalSubprocessClient,
+    )
+
+    data_dir = tmp_path / "signal_data"
+    pack_id = "abcd1234" * 4
+    png_bytes = b"\x89PNG\r\n\x1a\nSYNCED"
+
+    client = SignalSubprocessClient(account="+1", data_dir=data_dir)
+
+    async def _fake_call(method, params=None, timeout=None):
+        if method == "addStickerPack":
+            pack_dir = data_dir / "stickers" / pack_id
+            pack_dir.mkdir(parents=True, exist_ok=True)
+            (pack_dir / "5").write_bytes(png_bytes)
+            return None
+        raise asyncio.TimeoutError()
+
+    client.call = _fake_call  # type: ignore[method-assign]
+
+    dest = await client.get_sticker(
+        pack_id,
+        5,
+        tmp_path / "media",
+        pack_key="k" * 32,
+    )
+    assert dest is not None
+    assert dest.suffix == ".png"
+    assert dest.read_bytes() == png_bytes
+
+
+async def test_inbound_receive_can_issue_rpc_without_deadlocking_reader() -> None:
+    """Regression guard for the _read_stdout ↔ _on_notify deadlock.
+
+    Previously ``_dispatch`` awaited ``_on_notify`` inline inside
+    ``_read_stdout``. Any inbound handler that issued a JSON-RPC call
+    (``getSticker``, ``getAttachment``, etc.) deadlocked for the full
+    15s ``_RPC_TIMEOUT`` because ``_read_stdout`` was the only task
+    reading JSON-RPC responses from stdout.
+    """
+    import json as _json
+    from types import SimpleNamespace
+    from qwenpaw.app.channels.signal.subprocess_client import (
+        SignalSubprocessClient,
+    )
+
+    stdout_reader = asyncio.StreamReader()
+    client = SignalSubprocessClient(account="+1")
+
+    class _FakeStdin:
+        def write(self, data: bytes) -> None:
+            req = _json.loads(data.decode("utf-8"))
+            resp = {
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"echo": req["params"]["seq"]},
+            }
+            stdout_reader.feed_data(
+                (_json.dumps(resp) + "\n").encode("utf-8"),
+            )
+
+        async def drain(self) -> None:
+            return None
+
+    client._proc = SimpleNamespace(  # type: ignore[assignment]
+        returncode=None,
+        stdin=_FakeStdin(),
+        stdout=stdout_reader,
+        stderr=None,
+        terminate=lambda: None,
+        kill=lambda: None,
+        wait=AsyncMock(return_value=0),
+    )
+    client._connected.set()
+
+    seen: List[int] = []
+    done = asyncio.Event()
+
+    async def _on_notify(params: Dict[str, Any]) -> None:
+        seq = params["seq"]
+        res = await client.call("getSticker", {"seq": seq}, timeout=2.0)
+        seen.append(res["echo"])
+        if len(seen) == 2:
+            done.set()
+
+    client._on_notify = _on_notify
+    reader_task = asyncio.create_task(client._read_stdout())
+
+    try:
+        for seq in (1, 2):
+            notif = {
+                "jsonrpc": "2.0",
+                "method": "receive",
+                "params": {"seq": seq},
+            }
+            stdout_reader.feed_data(
+                (_json.dumps(notif) + "\n").encode("utf-8"),
+            )
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        assert seen == [1, 2]
+    finally:
+        stdout_reader.feed_eof()
+        await asyncio.wait_for(reader_task, timeout=2.0)
+        await client.disconnect()
+
+
+async def test_inbound_png_sticker_preserves_png_mime(tmp_path) -> None:
+    """PNG/APNG inbound stickers must keep ``image/png`` rather than
+    hardcoded ``image/webp``."""
+    enqueue_calls: List[Any] = []
+    ch = _make_channel()
+    ch._media_dir = tmp_path / "media"
+    ch._enqueue = enqueue_calls.append
+    ch.client.connected = True
+
+    png_path = ch._media_dir / "signal_sticker_e7ed66af_14.png"
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    png_path.write_bytes(b"\x89PNG\r\n\x1a\nPNGDATA")
+
+    async def _fake_get_sticker(*_args, **_kwargs):
+        return png_path
+
+    ch.client.get_sticker = _fake_get_sticker  # type: ignore[method-assign]
+
+    recorded: List[List[Dict[str, str]]] = []
+    orig_record = ch._record_inbound_media
+
+    def _spy_record(bucket, ts, media):
+        recorded.append(list(media))
+        return orig_record(bucket, ts, media)
+
+    ch._record_inbound_media = _spy_record  # type: ignore[method-assign]
+
+    await ch._on_notification(
+        {
+            "envelope": {
+                "sourceNumber": "+85298765432",
+                "sourceUuid": "abcd1234-0000-0000-0000-000000000000",
+                "timestamp": 1795851800000,
+                "dataMessage": {
+                    "sticker": {
+                        "packId": "e7ed66afeee9ab3da0cb7d3356ddf2a5",
+                        "stickerId": 14,
+                    },
+                },
+            },
+        },
+    )
+
+    assert len(enqueue_calls) == 1
+    assert len(recorded) == 1
+    assert recorded[0][0]["type"] == "image/png"
+    assert recorded[0][0]["path"] == str(png_path)
 
 
 # ───────────────────────── subprocess client: orphan reap ──────────

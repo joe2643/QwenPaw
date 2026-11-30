@@ -60,6 +60,17 @@ class _RunState:
     finish_time: Optional[datetime] = None
     owner: object | None = None
     channel_id: str | None = None
+    # The conversation this run answers, when the caller named one: what
+    # is woken again if the system has to stop the run.
+    resume_target: Any | None = None
+
+
+@dataclass(frozen=True)
+class ActiveRun:
+    """A running task and the conversation it was started for."""
+
+    task: asyncio.Future
+    resume_target: Any | None = None
 
 
 class TaskTracker:
@@ -166,6 +177,19 @@ class TaskTracker:
                 if not state.task.done()
                 and (owner is None or state.owner is owner)
                 and (channel_id is None or state.channel_id == channel_id)
+            }
+
+    async def snapshot_active_runs(
+        self,
+        owner: object | None = None,
+    ) -> dict[str, ActiveRun]:
+        """The currently active runs with the conversation each answers."""
+        async with self._lock:
+            return {
+                run_key: ActiveRun(state.task, state.resume_target)
+                for run_key, state in self._runs.items()
+                if not state.task.done()
+                and (owner is None or state.owner is owner)
             }
 
     async def wait_tasks_done(
@@ -304,8 +328,12 @@ class TaskTracker:
         owner: object | None = None,
         on_finished: Callable[[str, datetime], Awaitable[Any]] | None = None,
         channel_id: str | None = None,
+        resume_target: Any | None = None,
     ) -> tuple[asyncio.Queue, bool]:
         """Attach to an existing run or start a new one.
+
+        ``resume_target`` names the conversation a new run answers; it is
+        kept with the run for :meth:`snapshot_active_runs`.
 
         Returns ``(queue, is_new_run)``.
         """
@@ -345,6 +373,7 @@ class TaskTracker:
                 parent_key=parent_key,
                 owner=owner,
                 channel_id=channel_id,
+                resume_target=resume_target,
             )
             self._queue_run_keys[my_queue] = concrete_run_key
 

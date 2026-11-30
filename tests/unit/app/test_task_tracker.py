@@ -681,3 +681,41 @@ async def test_attach_appends_replay_end_marker_after_buffer():
     # The original (non-reconnect) subscriber never sees the marker.
     rest_a = await _drain(queue_a, 3)
     assert rest_a == ["data: first\n\n", "data: second\n\n", None]
+
+
+# ---------------------------------------------------------------------------
+# resume targets: which conversation a run belongs to
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_active_runs_carry_the_conversation_they_were_started_for():
+    tracker = TaskTracker()
+    owner = object()
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def stream(_payload):
+        started.set()
+        await release.wait()
+        yield "data: done\n\n"
+
+    await tracker.attach_or_start(
+        "chat-1",
+        None,
+        stream,
+        owner=owner,
+        resume_target={"session_id": "s1"},
+    )
+    await tracker.attach_or_start("chat-2", None, stream, owner=object())
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    runs = await tracker.snapshot_active_runs(owner=owner)
+
+    assert list(runs) == ["chat-1"]
+    assert runs["chat-1"].resume_target == {"session_id": "s1"}
+    assert not runs["chat-1"].task.done()
+
+    release.set()
+    await asyncio.wait_for(runs["chat-1"].task, timeout=1)
+    assert await tracker.snapshot_active_runs(owner=owner) == {}

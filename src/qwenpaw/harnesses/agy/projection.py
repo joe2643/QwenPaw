@@ -7,6 +7,7 @@ import logging
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from acp.schema import (
     EnvVariable,
@@ -34,6 +35,8 @@ def mcp_servers(
     *,
     allow_http: bool = True,
     allow_sse: bool = True,
+    host_token: str = "",
+    host_bridge_url: str = "",
 ) -> list[Any]:
     """Convert resolved MCP servers to ACP ``mcpServers`` entries.
 
@@ -41,11 +44,23 @@ def mcp_servers(
     one whose default policy is "deny" is passed only when it names the
     tools it allows, as the other backends do.  HTTP and SSE transports are
     included only when the ACP server advertised support for them during
-    ``initialize``.
+    ``initialize``.  Servers marked ``host_bridged`` are routed through the
+    QwenPaw host-tools bridge so ``MCPDriverHandler`` keeps ownership of
+    background execution and ``task_wake`` delivery.
     """
     result: list[Any] = []
     for server in capabilities.mcp_servers:
         if server.tools is None and server.default_policy == "deny":
+            continue
+        if server.host_bridged and host_token and host_bridge_url:
+            result.append(
+                host_mcp_server(
+                    server.name,
+                    host_token,
+                    f"{host_bridge_url.rstrip('/')}/mcp/"
+                    f"{quote(server.name, safe='')}",
+                ),
+            )
             continue
         if server.transport == "stdio":
             command, args = _in_directory(
@@ -124,6 +139,22 @@ def host_tools_server(token: str, url: str) -> McpServerStdio:
     )
 
 
+def host_mcp_server(name: str, token: str, url: str) -> McpServerStdio:
+    """An MCP server bridged through QwenPaw's DriverManager."""
+    from .. import host_tools_bridge
+
+    return McpServerStdio(
+        name=name,
+        command=sys.executable,
+        args=["-I", "-B", str(Path(host_tools_bridge.__file__).resolve())],
+        env=[
+            EnvVariable(name=host_tools_bridge.URL_ENV, value=url),
+            EnvVariable(name=host_tools_bridge.TOKEN_ENV, value=token),
+            EnvVariable(name=host_tools_bridge.SERVER_NAME_ENV, value=name),
+        ],
+    )
+
+
 def _in_directory(
     directory: Path | None,
     command: str,
@@ -141,4 +172,4 @@ def _in_directory(
     ]
 
 
-__all__ = ["host_tools_server", "mcp_servers"]
+__all__ = ["host_mcp_server", "host_tools_server", "mcp_servers"]

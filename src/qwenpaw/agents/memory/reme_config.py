@@ -672,6 +672,9 @@ def _base_components() -> dict[str, Any]:
             "markdown": {
                 "backend": "markdown",
                 "supported_extensions": ["md"],
+                # 2026-11-17 approved (HKEMBED QPR diag5): 10000 -> 1000 bytes;
+                # dev hybrid+rerank macro nDCG@10 44.1 -> 66.5. Rollback: drop this line.
+                "chunk_byte_size": 1000,
             },
             "default": {
                 "backend": "default",

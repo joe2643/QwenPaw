@@ -12,7 +12,6 @@ import {
   LlmRateLimiterCard,
   ToolExecutionLevelCard,
   SteerCard,
-  FallbackLlmModelCard,
   FallbackVideoModelCard,
   FallbackImageModelCard,
   AgentLoopCard,
@@ -307,22 +306,6 @@ function AgentConfigPage() {
       children: (
         <div className={styles.tabContent}>
           <SteerCard />
-        </div>
-      ),
-    });
-
-    // Fallback LLM — full chat-model failover when the active model
-    // exhausts its retry budget (provider outage, sustained 5xx).
-    baseTabs.push({
-      key: "fallbackLlmModel",
-      label: (
-        <span className={styles.tabLabel}>
-          {t("agentConfig.fallbackLlmModelTab", "Fallback LLM")}
-        </span>
-      ),
-      children: (
-        <div className={styles.tabContent}>
-          <FallbackLlmModelCard />
         </div>
       ),
     });

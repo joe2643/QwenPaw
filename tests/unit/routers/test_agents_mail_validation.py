@@ -427,7 +427,7 @@ def test_update_agent_rejects_mail_with_explicit_third_party_backend():
     body = AgentProfileConfig(
         id="a1",
         name="bot",
-        backend="claude_code",
+        backend="codex",
         mail=_valid_mail(),
     )
     with (
@@ -699,11 +699,11 @@ def test_update_qwenpaw_to_third_party_revokes_driver_card(tmp_path):
         AgentProfileConfig(
             id="a1",
             name="bot",
-            backend="claude_code",
+            backend="codex",
             mail=None,
         ),
     )
-    assert updated.backend == "claude_code"
+    assert updated.backend == "codex"
     assert updated.mail is None
     assert not (tmp_path / "drivers" / "mcp" / "qwenpawmail.yaml").exists()
 

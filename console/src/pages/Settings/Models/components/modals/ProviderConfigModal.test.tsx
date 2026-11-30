@@ -898,4 +898,24 @@ describe("subscription and OAuth credentials in the shared provider form", () =>
       openSpy.mockRestore();
     }
   });
+
+  it("hides revoke button and shows read-only notRequired field for agy-acp", () => {
+    renderModal(
+      makeProvider({
+        id: "agy-acp",
+        name: "Antigravity (ACP)",
+        api_key: "agy-***",
+        require_api_key: false,
+        freeze_url: true,
+        base_url: "acp://agy",
+        meta: { api_key_hint: "Run agy acp --login" },
+      }),
+    );
+    expect(
+      screen.queryByText("models.revokeAuthorization"),
+    ).not.toBeInTheDocument();
+    const notReqInput = screen.getByDisplayValue("models.notRequired");
+    expect(notReqInput).toBeDisabled();
+    expect(screen.getByText("Run agy acp --login")).toBeInTheDocument();
+  });
 });

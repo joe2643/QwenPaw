@@ -29,8 +29,12 @@ export function useReMeRuntimeStatus(enabled: boolean) {
   const checkMemoryStatus = useCallback(
     async (includeDiagnostics = false, silent = false) => {
       if (!enabled) {
-        setRuntimeStatus({ type: "unknown" });
-        setDiagnosticsStatus({ type: "unknown" });
+        setRuntimeStatus((prev) =>
+          prev.type === "unknown" ? prev : { type: "unknown" },
+        );
+        setDiagnosticsStatus((prev) =>
+          prev.type === "unknown" ? prev : { type: "unknown" },
+        );
         return;
       }
       requestRef.current?.abort();
@@ -47,11 +51,13 @@ export function useReMeRuntimeStatus(enabled: boolean) {
           controller.signal,
         );
         if (!controller.signal.aborted) {
-          setRuntimeStatus({
-            type: "healthy",
-            agentId,
-            data: currentStatus,
-          });
+          setRuntimeStatus((prev) =>
+            prev.type === "healthy" &&
+            prev.agentId === agentId &&
+            JSON.stringify(prev.data) === JSON.stringify(currentStatus)
+              ? prev
+              : { type: "healthy", agentId, data: currentStatus },
+          );
           runtimeLoaded = true;
         }
         if (includeDiagnostics && !controller.signal.aborted) {

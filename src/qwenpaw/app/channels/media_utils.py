@@ -14,9 +14,12 @@ Single indirection point: view_video's fallback-model path uses this
 too, keeping signing logic in one place.
 """
 
+import json
 import logging
 import os
+from pathlib import Path
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
@@ -166,3 +169,55 @@ async def resolve_media_url(local_path: str) -> str:
 
     signed = await sign_media_path(text, auth=_media_secret() or None)
     return signed or text
+
+
+def _media_token_store_path() -> Path:
+    """Return the path of the media server's persisted token store."""
+    from ...constant import WORKING_DIR
+
+    return Path(WORKING_DIR).expanduser() / "media_token_store.json"
+
+
+def resolve_local_media_url(url: str) -> Optional[str]:
+    """Reverse-lookup a signed QwenPaw media-server URL to its local path.
+
+    Channels such as Signal and WhatsApp call :func:`resolve_media_url` to
+    replace local media paths with ``https://<tunnel>/media?t=<token>&...``
+    URLs.  Local-only consumers (e.g. third-party harness adapters) need the
+    backing file on disk rather than a remote URL.
+
+    Reads ``WORKING_DIR/media_token_store.json`` (written atomically by
+    ``MediaServer``).  Returns the existing local file path when ``url`` is
+    an HTTP(S) ``/media`` URL whose ``t`` token maps to an existing file,
+    or ``None`` otherwise.
+    """
+    if not url or not isinstance(url, str):
+        return None
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.path.rstrip("/") != "/media":
+        return None
+    token = (parse_qs(parsed.query).get("t") or [None])[0]
+    if not token:
+        return None
+    try:
+        store_path = _media_token_store_path()
+        if not store_path.is_file():
+            return None
+        store = json.loads(store_path.read_text(encoding="utf-8"))
+        if not isinstance(store, dict):
+            return None
+        entry = store.get(token)
+        if not entry:
+            return None
+        path = (
+            entry[0]
+            if isinstance(entry, (list, tuple)) and entry
+            else (entry if isinstance(entry, str) else None)
+        )
+        if isinstance(path, str) and path and Path(path).is_file():
+            return path
+        return None
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None

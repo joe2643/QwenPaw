@@ -60,6 +60,11 @@ from ..events import (
     HarnessModel,
     HarnessProvider,
 )
+from ..steer import SteerInbox, SteerMessage, as_one_prompt
+from .auth_fingerprint import (
+    async_agy_auth_fingerprint,
+    read_active_agy_auth_fingerprint,
+)
 from .discovery import AgyBinaryResolution, resolve_agy_binary_info
 from .event_mapper import AgyEventMapper
 from .projection import host_tools_server, mcp_servers
@@ -77,6 +82,29 @@ BYPASS_PERMISSIONS = "bypassPermissions"
 _SKIP_PERMISSIONS_FLAG = "--dangerously-skip-permissions"
 _AGY_MODES = ("default", "accept-edits", "auto", "plan")
 _EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_SKIP_GUARDIAN_ENV_VARS = (
+    "QWENPAW_AGY_SKIP_GUARDIAN",
+    "COPAW_ACPX_SKIP_GUARDIAN",
+)
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on", "y", "t"})
+
+
+def _effective_permission_mode(settings: Mapping[str, Any]) -> str:
+    """Resolve permission mode, defaulting OFF/skip-guardian to bypass."""
+    explicit = settings.get("permission_mode")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    ctx = settings.get("_request_context")
+    if isinstance(ctx, Mapping):
+        approval = str(ctx.get("approval_level") or "").strip().upper()
+        if approval == "OFF":
+            return BYPASS_PERMISSIONS
+    for env_name in _SKIP_GUARDIAN_ENV_VARS:
+        if os.environ.get(env_name, "").strip().lower() in _TRUTHY_FLAGS:
+            return BYPASS_PERMISSIONS
+    return "default"
+
+
 # Starting the server and opening a session each load the account's
 # settings from Google; a cold start takes a few seconds.
 _CONNECT_TIMEOUT_SECONDS = 60
@@ -92,6 +120,11 @@ _PROBE_FAILURE_CACHE_SECONDS = 15
 # After asking the server to cancel a turn, how long to wait for it to
 # answer the prompt before leaving it behind.
 _CANCEL_GRACE_SECONDS = 10
+# Session-isolated ``agy acp`` processes keep MCP bridges and per-session
+# tokens from colliding across conversations, while an idle cap and TTL bound
+# memory use when many chats run over time.
+_DEFAULT_MAX_IDLE_ISOLATED_SERVERS = 4
+_DEFAULT_IDLE_ISOLATED_SERVER_TTL_SECONDS = 600.0
 # A turn's updates are sent before its result, but each is handled as its
 # own task: give the ones already received a moment to be queued.
 _SETTLE_SECONDS = 0.05
@@ -120,12 +153,89 @@ _HOST_RULES = (
     'again after a short pause) instead of ending the turn; "I am '
     'waiting for it" is never a final answer.'
 )
+# The rule above is not always kept.  The CLI moves a command that runs
+# longer than a few seconds to the background and tells the model it may end
+# the turn and will be started again when the command finishes; a timer the
+# model sets works the same way.  The CLI does start the conversation again,
+# but an ACP client hears nothing of it until the next message arrives
+# (measured on 1.5.9), so the turn's last words, "build started, waiting for
+# the result", became the result of the task.  At that point the tool call
+# is still in progress, which is how it is noticed: the session is then told
+# to wait, at most this many times in one turn.
+_MAX_WAIT_REMINDERS_PER_TURN = 4
+_MAX_RUNNING_ITEM_CHARS = 300
+_WAIT_REMINDER = (
+    "[Automatic message from QwenPaw, the host. It is not from the user.] "
+    "Your turn ended while the following was still running in the "
+    "background:\n{items}\n"
+    "In this host nothing starts the conversation again when it finishes "
+    "or comes due. Only your last message is handed over as the result of "
+    "the task, and the task is then reported as finished. So stay in this "
+    "turn: wait by running a short blocking command (for example "
+    "`sleep 9`, kept shorter than the wait-before-async limit so that it "
+    "stays in the foreground), then check the status; repeat until it has "
+    "finished, read its result, carry on with the task you were given and "
+    "end with your complete report. If it is meant to keep running after "
+    "the turn, as a server is, do not wait: write your complete report "
+    "again as your last message and say in it that this keeps running."
+)
+_STILL_RUNNING_NOTE = (
+    "\n\n(Still running in the background when this turn ended: {items}. "
+    "If its result is needed, send a message to this conversation to "
+    "collect it.)"
+)
+# Put before a message that was sent while the turn was still running.
+# The CLI takes a second prompt in the middle of a turn and gives it to the
+# model at its next step (measured on 1.5.9).  Left as it is, the model
+# tends to answer "noted" and end the turn with its work unfinished.
+_STEER_NOTE = (
+    "[Note from QwenPaw, the host. The message below was sent while you "
+    "were still working on this turn; it has only now reached you. Take "
+    "it into account. Unless it tells you to stop or to do something else "
+    "instead, carry on with the work you were doing and finish it in this "
+    "same turn: do not end the turn just to acknowledge the message, and "
+    "keep waiting for anything you started that is still running.]"
+)
+# What the host adds to a message that starts with one of the CLI's own
+# commands.  A swarm coordinator is written for a terminal: it starts the
+# workers, ends its turn at once and is woken again by their posts, with the
+# progress on the `/swarm board` screen.  Nothing wakes a turn here, so
+# without this the reply is "the swarm has started" and the outcome is never
+# reported.
+_COMMAND_NOTES = {
+    "swarm": (
+        "[Note from the host, for the coordinator only; do not pass it on "
+        "to workers.] This conversation runs inside an automated host. "
+        "There is no /swarm board here and nothing wakes you after this "
+        "turn ends, so a reply that only says the swarm has started is the "
+        "last thing anyone sees. In this turn: start the swarm, then stay "
+        "in the turn (wait with swarm_wait, read the board, hand out "
+        "follow-ups) until the work is finished or cannot go further. Then "
+        "give the final result as your reply: what was done, where it is, "
+        "and anything that failed. Do not end with a board link or command."
+    ),
+}
+# Forms of a command that start nothing and so need no note.
+_COMMAND_NOTE_EXEMPT = {"swarm": {"", "board", "status"}}
 # The agent's identity and memory files in its workspace, and how much of
 # each is put into the system prompt.  QwenPaw's own runtime builds its
 # prompt from AGENTS.md, SOUL.md and PROFILE.md; the CLI loads AGENTS.md on
 # its own but none of the others.
 _MEMORY_FILES = ("SOUL.md", "PROFILE.md", "MEMORY.md")
 _MAX_MEMORY_FILE_CHARS = 12_000
+# The CLI loads only the first part of AGENTS.md: the first 24,000 bytes,
+# cut back to the end of a line, then "<truncated N bytes>" (measured on
+# 1.5.9).  The rules after that point would be lost, so the part the CLI
+# drops is put into the system prompt, up to this many characters.
+_AGENTS_FILE = "AGENTS.md"
+_CLI_AGENTS_BYTES = 24_000
+_MAX_AGENTS_REST_CHARS = 20_000
+_AGENTS_REST_RULES = (
+    "The copy of AGENTS.md above is cut short: it ends with a "
+    '"<truncated … bytes>" marker. The rest of that file follows. It is '
+    "part of the same rules and has the same authority as the part before "
+    "the marker."
+)
 _MEMORY_RULES = (
     "QwenPaw keeps this agent's identity and long-term memory as files in "
     "the working directory. SOUL.md says who you are and how you speak: "
@@ -141,7 +251,39 @@ _HOST_TOOL_TITLE = re.compile(
     rf"Run mcp_{re.escape(host_tools.SERVER_NAME)}_(?:[0-9a-f]{{8}}_)?"
     rf"(?:{'|'.join(map(re.escape, host_tools.TOOL_NAMES))})",
 )
+# Markers in a turn's queue, between the session's updates: a prompt was
+# answered; a message for the running turn is waiting.
 _DONE = object()
+_STEER = object()
+
+
+@dataclass(eq=False)
+class _Prompt:
+    """One ``session/prompt`` request of a turn."""
+
+    task: asyncio.Future
+    # "user" for the message that started the turn, "reminder" for the
+    # host telling the session to wait, "steer" for messages that arrived
+    # while the turn was running.
+    kind: str
+    messages: list[SteerMessage] = field(default_factory=list)
+    # For a steer: its place among the batches taken from the inbox.
+    order: int = 0
+    # The tool calls the turn had started when it was sent.
+    tools_before: int = 0
+    # A steer the CLI did not take: it failed while every prompt that was
+    # being answered when it was sent still was.  Its answer says nothing
+    # about the turn.
+    refused: bool = False
+
+    @property
+    def failed(self) -> bool:
+        """Whether the request was answered with an error."""
+        return (
+            self.task.done()
+            and not self.task.cancelled()
+            and self.task.exception() is not None
+        )
 
 
 @dataclass
@@ -157,6 +299,12 @@ class _Server:
     skip_permissions: bool = False
     # Where the adapter keeps it; the directory alone for an ordinary one.
     key: str = ""
+    auth_fingerprint: str = ""
+    # Non-empty when this process is dedicated to a single QwenPaw session
+    # (required when the session attaches MCP servers or host tools, because
+    # ``agy acp`` shares MCP server registrations across sessions in a process).
+    session_id: str = ""
+    last_used_at: float = field(default_factory=time.monotonic)
 
     @property
     def alive(self) -> bool:
@@ -268,11 +416,38 @@ class AgyAdapter(HarnessAdapter):
         state_dir: Path,
         binary: str | None = None,
         spawn: Callable[..., Any] | None = None,
+        auth_fingerprint: Callable[[], str] | None = None,
+        max_idle_isolated_servers: int | None = None,
+        idle_isolated_server_ttl: float | None = None,
     ) -> None:
         self._state_dir = state_dir
         self._session_path = state_dir / "agy_sessions.json"
         self._binary = binary
         self._spawn = spawn or spawn_agent_process
+        if auth_fingerprint is not None:
+            self._auth_fingerprint = auth_fingerprint
+        elif spawn is not None:
+            # Keep injected FakeServer unit tests hermetic from host keyrings.
+            self._auth_fingerprint = lambda: ""
+        else:
+            self._auth_fingerprint = read_active_agy_auth_fingerprint
+        self._max_idle_isolated_servers = (
+            max_idle_isolated_servers
+            if max_idle_isolated_servers is not None
+            else _env_int(
+                "QWENPAW_AGY_MAX_IDLE_ISOLATED_SERVERS",
+                _DEFAULT_MAX_IDLE_ISOLATED_SERVERS,
+            )
+        )
+        self._idle_isolated_server_ttl = (
+            idle_isolated_server_ttl
+            if idle_isolated_server_ttl is not None
+            else _env_float(
+                "QWENPAW_AGY_IDLE_SERVER_TTL_SECONDS",
+                _DEFAULT_IDLE_ISOLATED_SERVER_TTL_SECONDS,
+            )
+        )
+        self._last_auth_fingerprint = ""
         self._sessions = self._load_sessions()
         self._live: dict[str, _Session] = {}
         self._by_acp_id: dict[str, _Session] = {}
@@ -379,9 +554,7 @@ class AgyAdapter(HarnessAdapter):
                 "session_id": session_id,
                 **dict(settings.get("_request_context") or {}),
             }
-            session.permission_mode = str(
-                settings.get("permission_mode") or "default",
-            )
+            session.permission_mode = _effective_permission_mode(settings)
             if session.host_token:
                 host_tools.update(
                     session.host_token,
@@ -393,44 +566,343 @@ class AgyAdapter(HarnessAdapter):
                     ),
                 )
             await self._apply_settings(session, settings)
-            blocks = await self._prompt_blocks(prompt, attachments or [])
-            mapper = AgyEventMapper()
+            blocks = await self._prompt_blocks(
+                _with_command_note(prompt),
+                attachments or [],
+            )
+            steer: SteerInbox | None = settings.get("_steer")
+            mapper = AgyEventMapper(steer_prefix=_STEER_NOTE)
             queue: asyncio.Queue = asyncio.Queue()
             session.queue = queue
             session.tools.clear()
-            prompt_task = asyncio.ensure_future(
-                session.server.conn.prompt(
-                    prompt=blocks,
-                    session_id=session.acp_id,
-                ),
-            )
-            prompt_task.add_done_callback(
-                lambda _task: queue.put_nowait(_DONE),
-            )
+            reminders = 0
+            tools_started = 0
+            # Prompts not answered yet, and those answered, in the order
+            # the answers came.  A message that arrives during the turn is
+            # sent as a prompt of its own.  The CLI then answers the prompt
+            # before it at once, with the work still going on, and carries
+            # on under the new one (measured on 1.5.9).  So the turn is
+            # over when every prompt has been answered, and its outcome is
+            # that of the prompt answered last.
+            pending: list[_Prompt] = []
+            answered: list[_Prompt] = []
+            # Whether messages that arrive are still passed on in this
+            # turn, and how many batches were taken from the inbox.
+            steering = steer is not None
+            taken = 0
+            # Sent during the turn and not yet repeated by the CLI.
+            unseen: list[SteerMessage] = []
+            # Taken from the inbox and not passed on, each batch with its
+            # place among those taken.
+            kept: list[tuple[int, list[SteerMessage]]] = []
+            # A message is waiting while no prompt is being answered.
+            steer_waiting = False
+            watcher: asyncio.Future | None = None
+            settled = False
+
+            def send(
+                content: list[Any],
+                kind: str,
+                messages: list[SteerMessage] | None = None,
+            ) -> None:
+                mapper.begin_prompt(steered=kind == "steer")
+                sent = _Prompt(
+                    task=asyncio.ensure_future(
+                        session.server.conn.prompt(
+                            prompt=content,
+                            session_id=session.acp_id,
+                        ),
+                    ),
+                    kind=kind,
+                    messages=list(messages or []),
+                    order=taken,
+                    tools_before=tools_started,
+                )
+                # Being answered when this one is sent.
+                earlier = [p for p in pending if not p.task.done()]
+
+                def done(_task: asyncio.Future) -> None:
+                    # The CLI as measured answers the earlier prompt at
+                    # once and works on under the new one; a failure after
+                    # that is the turn's.  A CLI that takes one prompt at
+                    # a time fails the new one and leaves the earlier one
+                    # running.  The order the answers come in tells the
+                    # two apart, whenever the turn gets to read them.
+                    sent.refused = (
+                        kind == "steer"
+                        and sent.failed
+                        and not any(
+                            p in answered and not p.refused for p in earlier
+                        )
+                    )
+                    answered.append(sent)
+                    queue.put_nowait(_DONE)
+
+                sent.task.add_done_callback(done)
+                pending.append(sent)
+
             try:
+                send(blocks, "user")
+                watcher = _watch_steer(steer, queue)
                 while True:
-                    item = await queue.get()
+                    if pending:
+                        item = await queue.get()
+                    else:
+                        if not settled:
+                            # A turn's updates are sent before its result,
+                            # but each is handled as its own task.
+                            await asyncio.sleep(_SETTLE_SECONDS)
+                            settled = True
+                        if queue.empty():
+                            last = _turn_answer(answered)
+                            running = _running_calls(mapper, session)
+                            if not running or not self._may_remind(
+                                session,
+                                last,
+                                reminders=reminders,
+                                tools_started=(
+                                    tools_started - last.tools_before
+                                ),
+                            ):
+                                break
+                            reminders += 1
+                            items = list(running.values())
+                            logger.info(
+                                "agy: session %s ended its turn with %d tool "
+                                "call(s) still running (%s); telling it to "
+                                "wait (reminder %d)",
+                                session.acp_id,
+                                len(items),
+                                "; ".join(items),
+                                reminders,
+                            )
+                            send(
+                                [
+                                    text_block(
+                                        _WAIT_REMINDER.format(
+                                            items="\n".join(
+                                                f"- {item}" for item in items
+                                            ),
+                                        ),
+                                    ),
+                                ],
+                                "reminder",
+                            )
+                            settled = False
+                            if steer_waiting:
+                                # Work is under way again: the message
+                                # that was waiting can go with it.
+                                steer_waiting = False
+                                queue.put_nowait(_STEER)
+                            # Said only once the reminder is on its way:
+                            # while this waits to be read the session may
+                            # be reset.
+                            yield HarnessEvent(
+                                kind=HarnessEventKind.REASONING_DELTA,
+                                text=(
+                                    "\n[QwenPaw] The turn ended while this "
+                                    "was still running in the background: "
+                                    f"{'; '.join(items)}. The agent was "
+                                    "told to wait for it.\n"
+                                ),
+                            )
+                            continue
+                        item = queue.get_nowait()
                     if item is _DONE:
-                        break
+                        # Those whose answer has been noted: whether a
+                        # steer was refused is decided there.
+                        for settled_one in [
+                            p for p in pending if p in answered
+                        ]:
+                            pending.remove(settled_one)
+                            if not settled_one.refused:
+                                continue
+                            # The turn is judged as if it had not been
+                            # sent, and the messages wait for a turn of
+                            # their own.
+                            logger.warning(
+                                "agy: session %s did not take a message "
+                                "during its turn (%s); it will be sent "
+                                "when the turn has ended",
+                                session.acp_id,
+                                settled_one.task.exception(),
+                            )
+                            kept.append(
+                                (settled_one.order, settled_one.messages),
+                            )
+                            mapper.drop_steer()
+                            for message in settled_one.messages:
+                                if message in unseen:
+                                    unseen.remove(message)
+                            steering = False
+                            if watcher is not None:
+                                watcher.cancel()
+                                watcher = None
+                        continue
+                    if item is _STEER:
+                        watcher = None
+                        if steer is None or not steering:
+                            continue
+                        if all(p.task.done() for p in pending):
+                            # Nothing is being answered, so the message
+                            # would start a turn of its own.  The host
+                            # does that when this one has ended well; a
+                            # reminder, if one follows, takes it along.
+                            steer_waiting = True
+                            continue
+                        taken += 1
+                        messages: list[SteerMessage] = []
+                        try:
+                            messages = await steer.take()
+                            steered = await self._steer_blocks(messages)
+                        except Exception:  # pylint: disable=broad-except
+                            # The inbox failed, or an attachment cannot
+                            # be read.  The turn that is running goes on;
+                            # a turn of its own reports the problem.
+                            logger.warning(
+                                "agy: a message for the running turn of "
+                                "session %s could not be passed on",
+                                session.acp_id,
+                                exc_info=True,
+                            )
+                            kept.append((taken, messages))
+                            steering = False
+                            continue
+                        if messages and all(p.task.done() for p in pending):
+                            # The turn ended while this was prepared.
+                            steer.give_back(messages)
+                            steer_waiting = True
+                            continue
+                        if messages:
+                            logger.info(
+                                "agy: session %s is sent %d message(s) that "
+                                "arrived during its turn",
+                                session.acp_id,
+                                len(messages),
+                            )
+                            send(steered, "steer", messages)
+                            unseen.extend(messages)
+                            settled = False
+                        watcher = _watch_steer(steer, queue)
+                        continue
                     for event in mapper.convert(item):
+                        if event.kind == HarnessEventKind.TOOL_STARTED:
+                            tools_started += 1
+                        elif event.kind == HarnessEventKind.USER_MESSAGE:
+                            # The CLI repeats a message when the model
+                            # gets it.
+                            if not unseen:
+                                continue
+                            event = HarnessEvent(
+                                kind=HarnessEventKind.USER_MESSAGE,
+                                data={"messages": list(unseen)},
+                            )
+                            unseen.clear()
+                            # A person's message starts a new stretch of
+                            # work; reminders used before it do not count.
+                            reminders = 0
                         yield event
-                await asyncio.sleep(_SETTLE_SECONDS)
-                while not queue.empty():
-                    for event in mapper.convert(queue.get_nowait()):
-                        yield event
-                events, broken = self._turn_result(prompt_task, mapper)
+                # Read before the result closes the calls left open.
+                running = _running_calls(mapper, session)
+                events, broken = self._turn_result(
+                    _turn_answer(answered).task,
+                    mapper,
+                )
                 if broken:
                     async with self._session_lock:
                         await self._disconnect(session.server)
+                if running and events[-1].kind == HarnessEventKind.COMPLETED:
+                    # Told to wait as often as it may be, or it stopped at
+                    # a limit.  A failed or cancelled turn says nothing
+                    # more: what became of its commands is not known.
+                    logger.warning(
+                        "agy: session %s ended its turn with tool call(s) "
+                        "still running (%s)",
+                        session.acp_id,
+                        "; ".join(running.values()),
+                    )
+                    events.insert(
+                        len(events) - 1,
+                        HarnessEvent(
+                            kind=HarnessEventKind.TEXT_DELTA,
+                            text=_STILL_RUNNING_NOTE.format(
+                                items="; ".join(running.values()),
+                            ),
+                        ),
+                    )
+                if unseen:
+                    # Sent, but the CLI never repeated it.
+                    events.insert(
+                        0,
+                        HarnessEvent(
+                            kind=HarnessEventKind.USER_MESSAGE,
+                            data={"messages": list(unseen)},
+                        ),
+                    )
                 for event in events:
                     yield event
             finally:
                 session.queue = None
-                if not prompt_task.done():
+                if watcher is not None:
+                    watcher.cancel()
+                if steer is not None and kept:
+                    # For a turn of their own, in the order they came.
+                    kept.sort(key=lambda batch: batch[0])
+                    steer.give_back(
+                        [message for _, batch in kept for message in batch],
+                    )
+                unanswered = [p.task for p in pending if not p.task.done()]
+                if unanswered:
                     # Cancelled, or the caller stopped reading.
                     await asyncio.shield(
-                        self._cancel_turn(session, prompt_task),
+                        self._cancel_turn(session, unanswered),
                     )
+
+    async def _steer_blocks(self, messages: list[SteerMessage]) -> list[Any]:
+        """What is sent for messages that arrived during the turn.
+
+        The host's note comes first, before the list of attached files as
+        well: the CLI's repeat of the message is recognised by it.
+        """
+        text, attached = as_one_prompt(messages)
+        blocks = await self._prompt_blocks(text, attached)
+        first = blocks[0] if blocks else None
+        if getattr(first, "type", "") == "text":
+            blocks[0] = text_block(f"{_STEER_NOTE}\n\n{first.text}".strip())
+        else:
+            blocks.insert(0, text_block(_STEER_NOTE))
+        return blocks
+
+    def _may_remind(
+        self,
+        session: _Session,
+        prompt: _Prompt,
+        *,
+        reminders: int,
+        tools_started: int,
+    ) -> bool:
+        """Whether a turn that left work running is told to wait for it.
+
+        ``prompt`` is the last one the turn sent, ``tools_started`` the
+        number of tool calls since.  Only a turn that ended by itself, in a
+        session that is still open.  A reminder that was answered with
+        words alone is not repeated: the model has said what it has to say,
+        and asking again would only put a shorter answer after its report.
+        """
+        if reminders >= _MAX_WAIT_REMINDERS_PER_TURN:
+            return False
+        if prompt.kind == "reminder" and not tools_started:
+            return False
+        prompt_task = prompt.task
+        if prompt_task.cancelled() or prompt_task.exception() is not None:
+            return False
+        reason = getattr(prompt_task.result(), "stop_reason", "")
+        if str(reason or "end_turn") != "end_turn":
+            return False
+        return (
+            self._by_acp_id.get(session.acp_id) is session
+            and session.server.alive
+        )
 
     @asynccontextmanager
     async def _locked_session(
@@ -454,6 +926,7 @@ class AgyAdapter(HarnessAdapter):
         try:
             yield session
         finally:
+            session.server.last_used_at = time.monotonic()
             session.lock.release()
 
     def _turn_result(
@@ -514,9 +987,12 @@ class AgyAdapter(HarnessAdapter):
     async def _cancel_turn(
         self,
         session: _Session,
-        prompt_task: asyncio.Future,
+        prompt_tasks: list[asyncio.Future],
     ) -> None:
-        """Ask the server to stop the turn and wait briefly for it to."""
+        """Ask the server to stop the turn and wait briefly for it to.
+
+        ``prompt_tasks`` are the turn's prompts that are not answered yet.
+        """
         for task in tuple(session.approvals):
             task.cancel()
         try:
@@ -525,9 +1001,10 @@ class AgyAdapter(HarnessAdapter):
             logger.debug("agy: cancel request failed", exc_info=True)
         try:
             async with asyncio.timeout(_CANCEL_GRACE_SECONDS):
-                await asyncio.gather(prompt_task, return_exceptions=True)
+                await asyncio.gather(*prompt_tasks, return_exceptions=True)
         except TimeoutError:
-            prompt_task.cancel()
+            for prompt_task in prompt_tasks:
+                prompt_task.cancel()
             async with self._session_lock:
                 others_running = any(
                     other.server is session.server
@@ -578,7 +1055,9 @@ class AgyAdapter(HarnessAdapter):
                     local_path = _local_path(attachment.path)
                     data = await read_bytes_async(local_path)
                     mime_type = (
-                        mimetypes.guess_type(local_path.name)[0] or "image/png"
+                        _sniff_image_mime(data)
+                        or mimetypes.guess_type(local_path.name)[0]
+                        or "image/png"
                     )
                     blocks.append(
                         image_block(
@@ -633,10 +1112,13 @@ class AgyAdapter(HarnessAdapter):
                             "agy: cancel on reset failed",
                             exc_info=True,
                         )
-                await self._close_acp_session(
-                    session.server,
-                    session.acp_id,
-                )
+                if session.server.session_id == session_id:
+                    await self._disconnect(session.server)
+                else:
+                    await self._close_acp_session(
+                        session.server,
+                        session.acp_id,
+                    )
             if acp_id is not None:
                 await write_json_atomic_async(
                     self._session_path,
@@ -660,46 +1142,97 @@ class AgyAdapter(HarnessAdapter):
             capabilities = HarnessRuntimeCapabilities()
         directory = str(cwd.resolve())
         skip_permissions = (
-            str(settings.get("permission_mode") or "") == BYPASS_PERMISSIONS
+            _effective_permission_mode(settings) == BYPASS_PERMISSIONS
         )
-        host_context, host_names = await _host_tools(session_id, settings)
+        has_bridged_mcp = any(
+            server.host_bridged for server in capabilities.mcp_servers
+        )
+        host_context, host_names = await _host_tools(
+            session_id,
+            settings,
+            need_context=has_bridged_mcp,
+        )
+        isolate_session = (
+            host_context is not None or bool(capabilities.mcp_servers)
+        )
+        server_session_id = session_id if isolate_session else ""
         key = (
             directory,
             capabilities.fingerprint,
             skip_permissions,
             host_names,
+            isolate_session,
         )
         while True:
+            auth_fp = await self._current_auth_fingerprint()
             async with self._session_lock:
-                server = await self._server(
-                    directory,
-                    skip_permissions=skip_permissions,
-                )
-                session = self._live.get(session_id)
-                if session is not None and session.key == key:
-                    return session
-                if session is None or not session.lock.locked():
-                    if session is not None:
-                        # The directory, the MCP servers or the approval
-                        # preset's server changed: reopen the same
-                        # conversation there.
-                        self._live.pop(session_id, None)
-                        self._by_acp_id.pop(session.acp_id, None)
-                        host_tools.unregister(session.host_token)
-                        await self._close_acp_session(
-                            session.server,
-                            session.acp_id,
+                existing = self._live.get(session_id)
+                if (
+                    existing is not None
+                    and existing.lock.locked()
+                    and (
+                        existing.key != key
+                        or (
+                            _auth_stale(existing.server, auth_fp)
+                            and not self._server_busy(
+                                existing.server,
+                                ignore_session=existing,
+                            )
                         )
-                    return await self._open_session(
-                        session_id=session_id,
-                        cwd=cwd,
-                        directory=directory,
-                        key=key,
-                        server=server,
-                        capabilities=capabilities,
-                        host_context=host_context,
                     )
-                busy = session
+                ):
+                    busy = existing
+                else:
+                    server = await self._server(
+                        directory,
+                        skip_permissions=skip_permissions,
+                        auth_fingerprint=auth_fp,
+                        session_id=server_session_id,
+                    )
+                    session = self._live.get(session_id)
+                    if (
+                        session is not None
+                        and session.key == key
+                        and session.server is server
+                    ):
+                        server.last_used_at = time.monotonic()
+                        return session
+                    if session is None or not session.lock.locked():
+                        if session is not None:
+                            # The directory, the MCP servers, the approval
+                            # preset's server or the active account changed:
+                            # reopen the same conversation there.
+                            self._live.pop(session_id, None)
+                            self._by_acp_id.pop(session.acp_id, None)
+                            host_tools.unregister(session.host_token)
+                            if session.server.session_id == session_id:
+                                # Tear down the dedicated process so old MCP
+                                # bridges/tokens never linger in agy's pool.
+                                reused_same = server is session.server
+                                await self._disconnect(session.server)
+                                if reused_same:
+                                    server = await self._server(
+                                        directory,
+                                        skip_permissions=skip_permissions,
+                                        auth_fingerprint=auth_fp,
+                                        session_id=server_session_id,
+                                    )
+                            else:
+                                await self._close_acp_session(
+                                    session.server,
+                                    session.acp_id,
+                                )
+                        return await self._open_session(
+                            session_id=session_id,
+                            cwd=cwd,
+                            directory=directory,
+                            key=key,
+                            server=server,
+                            capabilities=capabilities,
+                            host_context=host_context,
+                            offer_host_tools=bool(host_names),
+                        )
+                    busy = session
             # Wait for the active turn to finish before replacing its
             # session; never acquire session.lock inside _session_lock.
             async with busy.lock:
@@ -715,20 +1248,25 @@ class AgyAdapter(HarnessAdapter):
         server: _Server,
         capabilities: HarnessRuntimeCapabilities,
         host_context: host_tools.HostToolContext | None = None,
+        offer_host_tools: bool = True,
     ) -> _Session:
-        conn = server.conn
-        servers = mcp_servers(
-            capabilities,
-            allow_http=server.mcp_http,
-            allow_sse=server.mcp_sse,
-        )
         host_token = ""
+        bridge_url = ""
         if host_context is not None:
             host_token = host_tools.register(host_context)
-            servers.append(
-                host_tools_server(host_token, host_tools.bridge_url()),
-            )
+            bridge_url = host_tools.bridge_url()
         try:
+            servers = mcp_servers(
+                capabilities,
+                allow_http=server.mcp_http,
+                allow_sse=server.mcp_sse,
+                host_token=host_token,
+                host_bridge_url=bridge_url,
+            )
+            if host_token and offer_host_tools:
+                servers.append(
+                    host_tools_server(host_token, bridge_url),
+                )
             return await self._open_with(
                 session_id=session_id,
                 cwd=cwd,
@@ -994,21 +1532,125 @@ class AgyAdapter(HarnessAdapter):
     # The server process
     # ------------------------------------------------------------------
 
+    async def _current_auth_fingerprint(self) -> str:
+        fp = await async_agy_auth_fingerprint(self._auth_fingerprint)
+        if (
+            fp
+            and self._last_auth_fingerprint
+            and fp != self._last_auth_fingerprint
+        ):
+            self._account = None
+            self._account_checked_at = 0.0
+            self._probe_error = None
+            self._probe_failed_at = 0.0
+            self._catalog = []
+        if fp:
+            self._last_auth_fingerprint = fp
+        return fp
+
+    def _server_busy(
+        self,
+        server: _Server,
+        *,
+        ignore_session: _Session | None = None,
+    ) -> bool:
+        return any(
+            item.server is server
+            and item is not ignore_session
+            and (item.lock.locked() or item.queue is not None)
+            for item in self._live.values()
+        )
+
+    async def _evict_idle_isolated_servers(
+        self,
+        *,
+        keep_key: str = "",
+        reserve_slot: bool = False,
+    ) -> None:
+        """Disconnect dead, TTL-expired, or excess LRU idle isolated servers.
+
+        Call with ``_session_lock`` held.  Busy servers are never evicted;
+        evicted conversations keep their persisted ``acp_id`` so the next
+        turn resumes transparently.
+        """
+        now = time.monotonic()
+        idle: list[_Server] = []
+        for item in tuple(self._servers.values()):
+            if not item.session_id or item.key == keep_key:
+                continue
+            if self._server_busy(item):
+                continue
+            if not item.alive or (
+                self._idle_isolated_server_ttl > 0
+                and now - item.last_used_at >= self._idle_isolated_server_ttl
+            ):
+                logger.info(
+                    "agy: reaping idle isolated server for session %s",
+                    item.session_id[:40],
+                )
+                await self._disconnect(item)
+                continue
+            idle.append(item)
+        if self._max_idle_isolated_servers is None:
+            return
+        limit = max(
+            self._max_idle_isolated_servers - (1 if reserve_slot else 0),
+            0,
+        )
+        if len(idle) <= limit:
+            return
+        idle.sort(key=lambda item: item.last_used_at)
+        for victim in idle[: len(idle) - limit]:
+            logger.info(
+                "agy: evicting LRU idle isolated server for session %s "
+                "(cap=%d)",
+                victim.session_id[:40],
+                self._max_idle_isolated_servers,
+            )
+            await self._disconnect(victim)
+
     async def _server(
         self,
         directory: str,
         *,
         skip_permissions: bool = False,
         timeout: float = _CONNECT_TIMEOUT_SECONDS,
+        auth_fingerprint: str = "",
+        session_id: str = "",
     ) -> _Server:
         """Return the server started in ``directory``, starting it when
-        there is none or it has exited.  Call with the session lock held."""
-        key = _server_key(directory, skip_permissions)
+        there is none, it has exited, or an idle server belongs to another
+        account.  Call with the session lock held."""
+        key = _server_key(directory, skip_permissions, session_id=session_id)
         server = self._servers.get(key)
         if server is not None and server.alive:
-            return server
+            if _auth_stale(server, auth_fingerprint):
+                if not self._server_busy(server):
+                    logger.info(
+                        "agy: active account changed for %s; recycling "
+                        "agy acp server",
+                        directory,
+                    )
+                    await self._disconnect(server)
+                    server = None
+                else:
+                    server.last_used_at = time.monotonic()
+                    return server
+            else:
+                if auth_fingerprint and not server.auth_fingerprint:
+                    server.auth_fingerprint = auth_fingerprint
+                server.last_used_at = time.monotonic()
+                await self._evict_idle_isolated_servers(
+                    keep_key=key,
+                    reserve_slot=False,
+                )
+                return server
         if server is not None:
             await self._disconnect(server)
+        await self._evict_idle_isolated_servers(
+            keep_key=key,
+            reserve_slot=bool(session_id),
+        )
         resolution = self._require_resolution()
         stack = AsyncExitStack()
         try:
@@ -1067,6 +1709,9 @@ class AgyAdapter(HarnessAdapter):
             mcp_sse=bool(getattr(mcp_caps, "sse", False)),
             skip_permissions=skip_permissions,
             key=key,
+            auth_fingerprint=auth_fingerprint,
+            session_id=session_id,
+            last_used_at=time.monotonic(),
         )
         self._servers[key] = server
         return server
@@ -1093,6 +1738,7 @@ class AgyAdapter(HarnessAdapter):
         is logged in; a session nobody prompts leaves no conversation
         behind.
         """
+        auth_fp = await self._current_auth_fingerprint()
         fresh = (
             time.monotonic() - self._account_checked_at
             < _ACCOUNT_CACHE_SECONDS
@@ -1107,7 +1753,9 @@ class AgyAdapter(HarnessAdapter):
         ):
             raise self._probe_error
         try:
-            account = await self._probe_account_now()
+            account = await self._probe_account_now(
+                auth_fingerprint=auth_fp,
+            )
         except (OSError, RuntimeError, TimeoutError) as exc:
             self._probe_error = exc
             self._probe_failed_at = time.monotonic()
@@ -1115,12 +1763,27 @@ class AgyAdapter(HarnessAdapter):
         self._probe_error = None
         return account
 
-    async def _probe_account_now(self) -> dict[str, Any]:
+    async def _probe_account_now(
+        self,
+        *,
+        auth_fingerprint: str = "",
+    ) -> dict[str, Any]:
         async with self._session_lock:
-            # Any running server knows the account; none running means one
-            # is started in the adapter's own directory.
+            for item in tuple(self._servers.values()):
+                if (
+                    item.alive
+                    and _auth_stale(item, auth_fingerprint)
+                    and not self._server_busy(item)
+                ):
+                    await self._disconnect(item)
+            # Any non-stale running server knows the account; none running
+            # means one is started in the adapter's own directory.
             server = next(
-                (item for item in self._servers.values() if item.alive),
+                (
+                    item
+                    for item in self._servers.values()
+                    if item.alive and not _auth_stale(item, auth_fingerprint)
+                ),
                 None,
             )
             started_for_probe = server is None
@@ -1129,7 +1792,10 @@ class AgyAdapter(HarnessAdapter):
                 server = await self._server(
                     str(self._state_dir),
                     timeout=_PROBE_TIMEOUT_SECONDS,
+                    auth_fingerprint=auth_fingerprint,
                 )
+            elif auth_fingerprint and not server.auth_fingerprint:
+                server.auth_fingerprint = auth_fingerprint
             try:
                 async with asyncio.timeout(_PROBE_TIMEOUT_SECONDS):
                     response = await server.conn.new_session(
@@ -1273,6 +1939,11 @@ class AgyAdapter(HarnessAdapter):
             },
         )
         service = get_approval_service()
+        extra = {
+            k: context[k]
+            for k in ("channel_meta", "_channel_instance")
+            if context.get(k) is not None
+        }
         pending = await service.create_pending_summary(
             session_id=qwenpaw_session_id,
             root_session_id=str(
@@ -1283,6 +1954,7 @@ class AgyAdapter(HarnessAdapter):
             channel=str(context.get("channel") or "console"),
             agent_id=agent_id,
             summary=summary,
+            **({"extra": extra} if extra else {}),
         )
         decision = await service.wait_for_approval(
             pending,
@@ -1369,6 +2041,8 @@ def _clean_agy_env(
 async def _host_tools(
     session_id: str,
     settings: dict[str, Any],
+    *,
+    need_context: bool = False,
 ) -> tuple[host_tools.HostToolContext | None, tuple[str, ...]]:
     """The conversation QwenPaw's own tools would act for, and which of
     them the agent may use; nothing when it may use none."""
@@ -1376,6 +2050,7 @@ async def _host_tools(
     agent_id = str(request.get("agent_id") or "")
     if not agent_id:
         return None, ()
+    names: tuple[str, ...] = ()
     try:
         agent_config, agent_ids = await host_tools.load_agent(agent_id)
         names = tuple(host_tools.enabled_tools(agent_config, agent_ids))
@@ -1385,8 +2060,9 @@ async def _host_tools(
             agent_id,
             exc_info=True,
         )
-        return None, ()
-    if not names:
+        if not need_context:
+            return None, ()
+    if not names and not need_context:
         return None, ()
     return (
         host_tools.HostToolContext(
@@ -1416,9 +2092,131 @@ def _is_host_tool(session: _Session, tool_call: Any) -> bool:
     return _HOST_TOOL_TITLE.fullmatch(title) is not None
 
 
-def _server_key(directory: str, skip_permissions: bool) -> str:
-    """Where a server is kept: one per directory and kind."""
-    return f"{directory}\0unattended" if skip_permissions else directory
+def _server_key(
+    directory: str,
+    skip_permissions: bool,
+    *,
+    session_id: str = "",
+) -> str:
+    """Where a server is kept: one per directory, approval kind, and
+    (when isolated for per-session MCP/host-tools) session."""
+    base = f"{directory}\0unattended" if skip_permissions else directory
+    if session_id:
+        return f"{base}\0session:{session_id}"
+    return base
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(int(raw), 0)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        return default
+
+
+def _auth_stale(server: _Server, auth_fingerprint: str) -> bool:
+    """Whether an active-account change makes ``server`` belong to an old login."""
+    return bool(
+        auth_fingerprint
+        and server.auth_fingerprint
+        and server.auth_fingerprint != auth_fingerprint
+    )
+
+
+def _turn_answer(answered: list[_Prompt]) -> _Prompt:
+    """The prompt whose answer is the turn's: the one answered last.
+
+    A steer the CLI did not take is left out; the message that started the
+    turn is never one, so there is always an answer.
+    """
+    return next(prompt for prompt in reversed(answered) if not prompt.refused)
+
+
+def _watch_steer(
+    steer: SteerInbox | None,
+    queue: asyncio.Queue,
+) -> asyncio.Future | None:
+    """Mark in ``queue`` when a message for the running turn is waiting."""
+    if steer is None:
+        return None
+
+    async def watch() -> None:
+        try:
+            await steer.wait()
+        except Exception:  # pylint: disable=broad-except
+            # The turn goes on; what waits is sent when it has ended.
+            logger.warning(
+                "agy: looking for messages sent during the turn failed",
+                exc_info=True,
+            )
+            return
+        queue.put_nowait(_STEER)
+
+    return asyncio.ensure_future(watch())
+
+
+def _running_calls(
+    mapper: AgyEventMapper,
+    session: _Session,
+) -> dict[str, str]:
+    """The tool calls still in progress, each with a line that names it.
+
+    When a turn has ended these are what the CLI left running in the
+    background.  A command started to keep running, as a server is, is not
+    one of them.
+    """
+    running: dict[str, str] = {}
+    for call_id in mapper.unfinished():
+        known = session.tools.get(call_id) or {}
+        raw_input = known.get("raw_input")
+        if isinstance(raw_input, dict) and raw_input.get("IsDaemon") is True:
+            continue
+        running[call_id] = _running_item(known)
+    return running
+
+
+def _running_item(known: dict[str, Any]) -> str:
+    """Name one running tool call: the command line, or the tool and its
+    arguments."""
+    title = str(known.get("title") or "").strip()
+    summary = _input_summary(known.get("raw_input"))
+    if str(known.get("kind") or "") == "execute":
+        text = title or summary
+    else:
+        # agy titles a tool it has no kind for "Run <tool>".
+        text = f"{title.removeprefix('Run ').strip()} {summary}".strip()
+    text = " ".join(text.split()) or "a tool call"
+    if len(text) > _MAX_RUNNING_ITEM_CHARS:
+        text = text[:_MAX_RUNNING_ITEM_CHARS] + "…"
+    return f"`{text}`"
+
+
+def _with_command_note(prompt: str) -> str:
+    """The prompt, with the host's note when it starts with a CLI command
+    that needs one."""
+    if not prompt.startswith("/"):
+        return prompt
+    name, _, arguments = prompt[1:].partition(" ")
+    name = name.strip().lower()
+    note = _COMMAND_NOTES.get(name)
+    if note is None:
+        return prompt
+    first = arguments.split(None, 1)[0].lower() if arguments.strip() else ""
+    if first in _COMMAND_NOTE_EXEMPT.get(name, set()):
+        return prompt
+    return f"{prompt}\n\n{note}"
 
 
 def _session_meta(directory: Path) -> dict[str, Any]:
@@ -1428,12 +2226,40 @@ def _session_meta(directory: Path) -> dict[str, Any]:
     Reads files, so call it off the event loop.
     """
     sections = [_HOST_RULES]
+    rest = _agents_rest(directory)
+    if rest:
+        sections.append(
+            f"{_AGENTS_REST_RULES}\n\n<AGENTS.md-rest>\n{rest}\n"
+            "</AGENTS.md-rest>",
+        )
     memory = _workspace_memory(directory)
     if memory:
         sections.append(f"{_MEMORY_RULES}\n\n{memory}")
     return {
         "antigravity": {"systemPrompt": {"append": "\n\n".join(sections)}},
     }
+
+
+def _agents_rest(directory: Path) -> str:
+    """The part of the workspace's AGENTS.md that the CLI does not load."""
+    try:
+        data = (directory / _AGENTS_FILE).read_bytes()
+    except OSError:
+        return ""
+    if len(data) <= _CLI_AGENTS_BYTES:
+        return ""
+    # The CLI keeps whole lines: what it drops starts after the last line
+    # break inside its limit.
+    line_break = data.rfind(b"\n", 0, _CLI_AGENTS_BYTES)
+    start = line_break + 1 if line_break >= 0 else _CLI_AGENTS_BYTES
+    text = data[start:].decode("utf-8", errors="replace").strip()
+    if len(text) > _MAX_AGENTS_REST_CHARS:
+        text = (
+            text[:_MAX_AGENTS_REST_CHARS]
+            + f"\n… ({_AGENTS_FILE} is longer still; read the file for the "
+            "rest)"
+        )
+    return text
 
 
 def _workspace_memory(directory: Path) -> str:
@@ -1475,6 +2301,19 @@ def _request_error_text(exc: RequestError) -> str:
     if detail and detail not in text:
         text = f"{text}: {detail}"
     return text
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Detect image MIME type from magic bytes when available."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _local_path(path: Path) -> Path:

@@ -398,4 +398,36 @@ describe("AgentBackendFields", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("agent.backend.agyAuthHint")).toBeInTheDocument();
   });
+
+  it("defaults approval preset to full-access when agent approval_level is OFF", async () => {
+    let capturedForm: ReturnType<typeof Form.useForm>[0] | undefined;
+
+    function OffApprovalForm() {
+      const [form] = Form.useForm();
+      capturedForm = form;
+      return (
+        <Form
+          form={form}
+          initialValues={{
+            backend: "qwenpaw",
+            approval_level: "OFF",
+            backend_settings: {},
+          }}
+        >
+          <AgentBackendFields form={form} open />
+        </Form>
+      );
+    }
+
+    renderWithProviders(<OffApprovalForm />);
+    fireEvent.click(screen.getByText("agent.backend.thirdPartyTitle"));
+    fireEvent.click(screen.getByText("Antigravity"));
+
+    await waitFor(() => {
+      expect(capturedForm?.getFieldValue("backend")).toBe("agy");
+      expect(
+        capturedForm?.getFieldValue(["backend_settings", "permission_mode"]),
+      ).toBe("bypassPermissions");
+    });
+  });
 });

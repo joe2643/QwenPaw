@@ -53,6 +53,7 @@ import api from "../../../../../api";
 import { useTranslation } from "react-i18next";
 import { getLocalizedTestConnectionMessage } from "./testConnectionMessage";
 import { getValidApiKeyPrefixes } from "../../apiKeyValidation";
+import { usesExternalCredentials } from "../../utils";
 import styles from "../../index.module.less";
 import { ProviderConnectionFields } from "./ProviderConnectionFields";
 import { ProviderApiKeyLink } from "../ProviderApiKeyLink";
@@ -726,6 +727,7 @@ export function ProviderConfigModal({
   const isClaudeOAuth = provider.id === "claude-oauth";
   const isCodexOAuth = provider.id === "codex-oauth";
   const isOAuthProvider = isClaudeOAuth || isCodexOAuth;
+  const isExternalCredentialProvider = usesExternalCredentials(provider);
   const apiKeyHint =
     typeof provider.meta?.api_key_hint === "string"
       ? (provider.meta!.api_key_hint as string)
@@ -1181,7 +1183,7 @@ export function ProviderConfigModal({
       footer={
         <div className={styles.modalFooter}>
           <div className={styles.modalFooterLeft}>
-            {provider.api_key && !isOAuthProvider && (
+            {provider.api_key && !isExternalCredentialProvider && (
               <Button danger size="small" onClick={handleRevoke}>
                 {t("models.revokeAuthorization")}
               </Button>
@@ -1367,6 +1369,10 @@ export function ProviderConfigModal({
                     }}
                   />
                 )}
+              </Form.Item>
+            ) : isExternalCredentialProvider ? (
+              <Form.Item label={t("models.apiKey")} extra={apiKeyHint}>
+                <Input disabled value={t("models.notRequired")} />
               </Form.Item>
             ) : undefined
           }

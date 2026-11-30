@@ -2433,3 +2433,61 @@ class ChannelManager:  # pylint: disable=too-many-public-methods
             [TextContent(type=ContentType.TEXT, text=text)],
             merged_meta,
         )
+
+    async def _invoke_group_admin_method(
+        self,
+        channel: str,
+        method_name: str,
+        action_desc: str,
+        group_jid: str,
+        **kwargs: Any,
+    ) -> str:
+        """Look up a channel and invoke a group-admin capability method."""
+        ch = await self.get_channel(channel.lower())
+        if not ch:
+            raise KeyError(f"channel not found: {channel}")
+
+        setter = getattr(ch, method_name, None)
+        if not callable(setter):
+            raise NotImplementedError(
+                f"Channel '{channel}' does not support {action_desc}",
+            )
+
+        ch_name = getattr(ch, "channel", channel)
+        logger.info(
+            "channel %s: channel=%s group_jid=%s",
+            method_name,
+            ch_name,
+            (group_jid or "")[:60],
+        )
+        return await setter(group_jid=group_jid, **kwargs)
+
+    async def set_group_photo(
+        self,
+        channel: str,
+        group_jid: str,
+        image_path: str,
+    ) -> str:
+        """Update a group's photo/icon on a channel that supports it."""
+        return await self._invoke_group_admin_method(
+            channel=channel,
+            method_name="set_group_photo",
+            action_desc="setting group photos",
+            group_jid=group_jid,
+            image_path=image_path,
+        )
+
+    async def set_group_name(
+        self,
+        channel: str,
+        group_jid: str,
+        name: str,
+    ) -> str:
+        """Update a group's name/subject on a channel that supports it."""
+        return await self._invoke_group_admin_method(
+            channel=channel,
+            method_name="set_group_name",
+            action_desc="setting group names",
+            group_jid=group_jid,
+            name=name,
+        )

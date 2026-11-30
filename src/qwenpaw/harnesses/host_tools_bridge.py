@@ -24,6 +24,7 @@ from mcp.server.stdio import stdio_server
 
 URL_ENV = "QWENPAW_HOST_TOOLS_URL"
 TOKEN_ENV = "QWENPAW_HOST_TOOLS_TOKEN"
+SERVER_NAME_ENV = "QWENPAW_HOST_TOOLS_SERVER_NAME"
 TOKEN_HEADER = "X-QwenPaw-Host-Tools-Token"
 # Talking to another agent can take as long as that agent's turn; the
 # QwenPaw side applies each tool's own time limit.
@@ -31,9 +32,13 @@ _CALL_TIMEOUT = httpx.Timeout(None, connect=10.0)
 _LIST_TIMEOUT = httpx.Timeout(30.0, connect=10.0)
 
 
-def build_server(url: str, token: str) -> Server:
+def build_server(
+    url: str,
+    token: str,
+    server_name: str = "qwenpaw",
+) -> Server:
     """An MCP server whose tools live at ``url``."""
-    server: Server = Server("qwenpaw")
+    server: Server = Server(server_name or "qwenpaw")
     headers = {TOKEN_HEADER: token}
 
     def client(timeout: httpx.Timeout) -> httpx.AsyncClient:
@@ -87,7 +92,11 @@ def build_server(url: str, token: str) -> Server:
 
 async def main() -> None:
     """Serve the tools over stdio until the backend closes the pipe."""
-    server = build_server(os.environ[URL_ENV], os.environ[TOKEN_ENV])
+    server = build_server(
+        os.environ[URL_ENV],
+        os.environ[TOKEN_ENV],
+        os.environ.get(SERVER_NAME_ENV) or "qwenpaw",
+    )
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
             read_stream,

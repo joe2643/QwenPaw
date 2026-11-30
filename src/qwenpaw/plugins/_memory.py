@@ -91,6 +91,8 @@ def register(plugin, spec):
                     if not callable(getattr(self._backend, method, None)):
                         raise SDKError(f"Memory backend requires {method}()")
                 await plugin._call(self._backend.start, self._sdk_public)
+            # What the previous instance could not finish before it stopped.
+            await self.resume_saved_auto_memory()
 
         async def memory_search(self, query, max_results=5, **kwargs):
             from agentscope.tool import ToolChunk

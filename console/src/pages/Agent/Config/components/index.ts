@@ -8,6 +8,5 @@ export { ReMeLightMemoryCard } from "./ReMeLightMemoryCard";
 export { EmbeddingModelCard } from "./EmbeddingModelCard";
 export { ToolExecutionLevelCard } from "./ToolExecutionLevelCard";
 export { FallbackVideoModelCard } from "./FallbackVideoModelCard";
-export { FallbackLlmModelCard } from "./FallbackLlmModelCard";
 export { FallbackImageModelCard } from "./FallbackImageModelCard";
 export { SteerCard } from "./SteerCard";

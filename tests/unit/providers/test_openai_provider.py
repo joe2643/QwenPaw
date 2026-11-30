@@ -710,6 +710,52 @@ def test_model_generate_kwargs_sets_request_limit() -> None:
     assert kwargs["max_tokens"] == 2048
 
 
+def test_offered_model_uses_its_own_settings() -> None:
+    """A model the provider offers but nobody selected keeps the settings
+    it was listed with instead of running on the provider-wide default."""
+    provider = _make_provider()
+    provider.generate_kwargs = {"max_tokens": 8192, "temperature": 0.2}
+    provider.discovered_models = [
+        ModelInfo(
+            id="offered",
+            name="Offered",
+            generate_kwargs={"max_tokens": 32000},
+        ),
+    ]
+
+    kwargs = provider.get_effective_generate_kwargs("offered")
+
+    assert kwargs["max_tokens"] == 32000
+    assert kwargs["temperature"] == 0.2
+    # Nothing listed for it at all: the provider-wide settings.
+    assert provider.get_effective_generate_kwargs("unlisted")[
+        "max_tokens"
+    ] == 8192
+
+
+def test_selected_model_settings_win_over_the_offered_copy() -> None:
+    provider = _make_provider()
+    provider.generate_kwargs = {"max_tokens": 8192}
+    provider.extra_models = [
+        ModelInfo(
+            id="both",
+            name="Both",
+            generate_kwargs={"max_tokens": 128000},
+        ),
+    ]
+    provider.discovered_models = [
+        ModelInfo(
+            id="both",
+            name="Both",
+            generate_kwargs={"max_tokens": 32000},
+        ),
+    ]
+
+    kwargs = provider.get_effective_generate_kwargs("both")
+
+    assert kwargs["max_tokens"] == 128000
+
+
 def test_get_model_does_not_send_discovered_output_capability() -> None:
     provider = _make_provider()
     provider.models = [

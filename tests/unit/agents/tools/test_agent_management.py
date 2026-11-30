@@ -2532,3 +2532,83 @@ async def test_submit_to_agent_notify_none_still_enables_wakeup(monkeypatch):
     assert captured["payload"]["notify_on_finish"]["session_id"] == (
         "caller-session"
     )
+
+
+# ---------------------------------------------------------------------
+# submit_to_agent(command=...): a backend's own command for the task
+# ---------------------------------------------------------------------
+
+
+def _target_on(monkeypatch, backend: str) -> None:
+    from types import SimpleNamespace
+
+    from qwenpaw.config import config as config_module
+
+    monkeypatch.setattr(
+        config_module,
+        "load_agent_config",
+        lambda _agent_id: SimpleNamespace(backend=backend),
+    )
+
+
+@pytest.mark.asyncio
+async def test_submit_with_a_backend_command_puts_it_before_the_identity(
+    monkeypatch,
+):
+    """Antigravity takes ``/swarm`` only from the very start of a message,
+    and this tool puts the caller's identity first: the command has to go
+    in front of that prefix."""
+    captured = _capture_submit(monkeypatch)
+    _target_on(monkeypatch, "agy")
+
+    response = await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="fix the three parsers",
+        command="swarm",
+    )
+
+    sent = captured["payload"]["input"][0]["content"][0]["text"]
+    assert sent == "/swarm [Agent default requesting] fix the three parsers"
+    assert "[TASK_ID: task-xyz]" in response.content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "command", "reason"),
+    [
+        ("qwenpaw", "swarm", "QwenPaw's own runtime"),
+        ("codex", "swarm", "no /swarm command"),
+        ("agy", "teamwork", "available: swarm"),
+    ],
+)
+async def test_submit_refuses_a_command_the_target_cannot_run(
+    monkeypatch,
+    backend,
+    command,
+    reason,
+):
+    captured = _capture_submit(monkeypatch)
+    _target_on(monkeypatch, backend)
+
+    response = await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="fix the three parsers",
+        command=command,
+    )
+
+    text = response.content[0].text
+    assert text.startswith("ERROR:") and reason in text
+    assert "payload" not in captured
+
+
+@pytest.mark.asyncio
+async def test_submit_without_a_command_is_unchanged(monkeypatch):
+    captured = _capture_submit(monkeypatch)
+
+    await agent_management.submit_to_agent(
+        to_agent="worker",
+        text="fix the three parsers",
+    )
+
+    sent = captured["payload"]["input"][0]["content"][0]["text"]
+    assert sent == "[Agent default requesting] fix the three parsers"

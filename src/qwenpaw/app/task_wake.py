@@ -192,13 +192,72 @@ def build_notification(
         )
     lines.extend(
         [
-            "Act on it now: continue the work it was for, or report it to "
-            "the user. If you have already reported this result, do not "
-            "repeat it.",
+            # Left to choose between continuing and reporting, an agent
+            # checked the result, went on working and never said the task
+            # had finished; messages that arrived during that turn then
+            # took over its reply.  So the report comes first and is not
+            # optional.
+            "First send the people in this conversation one or two "
+            "sentences: that this task has finished, and what came out of "
+            "it. Do that before any other step, and say so if you have "
+            "not checked the result yet. Messages that arrive during this "
+            "turn do not replace this report: answer them as well. Then "
+            "continue the work the task was for. If you have already "
+            "reported this result, do not repeat it.",
             "</system-notification>",
         ],
     )
     return "\n".join(lines)
+
+
+def build_resume_notice() -> str:
+    """The message a conversation receives after the system stopped its
+    turn to apply a configuration change."""
+    return "\n".join(
+        [
+            "<system-notification>",
+            "The system stopped your previous turn in this conversation "
+            "before it finished, because this agent's configuration was "
+            "switched (for example to another backend). This notice comes "
+            "from the system, not from the user.",
+            "",
+            "Steps of that turn that were not saved before the stop may be "
+            "missing from what you see now. Tell the people in this "
+            "conversation in one sentence that you were interrupted and "
+            "are picking the work up again, then continue what that turn "
+            "was doing. If it had already finished everything, say so "
+            "briefly instead of repeating it.",
+            "</system-notification>",
+        ],
+    )
+
+
+def wake_target_for_request(agent_id: str, request: Any) -> WakeTarget | None:
+    """The conversation a channel request belongs to, as a wake target.
+
+    None when the request names no conversation.  The depth is the one the
+    request already carries: waking a stopped turn continues that turn, it
+    is not a further step in a chain of wake-ups.
+    """
+    session_id = str(getattr(request, "session_id", "") or "").strip()
+    channel = str(getattr(request, "channel", "") or "").strip()
+    if not agent_id or not session_id or not channel:
+        return None
+    meta = getattr(request, "channel_meta", None)
+    meta = _json_safe(meta) if isinstance(meta, dict) else {}
+    try:
+        depth = int(meta.get(WAKE_DEPTH_KEY) or 0)
+    except (TypeError, ValueError):
+        depth = 0
+    return WakeTarget(
+        agent_id=agent_id,
+        session_id=session_id,
+        user_id=str(getattr(request, "user_id", "") or "").strip()
+        or session_id,
+        channel=channel,
+        channel_meta=meta,
+        depth=max(depth, 1),
+    )
 
 
 def _neutralised(text: str) -> str:
@@ -263,7 +322,9 @@ def schedule_wake(manager: Any, target: WakeTarget, text: str) -> None:
             target.depth,
         )
 
-    task = asyncio.create_task(run())
+    from ..modes.coding.code_mode import detached_context
+
+    task = asyncio.create_task(run(), context=detached_context())
     _deliveries.add(task)
     task.add_done_callback(_deliveries.discard)
 
@@ -272,6 +333,11 @@ async def deliver_wake(manager: Any, target: WakeTarget, text: str) -> str:
     """Put the notice on the target conversation; say how it was taken."""
     from ..schemas import ContentType, TextContent
 
+    # An agent that is moving onto Scroll history refuses requests: wait
+    # for the move, or the notice would be lost.
+    wait = getattr(manager, "wait_for_history_switch", None)
+    if wait is not None:
+        await wait(target.agent_id)
     workspace = await manager.get_agent(target.agent_id)
     channels = workspace.channel_manager
     channel = await channels.get_channel(target.channel)
@@ -376,6 +442,7 @@ async def _wake_console(
             max_concurrent_runs=1 if waited is not None else 2,
             owner=workspace,
             on_finished=workspace.chat_manager.mark_chat_finished,
+            resume_target=target,
         )
         if is_new:
             # Nobody is reading this run's stream: drain it so the run is
@@ -397,7 +464,9 @@ __all__ = [
     "WAKE_DEPTH_KEY",
     "WakeTarget",
     "build_notification",
+    "build_resume_notice",
     "current_wake_target",
     "deliver_wake",
     "schedule_wake",
+    "wake_target_for_request",
 ]

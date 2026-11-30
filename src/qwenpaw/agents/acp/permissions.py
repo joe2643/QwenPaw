@@ -16,11 +16,15 @@ from .core import SuspendedPermission
 # ``ACPHostedClient._tool_detail`` and in ``_TOOL_FILE_PARAMS``.
 _PATH_ARG_KEYS = (
     "path",
+    "Path",
     "file_path",
     "filePath",
     "abs_path",
     "absolute_path",
     "target_file",
+    "TargetFile",
+    "SearchPath",
+    "DirectoryPath",
     "notebook_path",
     "old_path",
     "new_path",
@@ -74,9 +78,10 @@ def _json_object(text: str) -> dict[str, Any] | None:
 
 def _command_from_args(args: dict[str, Any]) -> str | None:
     """Return the shell command described by tool arguments, if any."""
-    command = args.get("command")
-    if isinstance(command, str) and command.strip():
-        return command.strip()
+    for cmd_key in ("command", "CommandLine", "command_line"):
+        command = args.get(cmd_key)
+        if isinstance(command, str) and command.strip():
+            return command.strip()
     argv = args.get("args") or args.get("argv")
     if isinstance(argv, list):
         parts = [str(item).strip() for item in argv if str(item).strip()]

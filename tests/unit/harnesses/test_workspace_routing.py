@@ -154,3 +154,56 @@ async def test_portability_adaptation_cannot_route_to_harness(
         _ = [item async for item in workspace.stream_query(request)]
 
     assert runtime.call is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        ("agy", {"permission_mode": "bypassPermissions"}),
+        (
+            "codex",
+            {
+                "sandbox": "danger-full-access",
+                "approval_policy": "never",
+            },
+        ),
+    ],
+)
+async def test_approval_level_off_injects_full_access_and_channel_instance(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    expected: dict[str, str],
+) -> None:
+    monkeypatch.setattr(
+        "qwenpaw.app.workspace.workspace.load_agent_config",
+        lambda _agent_id: SimpleNamespace(
+            backend=backend,
+            backend_settings={},
+            approval_level="OFF",
+        ),
+    )
+    workspace = Workspace("default", str(tmp_path / "workspace"))
+    runtime = FakeHarnessRuntime()
+    workspace._harness_runtime = runtime
+    channel_instance = object()
+    request = SimpleNamespace(
+        request_context={},
+        session_id="wa-1",
+        user_id="user-1",
+        channel="whatsapp",
+        channel_meta={"chat_id": "group-1"},
+        channel_instance=channel_instance,
+    )
+
+    output = [item async for item in workspace.stream_query(request)]
+
+    assert output == ["harness-output"]
+    assert runtime.call is not None
+    settings = runtime.call["settings"]
+    for key, value in expected.items():
+        assert settings[key] == value
+    assert settings["_request_context"]["_channel_instance"] is (
+        channel_instance
+    )

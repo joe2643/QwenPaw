@@ -698,3 +698,52 @@ class TestQueueCancellationFindsChildRun:
 
         assert await tracker.request_stop("chat-1", reason="user") is True
         assert await tracker.get_status("chat-1") == "idle"
+
+
+@pytest.mark.asyncio
+async def test_a_channel_turn_is_started_with_its_conversation(base_channel):
+    """The tracker is told which conversation a turn answers, so the turn
+    can be woken again if the system has to stop it."""
+    from types import SimpleNamespace
+
+    from qwenpaw.app.task_wake import WakeTarget
+
+    attach_calls: list = []
+
+    async def mock_attach_or_start(*args, **kwargs):
+        attach_calls.append((args, kwargs))
+        return (MagicMock(), False)
+
+    mock_workspace = MagicMock()
+    mock_workspace.agent_id = "default"
+    mock_workspace.config.running = MagicMock(same_session_mode="parallel")
+    mock_workspace.chat_manager = AsyncMock()
+    mock_workspace.chat_manager.get_or_create_chat.return_value = MagicMock(
+        id="chat-1",
+    )
+    mock_workspace.task_tracker = MagicMock()
+    mock_workspace.task_tracker.attach_or_start = mock_attach_or_start
+    mock_workspace.task_tracker.detach_subscriber = AsyncMock()
+    base_channel.set_workspace(mock_workspace)
+    request = SimpleNamespace(
+        session_id="whatsapp:group:1@g.us",
+        user_id="+100",
+        channel="whatsapp",
+        channel_meta={"chat_jid": "1@g.us", "is_group": True},
+    )
+
+    with patch.object(
+        base_channel,
+        "_extract_chat_name",
+        return_value="Group Chat",
+    ):
+        await base_channel._consume_with_tracker(request, {})
+
+    assert attach_calls[0][1]["resume_target"] == WakeTarget(
+        agent_id="default",
+        session_id="whatsapp:group:1@g.us",
+        user_id="+100",
+        channel="whatsapp",
+        channel_meta={"chat_jid": "1@g.us", "is_group": True},
+        depth=1,
+    )

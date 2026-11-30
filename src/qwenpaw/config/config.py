@@ -268,6 +268,13 @@ def _get_default_acp_agents() -> Dict[str, ACPAgentConfig]:
             trusted=True,
             tool_parse_mode="call_detail",
         ),
+        "agy": ACPAgentConfig(
+            enabled=True,
+            command="agy",
+            args=["acp"],
+            trusted=True,
+            tool_parse_mode="call_detail",
+        ),
     }
 
 
@@ -2838,15 +2845,6 @@ class AgentProfileConfig(BaseModel):
             "ImageBlock and returns the response as text."
         ),
     )
-    fallback_llm_model: Optional["ModelSlotConfig"] = Field(
-        default=None,
-        description=(
-            "Fallback chat model used when the active model still fails "
-            "after its full retry budget (provider outage, sustained "
-            "5xx).  Wired into agentscope ``ModelConfig.fallback_model`` "
-            "so ``_call_model`` fails over automatically mid-turn."
-        ),
-    )
     fallback_models: List["ModelSlotConfig"] = Field(
         default_factory=list,
         description="Ordered chat model fallback chain for transient failures",
@@ -2871,6 +2869,34 @@ class AgentProfileConfig(BaseModel):
         "budget",
     ] = f"inherit"
     thinking_budget: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def migrate_legacy_fallback_llm_model(cls, data: Any) -> Any:
+        """Move the fork's old single fallback slot into ``fallback_models``.
+
+        ``fallback_llm_model`` was a fork-only failover that covered chat
+        turns alone.  The chain in ``fallback_models`` replaced it; without
+        this an agent file written before the switch would lose its
+        fallback silently (unknown keys are ignored).
+        """
+        if not isinstance(data, dict) or "fallback_llm_model" not in data:
+            return data
+        data = dict(data)
+        legacy = data.pop("fallback_llm_model")
+        if (
+            not data.get("fallback_models")
+            and isinstance(legacy, dict)
+            and legacy.get("provider_id")
+            and legacy.get("model")
+        ):
+            data["fallback_models"] = [
+                {
+                    "provider_id": legacy["provider_id"],
+                    "model": legacy["model"],
+                },
+            ]
+        return data
 
     @model_validator(mode=f"after")
     def validate_thinking_budget(self):

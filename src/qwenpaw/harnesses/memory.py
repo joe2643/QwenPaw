@@ -28,8 +28,8 @@ class HarnessMemoryFeed:
     reach the interval in any of them.
 
     What waits for the interval is held in memory only, so it never grows
-    past one interval; :meth:`flush` hands it over before the memory
-    manager is closed.
+    past one interval; :meth:`hand_over` leaves it for the agent's next
+    instance before the memory manager is closed.
     """
 
     def __init__(self, workspace: Any) -> None:
@@ -72,26 +72,68 @@ class HarnessMemoryFeed:
         if manager is None:
             return
         for session_id, turns in pending.items():
-            try:
-                manager.submit_auto_memory(
-                    [
-                        Msg.model_validate(message)
-                        for turn in turns
-                        for message in turn
-                    ],
-                    trigger="harness",
-                    session_id=session_id,
-                )
-            except Exception:  # pylint: disable=broad-except
-                # For example the worker is shutting down.  Memory is a
-                # by-product: losing a batch must not fail a turn.
-                logger.warning(
-                    "harness memory: auto-memory was not accepted for "
-                    "session %s (%d turn(s))",
-                    session_id,
-                    len(turns),
-                    exc_info=True,
-                )
+            self._submit(manager, session_id, turns)
+
+    async def hand_over(self) -> None:
+        """Leave every held turn for the next instance of this agent.
+
+        For an agent that is stopping.  Auto-memory is a model call, and
+        one started now would be cut short by the shutdown, so the memory
+        manager writes the turns down and the next instance runs them.  A
+        manager that cannot do that gets them submitted as usual.
+        """
+        manager = self._manager()
+        pending, self._pending = self._pending, {}
+        if manager is None:
+            return
+        defer = getattr(manager, "defer_auto_memory", None)
+        for session_id, turns in pending.items():
+            deferred = False
+            if defer is not None:
+                try:
+                    deferred = await defer(
+                        self._messages(turns),
+                        trigger="harness",
+                        session_id=session_id,
+                    )
+                except Exception:  # pylint: disable=broad-except
+                    logger.warning(
+                        "harness memory: turns of session %s could not be "
+                        "left for the next start",
+                        session_id,
+                        exc_info=True,
+                    )
+            if not deferred:
+                self._submit(manager, session_id, turns)
+
+    @staticmethod
+    def _messages(turns: list[list[dict[str, Any]]]) -> list[Msg]:
+        return [
+            Msg.model_validate(message) for turn in turns for message in turn
+        ]
+
+    def _submit(
+        self,
+        manager: Any,
+        session_id: str,
+        turns: list[list[dict[str, Any]]],
+    ) -> None:
+        try:
+            manager.submit_auto_memory(
+                self._messages(turns),
+                trigger="harness",
+                session_id=session_id,
+            )
+        except Exception:  # pylint: disable=broad-except
+            # For example the worker is shutting down.  Memory is a
+            # by-product: losing a batch must not fail a turn.
+            logger.warning(
+                "harness memory: auto-memory was not accepted for "
+                "session %s (%d turn(s))",
+                session_id,
+                len(turns),
+                exc_info=True,
+            )
 
     def _manager(self) -> Any:
         manager = getattr(self._workspace, "memory_manager", None)

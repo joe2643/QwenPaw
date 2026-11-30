@@ -4210,6 +4210,11 @@ export default function ChatPage() {
                 backend={selectedAgentBackend}
                 sessionId={queueKey}
                 presets={approvalPresets}
+                defaultSettings={selectedAgentInfo?.backend_approval_settings}
+                defaultApprovalLevel={
+                  selectedAgentInfo?.approval_level ??
+                  runningConfigApprovalLevel
+                }
                 className={isMobile ? styles.mobileComposerControl : undefined}
                 compact={isMobile}
                 onChange={(settings) => {
@@ -4575,6 +4580,8 @@ export default function ChatPage() {
     handleDecisionConfiguredChange,
     selectedAgent,
     selectedAgentBackend,
+    selectedAgentInfo?.approval_level,
+    selectedAgentInfo?.backend_approval_settings,
     backendCapabilities,
     backendCommands,
     approvalPresets,

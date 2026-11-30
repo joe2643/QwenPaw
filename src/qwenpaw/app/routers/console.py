@@ -10,8 +10,10 @@ import math
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, AsyncGenerator, Dict, Optional, Union
 
 from fastapi import (
@@ -31,6 +33,7 @@ from qwenpaw.schemas import (
 )
 from qwenpaw.tool_calls import CancelReason
 from qwenpaw.utils.timeout import resolve_stream_task_timeout
+from ...modes.coding.code_mode import detached_context
 from ...providers.thinking import ThinkingPreference
 from ...services.session_thinking import (
     decision_model_configured,
@@ -42,7 +45,12 @@ from ...config.config import ModelSlotConfig, load_agent_config
 from ...utils.io_utils import run_sync_io
 from ...utils.logging import LOG_FILE_PATH, sanitize_log_value
 from ..agent_context import get_agent_for_request
-from ..task_wake import WakeTarget, build_notification, schedule_wake
+from ..task_wake import (
+    WakeTarget,
+    build_notification,
+    schedule_wake,
+    wake_target_for_request,
+)
 from ..approvals.display import approval_display_fields
 from ..chats.models import ChatUpdate
 from ..chats.title_generator import generate_and_update_title
@@ -622,6 +630,16 @@ async def post_console_chat(
                 ),
                 owner=workspace,
                 on_finished=workspace.chat_manager.mark_chat_finished,
+                # Woken again if the system has to stop this turn.
+                resume_target=wake_target_for_request(
+                    workspace.agent_id,
+                    SimpleNamespace(
+                        session_id=session_id,
+                        user_id=native_payload["sender_id"],
+                        channel="console",
+                        channel_meta=native_payload["meta"],
+                    ),
+                ),
             )
             if not is_new_run:
                 # Saturated: the message would be dropped while the
@@ -1420,7 +1438,7 @@ async def post_console_chat_task(
                 "output": [],
             }
 
-    atask = asyncio.create_task(_run())
+    atask = asyncio.create_task(_run(), context=detached_context())
     bg.asyncio_task = atask
 
     async def _timeout_guard() -> None:
@@ -1433,13 +1451,19 @@ async def post_console_chat_task(
             timed_out = True
             atask.cancel()
 
-    guard_task = asyncio.create_task(_timeout_guard())
+    guard_task = asyncio.create_task(
+        _timeout_guard(),
+        context=detached_context(),
+    )
 
     def _stop_timeout_guard(_task: asyncio.Task) -> None:
         if not guard_task.done():
             guard_task.cancel()
 
-    atask.add_done_callback(_stop_timeout_guard)
+    atask.add_done_callback(
+        _stop_timeout_guard,
+        context=detached_context(),
+    )
 
     will_notify = wake_target is not None and agent_manager is not None
 
@@ -1468,10 +1492,152 @@ async def post_console_chat_task(
         )
 
     if will_notify:
-        atask.add_done_callback(_notify_submitter)
+        atask.add_done_callback(
+            _notify_submitter,
+            context=detached_context(),
+        )
 
     async with _bg_lock:
         _bg_tasks[task_id] = bg
+
+    return {
+        "task_id": task_id,
+        "timeout": effective_timeout,
+        "notify": will_notify,
+    }
+
+
+async def submit_background_coroutine_task(
+    coro_factory: Callable[[], Awaitable[tuple[str, bool]]],
+    *,
+    worker_label: str,
+    session_id: str = "",
+    timeout_seconds: int | float | None = None,
+    wake_target: Optional[WakeTarget] = None,
+    agent_manager: Any = None,
+) -> Dict[str, Any]:
+    """Run an async tool/RPC coroutine as a tracked background task.
+
+    Stores the task in ``_bg_tasks`` so ``check_agent_task(task_id=...)`` can
+    inspect progress or retrieve full output, and wakes ``wake_target`` via
+    :func:`schedule_wake` when the coroutine finishes.
+    """
+    effective_timeout = _resolve_effective_stream_task_timeout(timeout_seconds)
+    task_id = f"task-{uuid.uuid4().hex[:12]}"
+    if agent_manager is None and wake_target is not None:
+        from ..multi_agent_manager import get_registered_multi_agent_manager
+
+        agent_manager = get_registered_multi_agent_manager()
+
+    bg = _BackgroundTask(
+        status="running",
+        started_at=time.time(),
+    )
+    timed_out = False
+
+    async with _bg_lock:
+        _bg_tasks[task_id] = bg
+
+    async def _run() -> None:
+        try:
+            text, is_error = await coro_factory()
+        except asyncio.CancelledError:
+            cancel_error = _background_task_cancel_error(
+                timed_out=timed_out,
+                timeout_seconds=effective_timeout,
+            )
+            bg.status = "finished"
+            bg.finished_at = time.time()
+            bg.result = {
+                "status": "failed",
+                "session_id": session_id,
+                "error": cancel_error,
+            }
+            return
+        except Exception as exc:  # pylint: disable=broad-except
+            bg.status = "finished"
+            bg.finished_at = time.time()
+            bg.result = {
+                "status": "failed",
+                "session_id": session_id,
+                "error": {"message": str(exc) or "Background task failed"},
+            }
+            return
+
+        bg.status = "finished"
+        bg.finished_at = time.time()
+        if is_error:
+            bg.result = {
+                "status": "failed",
+                "session_id": session_id,
+                "error": {"message": text or "Tool returned an error"},
+            }
+        else:
+            bg.result = {
+                "status": "completed",
+                "session_id": session_id,
+                "output": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": text}],
+                    },
+                ],
+            }
+
+    atask = asyncio.create_task(_run(), context=detached_context())
+    bg.asyncio_task = atask
+
+    async def _timeout_guard() -> None:
+        nonlocal timed_out
+        try:
+            await asyncio.sleep(effective_timeout)
+        except asyncio.CancelledError:
+            return
+        if not atask.done():
+            timed_out = True
+            atask.cancel()
+
+    guard_task = asyncio.create_task(
+        _timeout_guard(),
+        context=detached_context(),
+    )
+
+    def _stop_timeout_guard(_task: asyncio.Task) -> None:
+        if not guard_task.done():
+            guard_task.cancel()
+
+    atask.add_done_callback(
+        _stop_timeout_guard,
+        context=detached_context(),
+    )
+
+    will_notify = wake_target is not None and agent_manager is not None
+
+    def _notify_submitter(_task: asyncio.Task) -> None:
+        if bg.status != "finished":
+            return
+        elapsed = (
+            bg.finished_at - bg.started_at
+            if bg.finished_at and bg.started_at
+            else None
+        )
+        schedule_wake(
+            agent_manager,
+            wake_target,
+            build_notification(
+                task_id=task_id,
+                worker_agent=worker_label,
+                result=bg.result,
+                elapsed_seconds=elapsed,
+            ),
+        )
+
+    if will_notify:
+        atask.add_done_callback(
+            _notify_submitter,
+            context=detached_context(),
+        )
 
     return {
         "task_id": task_id,

@@ -93,6 +93,8 @@ class AgentSummary(BaseModel):
     backend_capabilities: dict[str, Any] = Field(default_factory=dict)
     backend_model: str | None = None
     backend_reasoning_effort: str | None = None
+    backend_approval_settings: dict[str, Any] = Field(default_factory=dict)
+    approval_level: str = "AUTO"
     active_model: ModelSlotConfig | None = None
     managed_by_app: str | None = None
     available_in_chat: bool = True
@@ -558,6 +560,22 @@ async def list_agents(request: Request = None) -> AgentListResponse:
                             "reasoning_effort",
                         )
                     ),
+                    backend_approval_settings={
+                        k: v
+                        for k, v in agent_config.backend_settings.items()
+                        if k
+                        in {
+                            "permission_mode",
+                            "approval_policy",
+                            "sandbox",
+                        }
+                    },
+                    approval_level=getattr(
+                        agent_config,
+                        "approval_level",
+                        "AUTO",
+                    )
+                    or "AUTO",
                     active_model=active_model,
                     managed_by_app=managed_by_app,
                     available_in_chat=managed_by_app is None,
@@ -1206,6 +1224,13 @@ async def update_agent(  # pylint: disable=too-many-statements
         if "backend" in agent_config.model_fields_set
         else getattr(existing_config_snap, "backend", "qwenpaw")
     ) or "qwenpaw"
+    if (
+        "backend" in agent_config.model_fields_set
+        and effective_backend != "qwenpaw"
+        and effective_backend
+        != (getattr(existing_config_snap, "backend", "qwenpaw") or "qwenpaw")
+    ):
+        _get_available_third_party_provider(effective_backend)
     mail_was_set = "mail" in agent_config.model_fields_set
     existing_mail_snap = getattr(existing_config_snap, "mail", None)
     effective_mail = (

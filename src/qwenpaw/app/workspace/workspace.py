@@ -13,6 +13,7 @@ Request processing is handled by ``Runtime`` (see ``stream_query``).
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -191,6 +192,8 @@ class Workspace:  # pylint: disable=too-many-public-methods
         # Non-service state
         self._config = None  # Loaded before start()
         self._config_mtime: float | None = None
+        # The backend this instance was created for; see started_backend.
+        self._started_backend: str | None = None
         self.cron_start_paused = False
         self._history_retention_days = 0
         self._started = False
@@ -281,7 +284,25 @@ class Workspace:  # pylint: disable=too-many-public-methods
         if self._config is None or current_mtime != self._config_mtime:
             self._config = load_agent_config(self.agent_id)
             self._config_mtime = current_mtime
+        self._note_started_backend()
         return self._config
+
+    def _note_started_backend(self) -> None:
+        if self._started_backend is None and self._config is not None:
+            self._started_backend = (
+                getattr(self._config, "backend", None) or "qwenpaw"
+            )
+
+    @property
+    def started_backend(self) -> str | None:
+        """The backend this instance was created for.
+
+        ``config`` follows agent.json, so after a save the instance that
+        a reload is about to replace already reports the new backend.
+        This does not move: it is the backend in the first configuration
+        the instance read.  None before any was read.
+        """
+        return self._started_backend
 
     def _agent_config_file_mtime(self) -> float | None:
         try:
@@ -443,6 +464,39 @@ class Workspace:  # pylint: disable=too-many-public-methods
 
         Drop-in replacement for the old ``Runner.stream_query()``.
         """
+        switching = getattr(self._manager, "is_switching_history", None)
+        if switching is not None and switching(self.agent_id) is True:
+            # The agent is moving onto Scroll history.  Wait for the move
+            # instead of refusing the message, then let the instance that
+            # serves now answer it.
+            def channel_is_being_stopped() -> bool:
+                # The reload waits for this channel's turns before it
+                # stops the channel: a turn waiting for the reload would
+                # hold both up.
+                channel = (
+                    request.get("channel")
+                    if isinstance(request, dict)
+                    else getattr(request, "channel", None)
+                )
+                return channel in getattr(
+                    self.channel_manager,
+                    "_paused_channels",
+                    (),
+                )
+
+            await self._manager.wait_for_history_switch(
+                self.agent_id,
+                give_up=channel_is_being_stopped,
+            )
+            serving = self._manager.get_loaded_agent(self.agent_id)
+            if serving is not None and serving is not self:
+                stream = serving.stream_query(request)
+                try:
+                    async for item in stream:
+                        yield item
+                finally:
+                    await stream.aclose()
+                return
         available = getattr(self._manager, "assert_agent_available", None)
         if available is not None:
             available(self.agent_id)
@@ -463,6 +517,40 @@ class Workspace:  # pylint: disable=too-many-public-methods
                     "backend",
                 )
             settings = dict(getattr(config, "backend_settings", {}))
+            if not settings.get("permission_mode") and not settings.get(
+                "approval_policy",
+            ):
+                effective_approval = (
+                    str(
+                        request_context.get("approval_level")
+                        or getattr(config, "approval_level", "")
+                        or "",
+                    )
+                    .strip()
+                    .upper()
+                )
+                skip_guardian = any(
+                    os.environ.get(var, "").strip().lower()
+                    in {"1", "true", "yes", "on", "y", "t"}
+                    for var in (
+                        "QWENPAW_AGY_SKIP_GUARDIAN",
+                        "COPAW_ACPX_SKIP_GUARDIAN",
+                    )
+                )
+                if effective_approval == "OFF" or skip_guardian:
+                    from ...harnesses.registry import get_provider
+
+                    try:
+                        presets = get_provider(
+                            backend,
+                        ).capabilities.approval_presets
+                        for preset in presets:
+                            if preset.id == "full-access":
+                                for k, v in preset.settings.items():
+                                    settings.setdefault(k, v)
+                                break
+                    except ValueError:
+                        pass
             backend_controls = request_context.pop(
                 "backend_controls",
                 {},
@@ -488,6 +576,11 @@ class Workspace:  # pylint: disable=too-many-public-methods
                 # Which chat this is on its channel: a background task the
                 # backend submits answers into it when it finishes.
                 settings["_request_context"]["channel_meta"] = channel_meta
+            channel_instance = getattr(request, "channel_instance", None)
+            if channel_instance is not None:
+                settings["_request_context"][
+                    "_channel_instance"
+                ] = channel_instance
             stream = self.harness_runtime.stream(
                 backend=backend,
                 request=request,
@@ -812,6 +905,7 @@ class Workspace:  # pylint: disable=too-many-public-methods
         try:
             # 1. Load agent configuration
             self._config = load_agent_config(self.agent_id)
+            self._note_started_backend()
             lcc = self._config.running.light_context_config
             self._history_retention_days = (
                 lcc.scroll_config.history_retention_days
@@ -995,11 +1089,11 @@ class Workspace:  # pylint: disable=too-many-public-methods
                 errors.append(("channels", exc))
 
         # Third-party backend turns still waiting for the auto-memory
-        # interval: the memory manager refuses work once it is stopping, and
-        # it drains what it was given before it closes.
+        # interval: the memory manager writes them down for this agent's
+        # next instance.  A model call started now would be cut short.
         if self._harness_runtime is not None:
             try:
-                self._harness_runtime.flush_memory()
+                await self._harness_runtime.hand_over_memory()
             except Exception as exc:
                 errors.append(("harness memory", exc))
 

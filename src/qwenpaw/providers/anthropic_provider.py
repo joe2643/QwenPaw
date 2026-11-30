@@ -38,7 +38,10 @@ from .provider import (
     ModelInfo,
     Provider,
 )
-from qwenpaw.exceptions import ModelRefusalException
+from qwenpaw.exceptions import (
+    ModelOutputLimitException,
+    ModelRefusalException,
+)
 from qwenpaw.local_models.tag_parser import (
     parse_tool_calls_from_text,
     text_contains_tool_call_tag,
@@ -693,6 +696,7 @@ async def _peek_stream_for_cache(
     cache_buf: dict[str, int] | None,
     requested_model: str | None = None,
     recorder: Any = None,
+    max_tokens: int | None = None,
 ) -> Any:
     """Pass-through wrapper around an Anthropic SDK ``AsyncStream`` that
     copies cache token counts out of the ``message_start`` event into
@@ -709,6 +713,10 @@ async def _peek_stream_for_cache(
     content (text or tool_use) — otherwise the agent loop would treat
     the empty response as a normal completion and the channel would go
     silent.
+
+    Raises :class:`ModelOutputLimitException` when the stream ends with
+    ``stop_reason="max_tokens"`` in the same state: the allowance
+    (``max_tokens``, named in the error) went on thinking alone.
 
     ``recorder`` (a :class:`claude_threads.TurnRecorder`) sees every
     event, so a reply that streamed to ``message_stop`` can be continued
@@ -772,6 +780,12 @@ async def _peek_stream_for_cache(
                         requested_model or actual_model or "unknown",
                         response_id=response_id,
                     )
+            elif stop_reason == "max_tokens" and not has_visible_content:
+                raise ModelOutputLimitException(
+                    requested_model or actual_model or "unknown",
+                    max_tokens=max_tokens,
+                    response_id=response_id,
+                )
         yield event
 
 
@@ -997,6 +1011,7 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                         cache_buf,
                         requested_model,
                         recorder,
+                        call_kwargs.get("max_tokens"),
                     ),
                 )
 
@@ -1020,6 +1035,18 @@ class ClaudeOAuthChatModel(AnthropicChatModel):
                     requested_model
                     or getattr(result, "model", None)
                     or "unknown",
+                    response_id=getattr(result, "id", None),
+                )
+            if getattr(
+                result,
+                "stop_reason",
+                None,
+            ) == "max_tokens" and not _resp_has_visible_content(result):
+                raise ModelOutputLimitException(
+                    requested_model
+                    or getattr(result, "model", None)
+                    or "unknown",
+                    max_tokens=call_kwargs.get("max_tokens"),
                     response_id=getattr(result, "id", None),
                 )
             if recorder is not None:

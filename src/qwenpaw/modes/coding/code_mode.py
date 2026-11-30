@@ -12,7 +12,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import copy
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, copy_context
 from typing import Any
 
 import jsonschema
@@ -36,6 +36,24 @@ _execution_toolkit: ContextVar[Toolkit | None] = ContextVar(
     "code_execution_toolkit",
     default=None,
 )
+
+
+def detached_context() -> Context:
+    """Copy the current context with code-mode execution ContextVars cleared.
+
+    Background tasks, completion callbacks, and queue consumers spawned while
+    a tool runs inside ``run_code`` must not inherit ``_execution_toolkit`` or
+    ``current_script_tool_call``; otherwise later turns in those tasks route
+    ``run_code`` into the single-tool invocation toolkit.
+    """
+    ctx = copy_context()
+
+    def _clear() -> None:
+        _execution_toolkit.set(None)
+        current_script_tool_call.set(False)
+
+    ctx.run(_clear)
+    return ctx
 
 
 def _media_source_key(source) -> str:

@@ -269,3 +269,50 @@ plugin = Plugin()
             await asyncio.gather(query, return_exceptions=True)
             await host.stop_memory()
         assert (await host.reload("extension-contract")).ok
+
+
+async def test_plugin_backend_runs_work_the_previous_instance_left(tmp_path):
+    """Turns a stopping agent wrote down are remembered after its next
+    start, whichever memory backend it uses."""
+    # pylint: disable=protected-access
+    from agentscope.message import Msg, TextBlock
+
+    from qwenpaw.plugins.testing import PluginTestHost
+
+    async with PluginTestHost(tmp_path / "host") as host:
+        await host.load(make_plugin(tmp_path, SOURCE, ["memory", "storage"]))
+        config = {"token": "test-memory-token"}
+        await host.start_memory(
+            "sdk-memory",
+            workspace_id="one",
+            config=config,
+        )
+        workspace = await host._workspace("one")
+        service = workspace._service_manager.services["memory_manager"]
+        assert await service.defer_auto_memory(
+            [Msg(name="user", role="user", content=[TextBlock(text="left")])],
+            trigger="harness",
+            session_id="chat-1",
+        )
+        assert await host.memory_tasks(workspace_id="one") == ()
+        await host.stop_memory(workspace_id="one")
+
+        await host.start_memory(
+            "sdk-memory",
+            workspace_id="one",
+            config=config,
+        )
+
+        async with asyncio.timeout(WAIT_TIMEOUT):
+            while True:
+                tasks = await host.memory_tasks(workspace_id="one")
+                if tasks and tasks[0].status in {
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    break
+                await asyncio.sleep(0.01)
+        assert tasks[0].status == "completed"
+        assert tasks[0].result == "stored:left"
+        await host.stop_memory(workspace_id="one")

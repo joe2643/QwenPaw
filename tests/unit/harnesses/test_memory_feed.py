@@ -44,6 +44,22 @@ class FakeMemoryManager:
         return f"task_{len(self.submitted)}"
 
 
+class DeferringMemoryManager(FakeMemoryManager):
+    """A manager that can write work down for the next instance."""
+
+    def __init__(self, interval: int = 2, accepts: bool = True) -> None:
+        super().__init__(interval)
+        self.accepts = accepts
+        self.deferred: list[dict[str, Any]] = []
+
+    async def defer_auto_memory(self, messages: list, **kwargs: Any) -> bool:
+        """Record one batch left for the next instance."""
+        if not self.accepts:
+            return False
+        self.deferred.append({"messages": messages, **kwargs})
+        return True
+
+
 class FakeWorkspace:
     """The part of a workspace the feed reads."""
 
@@ -121,6 +137,39 @@ async def test_flush_submits_what_is_waiting() -> None:
     feed.flush()
 
     assert len(manager.submitted) == 1
+
+
+async def test_a_stopping_agent_leaves_its_turns_for_the_next_one() -> None:
+    # Auto-memory is a model call; one started while the agent stops would
+    # be cut short and the turns lost.
+    manager = DeferringMemoryManager(interval=5)
+    feed = HarnessMemoryFeed(FakeWorkspace(manager))
+    await feed.add_turn("chat-1", _turn("one"))
+    await feed.add_turn("chat-2", _turn("two"))
+
+    await feed.hand_over()
+    await feed.hand_over()
+
+    assert manager.submitted == []
+    assert [batch["session_id"] for batch in manager.deferred] == [
+        "chat-1",
+        "chat-2",
+    ]
+    assert {batch["trigger"] for batch in manager.deferred} == {"harness"}
+    assert _texts(manager.deferred[0]) == ["one", "re: one"]
+
+
+async def test_turns_that_cannot_be_left_are_submitted_instead() -> None:
+    for manager in (
+        DeferringMemoryManager(interval=5, accepts=False),
+        FakeMemoryManager(interval=5),
+    ):
+        feed = HarnessMemoryFeed(FakeWorkspace(manager))
+        await feed.add_turn("chat-1", _turn("one"))
+
+        await feed.hand_over()
+
+        assert len(manager.submitted) == 1
 
 
 async def test_a_refused_batch_does_not_raise() -> None:
@@ -214,15 +263,15 @@ async def test_runtime_feeds_stored_turns_but_not_commands(
 async def test_runtime_hands_over_waiting_turns_on_request(
     tmp_path: Path,
 ) -> None:
-    # The workspace asks for this before it stops the memory manager; once
-    # that manager is stopping it refuses new work.
-    manager = FakeMemoryManager(interval=5)
+    # The workspace asks for this before it stops the memory manager.
+    manager = DeferringMemoryManager(interval=5)
     runtime = HarnessRuntime(tmp_path, SafeJSONSession(str(tmp_path)))
     runtime._memory_feed = HarnessMemoryFeed(FakeWorkspace(manager))
     runtime._adapters["codex"] = _Adapter()
     await _run(runtime, tmp_path, "Fix it")
     assert manager.submitted == []
 
-    runtime.flush_memory()
+    await runtime.hand_over_memory()
 
-    assert len(manager.submitted) == 1
+    assert manager.submitted == []
+    assert len(manager.deferred) == 1

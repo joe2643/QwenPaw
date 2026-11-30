@@ -53,6 +53,7 @@ const BUILTIN_ACP_ORDER = [
   "qwen_code",
   "claude_code",
   "codex",
+  "agy",
 ] as const;
 const OTHER_NODE_VALUE = "__other_node__";
 const NODE_RUNTIME_LABEL_KEYS: Record<string, string> = {

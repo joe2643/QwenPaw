@@ -287,4 +287,35 @@ describe("compact approval controls", () => {
     );
     expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
+
+  it("displays full-access from defaultApprovalLevel OFF without overriding empty controls", () => {
+    const onChange = vi.fn();
+    renderWithProviders(
+      <HarnessApprovalToggle
+        backend="agy"
+        defaultApprovalLevel="OFF"
+        onChange={onChange}
+        presets={[
+          {
+            id: "ask",
+            name: "Ask before actions",
+            description: "Ask",
+            settings: { permission_mode: "default" },
+          },
+          {
+            id: "full-access",
+            name: "Full access",
+            description: "Bypass",
+            settings: { permission_mode: "bypassPermissions" },
+          },
+        ]}
+        sessionId="off-default-test"
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "agent.backend.approvalMode" }),
+    ).toHaveTextContent("Full access");
+    expect(onChange).toHaveBeenLastCalledWith({});
+  });
 });

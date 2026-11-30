@@ -270,6 +270,8 @@ class ModelLease:
             ("dashscope_provider", "DashScopeProvider"),
             ("ollama_provider", "OllamaProvider"),
             ("openrouter_provider", "OpenRouterProvider"),
+            ("xai_oauth_provider", "XaiOAuthProvider"),
+            ("agy_acp_provider", "AgyAcpProvider"),
             ("hub_managed", "ManagedProvider"),
         }
         known = any(

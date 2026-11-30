@@ -23,14 +23,13 @@ export function useModelSelectorData({
   const [loadError, setLoadError] = useState(false);
   const providersRequestRef = useRef(0);
   const activeRequestRef = useRef(0);
+  const onActiveModelsRef = useRef(onActiveModels);
+  onActiveModelsRef.current = onActiveModels;
 
-  const applyActiveModels = useCallback(
-    (value: ActiveModelsInfo) => {
-      setActiveModels(value);
-      onActiveModels(value);
-    },
-    [onActiveModels],
-  );
+  const applyActiveModels = useCallback((value: ActiveModelsInfo) => {
+    setActiveModels(value);
+    onActiveModelsRef.current(value);
+  }, []);
 
   const updateActiveModels = useCallback((value: ActiveModelsInfo) => {
     activeRequestRef.current += 1;

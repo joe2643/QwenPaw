@@ -465,6 +465,39 @@ class ClaudeAcpxStatus(BaseModel):
     )
 
 
+class AgyAcpStatus(BaseModel):
+    """Readiness probe status for the Antigravity (ACP) provider."""
+
+    agy_cli_available: bool = Field(
+        ...,
+        description="Whether the `agy` CLI binary was found",
+    )
+    binary_path: Optional[str] = Field(
+        None,
+        description="Resolved executable path for `agy`",
+    )
+    agy_version: Optional[str] = Field(
+        None,
+        description="ACP server version reported by `agy acp`",
+    )
+    ready: bool = Field(
+        ...,
+        description="Whether `agy acp` initialize + new_session succeeded",
+    )
+    tier: Optional[str] = Field(
+        None,
+        description="Account tier reported by `agy acp`, if any",
+    )
+    model_count: int = Field(
+        default=0,
+        description="Number of models advertised by `agy acp`",
+    )
+    error: Optional[str] = Field(
+        None,
+        description="Diagnostic error if the probe failed",
+    )
+
+
 def _codex_status_from_creds(creds) -> "CodexOAuthStatus":
     """Build a populated ``CodexOAuthStatus`` from a loaded CodexCredential.
     Lives beside the endpoint so both the status and reload handlers
@@ -796,6 +829,27 @@ async def claude_acpx_test_connection() -> ClaudeAcpxStatus:
         credentials_path=creds_path,
         expires_in_s=expires_in_s,
         error=error,
+    )
+
+
+@router.get(
+    "/agy-acp/test-connection",
+    response_model=AgyAcpStatus,
+    summary="Antigravity (ACP) provider readiness probe",
+)
+async def agy_acp_test_connection() -> AgyAcpStatus:
+    """Probe `agy` CLI availability and an `agy acp` handshake."""
+    from ...providers.agy_acp_provider import probe_agy_acp
+
+    probe = await probe_agy_acp(timeout=10.0)
+    return AgyAcpStatus(
+        agy_cli_available=probe.cli_available,
+        binary_path=probe.binary_path,
+        agy_version=probe.version,
+        ready=probe.ready,
+        tier=probe.tier,
+        model_count=len(probe.models),
+        error=probe.error,
     )
 
 

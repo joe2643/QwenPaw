@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -1062,6 +1063,130 @@ def send_cmd(
 
     with client(base_url) as c:
         headers = {"X-Agent-Id": agent_id}
-        r = c.post("/messages/send", json=payload, headers=headers)
+        # Server-side WhatsApp send waits up to 30s for a reconnect before
+        # failing; keep the client read timeout above that so a slow-but-
+        # successful send is not reported as a failure.
+        r = c.post(
+            "/messages/send",
+            json=payload,
+            headers=headers,
+            timeout=90.0,
+        )
+        r.raise_for_status()
+        print_json(r.json())
+
+
+@channels_group.command("set-group-photo")
+@click.option(
+    "--agent-id",
+    default="default",
+    help="Agent ID (defaults to 'default')",
+)
+@click.option(
+    "--channel",
+    default="whatsapp",
+    help="Target channel (defaults to 'whatsapp')",
+)
+@click.option(
+    "--group",
+    "group_jid",
+    required=True,
+    help="Target group JID (e.g., 12345@g.us or group:12345@g.us)",
+)
+@click.option(
+    "--image",
+    "image_path",
+    required=True,
+    help="Local path to the new group photo image",
+)
+@click.option(
+    "--base-url",
+    default=None,
+    help="Override the API base URL. Defaults to global --host/--port.",
+)
+@click.pass_context
+def set_group_photo_cmd(
+    ctx: click.Context,
+    agent_id: str,
+    channel: str,
+    group_jid: str,
+    image_path: str,
+    base_url: Optional[str],
+) -> None:
+    """Update the profile photo (icon) of a WhatsApp group."""
+    base_url = resolve_base_url(ctx, base_url)
+    resolved_image = str(Path(image_path).expanduser().resolve())
+
+    payload = {
+        "channel": channel,
+        "group_jid": group_jid,
+        "image_path": resolved_image,
+    }
+
+    with client(base_url) as c:
+        headers = {"X-Agent-Id": agent_id}
+        r = c.post(
+            "/messages/group-photo",
+            json=payload,
+            headers=headers,
+            timeout=90.0,
+        )
+        r.raise_for_status()
+        print_json(r.json())
+
+
+@channels_group.command("set-group-name")
+@click.option(
+    "--agent-id",
+    default="default",
+    help="Agent ID (defaults to 'default')",
+)
+@click.option(
+    "--channel",
+    default="whatsapp",
+    help="Target channel (defaults to 'whatsapp')",
+)
+@click.option(
+    "--group",
+    "group_jid",
+    required=True,
+    help="Target group JID (e.g., 12345@g.us or group:12345@g.us)",
+)
+@click.option(
+    "--name",
+    required=True,
+    help="New group name (1-100 characters, no newlines or control chars)",
+)
+@click.option(
+    "--base-url",
+    default=None,
+    help="Override the API base URL. Defaults to global --host/--port.",
+)
+@click.pass_context
+def set_group_name_cmd(
+    ctx: click.Context,
+    agent_id: str,
+    channel: str,
+    group_jid: str,
+    name: str,
+    base_url: Optional[str],
+) -> None:
+    """Update the name (subject) of a WhatsApp group."""
+    base_url = resolve_base_url(ctx, base_url)
+
+    payload = {
+        "channel": channel,
+        "group_jid": group_jid,
+        "name": name,
+    }
+
+    with client(base_url) as c:
+        headers = {"X-Agent-Id": agent_id}
+        r = c.post(
+            "/messages/group-name",
+            json=payload,
+            headers=headers,
+            timeout=90.0,
+        )
         r.raise_for_status()
         print_json(r.json())

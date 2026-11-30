@@ -7,7 +7,8 @@ vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 describe("AgentGallery", () => {
-  it("keeps default-agent protections while allowing copying from detail", async () => {
+  it("allows editing default agent while keeping pin, drag, disable, and delete protections", async () => {
+    const edit = vi.fn();
     const copy = vi.fn();
     renderWithProviders(
       <AgentGallery
@@ -24,7 +25,7 @@ describe("AgentGallery", () => {
         ]}
         loading={false}
         reordering={false}
-        onEdit={vi.fn()}
+        onEdit={edit}
         onCopy={copy}
         onDelete={vi.fn()}
         onToggle={vi.fn()}
@@ -35,18 +36,45 @@ describe("AgentGallery", () => {
     expect(
       screen.getByRole("button", { name: "agent.dragHandleTooltip" }),
     ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "agent.pinAgent" }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "common.disable" }),
+    ).toBeDisabled();
+
+    const cardEditButton = screen.getByRole("button", { name: "common.edit" });
+    expect(cardEditButton).not.toBeDisabled();
+    fireEvent.click(cardEditButton);
+    expect(edit).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "default" }),
+    );
+
+    edit.mockClear();
     fireEvent.click(
       screen.getByRole("button", { name: /agent.modelPlaceholder/ }),
     );
     const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getByRole("button", { name: "common.edit" })).toBeDisabled();
+    const dialogEditButton = dialog.getByRole("button", {
+      name: "common.edit",
+    });
+    expect(dialogEditButton).not.toBeDisabled();
     expect(
       dialog.getByRole("button", { name: "common.disable" }),
     ).toBeDisabled();
     expect(
       dialog.getByRole("button", { name: "common.delete" }),
     ).toBeDisabled();
-    fireEvent.click(dialog.getByRole("button", { name: "common.copy" }));
+    fireEvent.click(dialogEditButton);
+    expect(edit).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "default" }),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: /agent.modelPlaceholder/ }),
+    );
+    const dialogForCopy = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialogForCopy.getByRole("button", { name: "common.copy" }));
     expect(copy).toHaveBeenCalledWith(
       expect.objectContaining({ id: "default" }),
     );

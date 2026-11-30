@@ -40,6 +40,7 @@ class HarnessMCPServerDefinition(BaseModel):
     default_policy: MCPToolPolicy = "ask"
     credential_revision: str = ""
     runtime_revision: str = ""
+    host_bridged: bool = False
 
     def revealed_env(self) -> dict[str, str]:
         """Return environment values at the Provider process boundary."""
@@ -70,6 +71,7 @@ class HarnessMCPServerDefinition(BaseModel):
             "default_policy": self.default_policy,
             "credential_revision": self.credential_revision,
             "runtime_revision": self.runtime_revision,
+            "host_bridged": self.host_bridged,
         }
 
 

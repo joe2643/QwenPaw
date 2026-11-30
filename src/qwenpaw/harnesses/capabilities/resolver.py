@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,6 +42,9 @@ from .models import (
     HarnessSkillDefinition,
     MCPToolPolicy,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class HarnessCapabilityResolver:
@@ -154,6 +158,7 @@ class HarnessCapabilityResolver:
         tool_names = (
             None if whitelist is None else [str(item) for item in tools]
         )
+        host_bridged = await self._needs_host_bridge(card, request_context)
         return HarnessMCPServerDefinition(
             name=card.name,
             display_name=str(
@@ -181,6 +186,47 @@ class HarnessCapabilityResolver:
                 credentials,
             ),
             runtime_revision=self._runtime_revision(env, headers),
+            host_bridged=host_bridged,
+        )
+
+    async def _needs_host_bridge(
+        self,
+        card: DriverCard,
+        request_context: dict[str, str],
+    ) -> bool:
+        """Whether this MCP server needs QwenPaw's host-side DriverManager.
+
+        MCP tools that declare ``x-qwenpaw-background`` (or cards configured
+        with ``default_async``) rely on ``MCPDriverHandler`` to submit tracked
+        background tasks and deliver ``task_wake`` notifications; projecting
+        them directly to a third-party harness bypasses that layer and causes
+        harness-side MCP call timeouts.
+        """
+        driver_manager = getattr(self._workspace, "driver_manager", None)
+        if driver_manager is None:
+            return False
+        if card.config.get("default_async") is not None:
+            return True
+        list_caps = getattr(driver_manager, "list_driver_capabilities", None)
+        if not callable(list_caps):
+            return False
+        try:
+            capabilities = await list_caps(
+                card.name,
+                kind=CAPABILITY_KIND_TOOL,
+                request_context=request_context,
+            )
+        except Exception:  # pylint: disable=broad-except
+            logger.debug(
+                "Could not inspect capabilities for MCP driver '%s' while "
+                "checking host-bridge requirement",
+                card.name,
+                exc_info=True,
+            )
+            return False
+        return any(
+            isinstance((cap.metadata or {}).get("background_spec"), dict)
+            for cap in capabilities
         )
 
     def _credential_providers(

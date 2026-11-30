@@ -14,6 +14,8 @@ interface HarnessApprovalToggleProps {
   backend: string;
   sessionId: string;
   presets: HarnessApprovalPreset[];
+  defaultSettings?: Record<string, unknown>;
+  defaultApprovalLevel?: string;
   onChange: (settings: Record<string, unknown>) => void;
   className?: string;
   compact?: boolean;
@@ -27,27 +29,50 @@ export default function HarnessApprovalToggle({
   backend,
   sessionId,
   presets,
+  defaultSettings,
+  defaultApprovalLevel,
   onChange,
   className,
   compact = false,
 }: HarnessApprovalToggleProps) {
   const { t } = useTranslation();
   const isMobile = useIsMobile();
-  const defaultPreset = presets[0];
-  const [selectedId, setSelectedId] = useState(defaultPreset?.id ?? "");
+  const fallbackPreset = useMemo(() => {
+    if (
+      defaultSettings &&
+      (defaultSettings.permission_mode || defaultSettings.approval_policy)
+    ) {
+      return (
+        presets.find((preset) =>
+          Object.entries(preset.settings).every(
+            ([key, value]) => defaultSettings[key] === value,
+          ),
+        ) ?? presets[0]
+      );
+    }
+    if (String(defaultApprovalLevel || "").toUpperCase() === "OFF") {
+      return (
+        presets.find((preset) => preset.id === "full-access") ?? presets[0]
+      );
+    }
+    return presets[0];
+  }, [defaultApprovalLevel, defaultSettings, presets]);
+  const [selectedId, setSelectedId] = useState(fallbackPreset?.id ?? "");
   const [open, setOpen] = useState(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
   useEffect(() => {
     const saved = localStorage.getItem(storageKey(backend, sessionId));
-    const selected = presets.find((item) => item.id === saved) ?? presets[0];
-    setSelectedId(selected?.id ?? "");
-    onChangeRef.current(selected?.settings ?? {});
-  }, [backend, presets, sessionId]);
+    const savedPreset = saved
+      ? presets.find((item) => item.id === saved)
+      : undefined;
+    setSelectedId((savedPreset ?? fallbackPreset)?.id ?? "");
+    onChangeRef.current(savedPreset ? savedPreset.settings : {});
+  }, [backend, fallbackPreset, presets, sessionId]);
 
   const selected =
-    presets.find((item) => item.id === selectedId) ?? defaultPreset;
+    presets.find((item) => item.id === selectedId) ?? fallbackPreset;
   const selectPreset = useCallback(
     (preset: HarnessApprovalPreset) => {
       setSelectedId(preset.id);

@@ -194,6 +194,17 @@ PROVIDER_CATALOG = (
             session_resume=True,
             attachments=True,
             qwenpaw_mcp_projection=True,
+            commands=[
+                HarnessCommand(
+                    name="swarm",
+                    description=(
+                        "Run the task as a swarm: several agents working "
+                        "on it in parallel (uses much quota)"
+                    ),
+                    accepts_arguments=True,
+                    prompt=True,
+                ),
+            ],
             approval_presets=[
                 HarnessApprovalPreset(
                     id="ask",

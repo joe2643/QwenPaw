@@ -90,6 +90,46 @@ async def post_host_tool_call(body: HostToolCall, request: Request) -> dict:
     return {"text": text, "is_error": False}
 
 
+@router.get("/host-tools/mcp/{driver_name}")
+async def get_host_mcp_tools(driver_name: str, request: Request) -> dict:
+    """List tools exposed by one host-bridged MCP driver for a session."""
+    context = _host_tool_context(request)
+    manager = getattr(request.app.state, "multi_agent_manager", None)
+    tools = await host_tools.list_mcp_tools(manager, context, driver_name)
+    return {"tools": tools}
+
+
+@router.post("/host-tools/mcp/{driver_name}/call")
+async def post_host_mcp_tool_call(
+    driver_name: str,
+    body: HostToolCall,
+    request: Request,
+) -> dict:
+    """Run one host-bridged MCP tool through the agent's DriverManager."""
+    context = _host_tool_context(request)
+    manager = getattr(request.app.state, "multi_agent_manager", None)
+    try:
+        text, is_error = await host_tools.call_mcp_tool(
+            manager,
+            context,
+            driver_name,
+            body.name,
+            body.arguments,
+        )
+    except (PermissionError, ValueError) as exc:
+        return {"text": str(exc), "is_error": True}
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(
+            "host MCP tool %s.%s failed for agent %s",
+            driver_name,
+            body.name,
+            context.agent_id,
+            exc_info=True,
+        )
+        return {"text": f"{body.name} failed: {exc}", "is_error": True}
+    return {"text": text, "is_error": is_error}
+
+
 @router.get("")
 async def get_harnesses(request: Request) -> dict:
     """Return supported and planned third-party agent backends."""

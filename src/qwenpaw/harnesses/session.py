@@ -11,6 +11,7 @@ from typing import Any
 from agentscope.message import Msg
 from agentscope.state import AgentState
 
+from ..app.channels.media_utils import resolve_local_media_url
 from ..runtime._state_utils import StateProxy
 from ..schemas import AgentResponse, Message, MessageType
 from .events import HarnessHistoryItem, HarnessHistoryKind
@@ -71,8 +72,13 @@ class HarnessSessionBridge:
         request: Any,
         response: AgentResponse,
         backend: str,
+        inserted: list[tuple[int, list[dict[str, Any]]]] | None = None,
     ) -> list[dict[str, Any]]:
         """Append one request and its normalized output atomically.
+
+        ``inserted`` are the messages that arrived while the turn was
+        running, as :meth:`user_message` gives them, each with the number
+        of output items that came before it.
 
         Returns the turn's messages as they were stored.
         """
@@ -94,7 +100,7 @@ class HarnessSessionBridge:
             context = []
         turn = [
             *self._request_messages(request, backend),
-            *self._response_messages(response, backend),
+            *self._response_messages(response, backend, inserted or []),
         ]
         context.extend(turn)
         state["context"] = context
@@ -125,6 +131,30 @@ class HarnessSessionBridge:
             user_id=user_id,
             channel=channel,
             agent=proxy,
+        )
+
+    @classmethod
+    def user_message(cls, message: Msg, backend: str) -> dict[str, Any]:
+        """A message from the person, as it is stored.
+
+        For one that did not come as the request of a turn: it was sent
+        while a turn was running.
+        """
+        content = message.content
+        if isinstance(content, str):
+            blocks = [{"type": "text", "text": content}]
+        else:
+            blocks = [
+                block.model_dump(mode="json")
+                if hasattr(block, "model_dump")
+                else dict(block)
+                for block in content or []
+            ]
+        return cls._msg_dump(
+            name="user",
+            role="user",
+            content=blocks,
+            backend=backend,
         )
 
     @classmethod
@@ -200,12 +230,19 @@ class HarnessSessionBridge:
         cls,
         response: AgentResponse,
         backend: str,
+        inserted: list[tuple[int, list[dict[str, Any]]]],
     ) -> list[dict[str, Any]]:
         messages: list[dict[str, Any]] = []
-        for item in response.output:
+        waiting = sorted(inserted, key=lambda entry: entry[0])
+        answered = False
+        for index, item in enumerate(response.output):
+            while waiting and waiting[0][0] <= index:
+                messages.extend(waiting.pop(0)[1])
+                answered = False
             block = cls._output_block(item)
             if block is None:
                 continue
+            answered = True
             role = cls._enum_value(item.role) or "assistant"
             if role == "tool":
                 role = "assistant"
@@ -222,8 +259,12 @@ class HarnessSessionBridge:
                     },
                 ),
             )
+        for _, stored in waiting:
+            messages.extend(stored)
+            answered = False
         error = getattr(response, "error", None)
-        if error and not messages:
+        # Said when nothing answers the last message from the person.
+        if error and not answered:
             text = (
                 str(error.get("message") or error)
                 if isinstance(error, dict)
@@ -315,8 +356,9 @@ class HarnessSessionBridge:
                 "video": "video/mp4",
                 "file": "application/octet-stream",
             }
+            resolved_local = resolve_local_media_url(source_text)
             media_type = (
-                mimetypes.guess_type(str(source))[0]
+                mimetypes.guess_type(resolved_local or str(source))[0]
                 or default_media_types[content_type]
             )
             block: dict[str, Any] = {

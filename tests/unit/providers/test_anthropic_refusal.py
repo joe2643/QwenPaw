@@ -24,7 +24,10 @@ from typing import Any
 import pytest
 
 import qwenpaw.providers.anthropic_provider as ap
-from qwenpaw.exceptions import ModelRefusalException
+from qwenpaw.exceptions import (
+    ModelOutputLimitException,
+    ModelRefusalException,
+)
 from qwenpaw.providers.anthropic_provider import (
     _peek_stream_for_cache,
     _resp_has_visible_content,
@@ -228,3 +231,78 @@ def test_visible_content_thinking_only_is_false() -> None:
         content=[SimpleNamespace(type="thinking", thinking="...")],
     )
     assert not _resp_has_visible_content(resp)
+
+
+# ---------------------------------------------------------------- #
+# Output limit reached while still thinking                         #
+# ---------------------------------------------------------------- #
+
+
+def _ev_thinking_delta() -> Any:
+    return SimpleNamespace(
+        type="content_block_delta",
+        index=0,
+        delta=SimpleNamespace(
+            type="signature_delta",
+            signature="sig",
+            text=None,
+            partial_json=None,
+        ),
+    )
+
+
+async def test_output_limit_reached_while_thinking_raises() -> None:
+    """A reply that is only a thinking block must not pass as a reply: the
+    loop would send it back as the last message and get a 400 that names
+    neither the model nor the limit."""
+    gen = _peek_stream_for_cache(
+        _stream(
+            [
+                _ev_message_start(model="claude-fable-5-2", rid="msg_cut"),
+                _ev_thinking_delta(),
+                _ev_message_delta("max_tokens"),
+                _ev_message_stop(),
+            ],
+        ),
+        None,
+        "claude-fable-5-2",
+        None,
+        8192,
+    )
+    with pytest.raises(ModelOutputLimitException) as exc_info:
+        await _drain(gen)
+    assert exc_info.value.details == {
+        "model_name": "claude-fable-5-2",
+        "max_tokens": 8192,
+        "response_id": "msg_cut",
+    }
+    assert "max_tokens=8192" in str(exc_info.value)
+
+
+async def test_output_limit_after_text_or_a_tool_call_passes_through() -> None:
+    for visible in (
+        [_ev_text_block_start(), _ev_text_delta("partial answer")],
+        [_ev_tool_use_block_start()],
+    ):
+        events = [
+            _ev_message_start(),
+            *visible,
+            _ev_message_delta("max_tokens"),
+            _ev_message_stop(),
+        ]
+        out = await _drain(
+            _peek_stream_for_cache(_stream(events), None, "m", None, 8192),
+        )
+        assert len(out) == len(events)
+
+
+def test_output_limit_error_is_not_retried_or_sent_to_a_fallback() -> None:
+    """Asking again with the same limit gives the same cut-off, and
+    another model would hide a setting that needs changing."""
+    from qwenpaw.providers.model_error_policy import classify_model_error
+
+    decision = classify_model_error(
+        ModelOutputLimitException("claude-fable-5-2", max_tokens=8192),
+    )
+    assert not decision.retryable
+    assert not decision.fallback_eligible

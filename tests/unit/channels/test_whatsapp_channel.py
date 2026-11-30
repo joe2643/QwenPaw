@@ -2051,15 +2051,21 @@ class TestSendMedia:
         )
         ch._client.send_image.assert_not_called()
 
-    async def test_disconnected_noop(self, tmp_path):
+    async def test_disconnected_raises_after_timeout(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
         ch, f = self._ready_channel(tmp_path)
         ch._connected = False
+        monkeypatch.setenv("WHATSAPP_SEND_CONNECT_TIMEOUT", "0.2")
         part = ImageContent(type=ContentType.IMAGE, image_url=str(f))
-        await ch.send_media(
-            "12345@s.whatsapp.net",
-            part,
-            {"chat_jid": "12345@s.whatsapp.net"},
-        )
+        with pytest.raises(RuntimeError, match="not connected"):
+            await ch.send_media(
+                "12345@s.whatsapp.net",
+                part,
+                {"chat_jid": "12345@s.whatsapp.net"},
+            )
         ch._client.send_image.assert_not_called()
 
     async def test_disabled_noop(self, tmp_path):
@@ -3549,3 +3555,647 @@ async def test_synthetic_request_is_answered_in_the_chat_its_meta_names():
     assert (
         ch.send_content_parts.await_args.args[0] == "120363000000000000@g.us"
     )
+
+
+
+def _reply_after(delay: float):
+    """A process handler that answers "Done." after ``delay`` seconds."""
+    from qwenpaw.schemas import (
+        ContentType,
+        Event,
+        Message,
+        MessageType,
+        Role,
+        RunStatus,
+        TextContent,
+    )
+
+    async def _process(_request):
+        await asyncio.sleep(delay)
+        yield Event(
+            object="message",
+            status=RunStatus.Completed,
+            type="message.completed",
+            id="reply-1",
+            created_at=1234567890,
+            message=Message(
+                type=MessageType.MESSAGE,
+                role=Role.ASSISTANT,
+                content=[
+                    TextContent(type=ContentType.TEXT, text="Done."),
+                ],
+            ),
+        )
+
+    return _process
+
+
+def _notice_request(ch: WhatsAppChannel):
+    """A request queued by the system for a group chat, not by a message."""
+    from qwenpaw.schemas import ContentType, TextContent
+
+    meta = {
+        "platform": "whatsapp",
+        "chat_jid": "120363000000000000@g.us",
+        "is_group": True,
+        "task_wake_depth": 1,
+    }
+    request = ch.build_agent_request_from_user_content(
+        channel_id=ch.channel,
+        sender_id="+85200000000",
+        session_id="whatsapp:group:120363000000000000@g.us",
+        content_parts=[
+            TextContent(
+                type=ContentType.TEXT,
+                text="<system-notification>done</system-notification>",
+            ),
+        ],
+        channel_meta=meta,
+    )
+    request.channel_meta = meta
+    return request
+
+
+@pytest.mark.asyncio
+async def test_turn_without_an_incoming_message_shows_typing_in_its_chat():
+    """A turn started by a background-task notice has no typing target on
+    its request.  People in the chat must still see that the bot is at
+    work, also for the messages they send while that turn runs (those are
+    steered into it and start no turn of their own)."""
+    ch = _make_channel(process=_reply_after(0.05))
+    ch.send_content_parts = AsyncMock()
+    presence = AsyncMock(return_value=b"")
+    ch._client._NewAClient__client = MagicMock()
+    ch._client._NewAClient__client.SendChatPresence = presence
+    ch._client.uuid = "test-uuid"
+    started = []
+    start_typing = ch.start_typing
+
+    async def recording_start(to_handle, meta=None):
+        task = await start_typing(to_handle, meta)
+        started.append(task)
+        return task
+
+    ch.start_typing = recording_start
+
+    def jid_of(value):
+        jid = MagicMock()
+        jid.SerializeToString = MagicMock(return_value=value.encode())
+        return jid
+
+    from unittest.mock import patch
+
+    with patch.object(_wa_mod, "_str_to_jid", jid_of):
+        async for _ in ch._stream_with_tracker(_notice_request(ch)):
+            pass
+    await asyncio.sleep(0)
+
+    assert presence.await_count >= 1
+    # The chat the notice belongs to, "composing".
+    args = presence.await_args_list[0].args
+    assert args[1] == b"120363000000000000@g.us"
+    assert args[3] == 0
+    # The indicator stops with the turn (the loop ends quietly when it is
+    # cancelled).
+    assert len(started) == 1 and started[0].done()
+
+
+@pytest.mark.asyncio
+async def test_turn_from_an_incoming_message_keeps_its_own_typing_target():
+    ch = _make_channel(process=_reply_after(0.05))
+    ch.send_content_parts = AsyncMock()
+    presence = AsyncMock(return_value=b"")
+    inbound_client = MagicMock()
+    inbound_client._NewAClient__client.SendChatPresence = presence
+    inbound_client.uuid = "inbound-uuid"
+    typing_jid = MagicMock()
+    typing_jid.SerializeToString = MagicMock(return_value=b"dm-jid")
+    ch.start_typing = AsyncMock()
+    request = _notice_request(ch)
+    request._wa_typing_jid = typing_jid
+    request._wa_typing_client = inbound_client
+
+    async for _ in ch._stream_with_tracker(request):
+        pass
+
+    ch.start_typing.assert_not_awaited()
+    assert presence.await_args_list[0].args[:2] == ("inbound-uuid", b"dm-jid")
+
+
+@pytest.mark.asyncio
+async def test_typing_loop_reports_a_failing_indicator_once():
+    """A typing indicator that cannot be sent used to fail without a
+    trace; it is reported, once per turn and not on every retry."""
+    from unittest.mock import patch
+
+    from qwenpaw.app.channels.whatsapp import channel as channel_module
+
+    ch = _make_channel()
+    jid = MagicMock()
+    jid.SerializeToString = MagicMock(return_value=b"\x00")
+    ch._client._NewAClient__client = MagicMock()
+    ch._client._NewAClient__client.SendChatPresence = AsyncMock(
+        side_effect=RuntimeError("not connected"),
+    )
+    ch._client.uuid = "test-uuid"
+
+    with patch.object(channel_module.logger, "warning") as warning:
+        task = asyncio.create_task(
+            ch._typing_loop(ch._client, jid, interval=0.02),
+        )
+        await asyncio.sleep(0.12)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert ch._client._NewAClient__client.SendChatPresence.await_count >= 3
+    reports = [
+        call
+        for call in warning.call_args_list
+        if "typing indicator" in str(call.args[0])
+    ]
+    assert len(reports) == 1
+
+
+class TestSendWaitUntilConnected:
+    """Verify send / send_media wait briefly for reconnect instead of
+    silently dropping messages, and raise RuntimeError on timeout."""
+
+    async def test_send_waits_for_reconnect_and_sends(self, monkeypatch):
+        ch = _make_channel()
+        ch._connected = False
+        ch._client.send_message = AsyncMock()
+        monkeypatch.setenv("WHATSAPP_SEND_CONNECT_TIMEOUT", "2.0")
+
+        async def _reconnect():
+            await asyncio.sleep(0.05)
+            ch._connected = True
+
+        task = asyncio.create_task(_reconnect())
+        try:
+            await ch.send("+85200000000", "hello after reconnect", {})
+        finally:
+            await task
+
+        ch._client.send_message.assert_awaited_once()
+        assert ch._client.send_message.call_args[0][1] == (
+            "hello after reconnect"
+        )
+
+    async def test_send_raises_when_reconnect_times_out(self, monkeypatch):
+        ch = _make_channel()
+        ch._connected = False
+        ch._client.send_message = AsyncMock()
+        monkeypatch.setenv("WHATSAPP_SEND_CONNECT_TIMEOUT", "0.2")
+
+        with pytest.raises(RuntimeError, match="not connected"):
+            await ch.send("+85200000000", "report", {})
+
+        ch._client.send_message.assert_not_awaited()
+
+    async def test_send_connected_sends_immediately_without_waiting(self):
+        from unittest.mock import patch
+
+        ch = _make_channel()
+        ch._connected = True
+        ch._client.send_message = AsyncMock()
+
+        with patch(
+            "qwenpaw.app.channels.whatsapp.channel.asyncio.sleep",
+            new_callable=AsyncMock,
+        ) as mock_sleep:
+            await ch.send("+85200000000", "instant", {})
+
+        ch._client.send_message.assert_awaited_once()
+        assert ch._client.send_message.call_args[0][1] == "instant"
+        mock_sleep.assert_not_awaited()
+
+    async def test_send_media_waits_for_reconnect_and_sends(
+        self,
+        tmp_path,
+        monkeypatch,
+    ):
+        ch = _make_channel()
+        ch._connected = False
+        ch._client.send_image = AsyncMock()
+        monkeypatch.setenv("WHATSAPP_SEND_CONNECT_TIMEOUT", "2.0")
+
+        img = tmp_path / "report.jpg"
+        img.write_bytes(b"\xff\xd8\xff\xe0fake jpeg")
+        part = ImageContent(type=ContentType.IMAGE, image_url=str(img))
+
+        async def _reconnect():
+            await asyncio.sleep(0.05)
+            ch._connected = True
+
+        task = asyncio.create_task(_reconnect())
+        try:
+            await ch.send_media(
+                "12345@s.whatsapp.net",
+                part,
+                {"chat_jid": "12345@s.whatsapp.net"},
+            )
+        finally:
+            await task
+
+        ch._client.send_image.assert_awaited_once()
+        assert ch._client.send_image.call_args.args[1] == str(img)
+
+    async def test_send_aborts_immediately_when_stopping(self):
+        ch = _make_channel()
+        ch._connected = False
+        ch._stopping = True
+        ch._client.send_message = AsyncMock()
+
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="not connected"):
+            await ch.send("+85200000000", "shutting down", {})
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 0.2
+        ch._client.send_message.assert_not_awaited()
+
+
+# ===================================================================
+# TestInlineAudioAndBacktickGuard
+# ===================================================================
+
+
+class TestInlineAudioAndBacktickGuard:
+    """Inline ``[Audio: /path]`` sending, security checks, and ```` guard."""
+
+    async def test_inline_mp3_in_tmp_copied_to_media_dir_and_sent_ptt_false(
+        self,
+        tmp_path,
+    ):
+        ch = _make_channel()
+        media_dir = tmp_path / "media"
+        ch._media_dir = media_dir
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        mp3 = tmp_path / "song.mp3"
+        payload = b"ID3\x04\x00\x00\x00\x00\x00\x00fake-mp3-payload"
+        mp3.write_bytes(payload)
+
+        await ch.send(
+            "+85200000000",
+            f"Listen: [Audio: {mp3}] done",
+            {},
+        )
+
+        ch._client.send_audio.assert_awaited_once()
+        args = ch._client.send_audio.call_args.args
+        kwargs = ch._client.send_audio.call_args.kwargs
+        assert kwargs.get("ptt") is False
+        sent_path = Path(args[1])
+        assert sent_path.parent.resolve() == media_dir.resolve()
+        assert sent_path.name.startswith("outbound_inline_")
+        assert sent_path.name.endswith("_song.mp3")
+        assert sent_path.read_bytes() == payload
+
+        ch._client.send_message.assert_awaited_once()
+        sent_text = ch._client.send_message.call_args[0][1]
+        assert sent_text == "Listen:  done"
+        assert "[Audio:" not in sent_text
+
+    async def test_inline_ogg_and_opus_in_tmp_sent_ptt_true(self, tmp_path):
+        ch = _make_channel()
+        media_dir = tmp_path / "media"
+        ch._media_dir = media_dir
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        ogg = tmp_path / "voice.ogg"
+        opus = tmp_path / "note.opus"
+        ogg_bytes = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00ogg"
+        opus_bytes = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00opus"
+        ogg.write_bytes(ogg_bytes)
+        opus.write_bytes(opus_bytes)
+
+        await ch.send(
+            "+85200000000",
+            f"[Audio: {ogg}] [Audio: file://{opus}]",
+            {},
+        )
+
+        assert ch._client.send_audio.await_count == 2
+        for call in ch._client.send_audio.await_args_list:
+            assert call.kwargs.get("ptt") is True
+            assert Path(call.args[1]).parent.resolve() == media_dir.resolve()
+        ch._client.send_message.assert_not_called()
+
+    async def test_inline_audio_only_marker_skips_send_message(
+        self,
+        tmp_path,
+    ):
+        ch = _make_channel()
+        ch._media_dir = tmp_path / "media"
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        mp3 = tmp_path / "ok.mp3"
+        mp3.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00ok")
+
+        await ch.send("+85200000000", f"[Audio: {mp3}]", {})
+
+        ch._client.send_audio.assert_awaited_once()
+        assert ch._client.send_audio.call_args.kwargs.get("ptt") is False
+        ch._client.send_message.assert_not_called()
+
+    async def test_inline_audio_under_media_dir_direct_and_bad_suffix_blocked(
+        self,
+        tmp_path,
+    ):
+        from qwenpaw.app.channels.whatsapp.channel import (
+            _prepare_inline_audio_for_whatsapp_send,
+        )
+
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        cached = media_dir / "cached.m4a"
+        cached.write_bytes(b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00")
+        bad = media_dir / "notes.txt"
+        bad.write_bytes(b"secret")
+
+        ok_path, ok_reason = _prepare_inline_audio_for_whatsapp_send(
+            str(cached),
+            media_dir,
+        )
+        assert ok_path == str(cached.resolve())
+        assert ok_reason is None
+
+        bad_path, bad_reason = _prepare_inline_audio_for_whatsapp_send(
+            str(bad),
+            media_dir,
+        )
+        assert bad_path is None
+        assert "unsupported audio suffix" in (bad_reason or "")
+
+        ch = _make_channel()
+        ch._media_dir = media_dir
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        await ch.send("+85200000000", f"[Audio: {cached}]", {})
+
+        ch._client.send_audio.assert_awaited_once()
+        assert ch._client.send_audio.call_args.args[1] == str(
+            cached.resolve(),
+        )
+        assert ch._client.send_audio.call_args.kwargs.get("ptt") is False
+        assert not list(media_dir.glob("outbound_inline_*"))
+        ch._client.send_message.assert_not_called()
+
+    async def test_inline_audio_blocks_outside_tmp_and_fake_magic(
+        self,
+        tmp_path,
+    ):
+        from qwenpaw.app.channels.whatsapp.channel import (
+            _prepare_inline_audio_for_whatsapp_send,
+        )
+
+        media_dir = tmp_path / "media"
+        fake = tmp_path / "fake.mp3"
+        fake.write_bytes(b"secret")
+
+        p_fake, r_fake = _prepare_inline_audio_for_whatsapp_send(
+            str(fake),
+            media_dir,
+        )
+        assert p_fake is None
+        assert r_fake == "file header is not a supported audio format"
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as shm_dir:
+            outside = Path(shm_dir) / "outside.mp3"
+            outside.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00outside")
+
+            p_out, r_out = _prepare_inline_audio_for_whatsapp_send(
+                str(outside),
+                media_dir,
+            )
+            assert p_out is None
+            assert "outside allowed roots" in (r_out or "")
+
+            ch = _make_channel()
+            ch._media_dir = media_dir
+            ch._client.send_audio = AsyncMock()
+            ch._client.send_message = AsyncMock()
+
+            text = (
+                f"Check [Audio: {outside}] and "
+                f"[Audio: {fake}] and [Audio: /tmp/demo/foo.mp3]"
+            )
+            await ch.send("+85200000000", text, {})
+
+            ch._client.send_audio.assert_not_called()
+            ch._client.send_message.assert_awaited_once()
+            sent_text = ch._client.send_message.call_args[0][1]
+            assert "[Audio:" not in sent_text
+            assert sent_text == "Check  and  and"
+
+    def test_has_audio_magic_supported_headers_and_rejections(self, tmp_path):
+        from qwenpaw.app.channels.whatsapp.channel import _has_audio_magic
+
+        valid_cases = {
+            "id3.mp3": b"ID3\x03\x00\x00\x00\x00\x00\x00",
+            "sync.mp3": b"\xff\xfb\x90\x64\x00\x00",
+            "adts.aac": b"\xff\xf1\x50\x80\x00\x1f\xfc",
+            "voice.ogg": b"OggS\x00\x02\x00\x00\x00\x00",
+            "sound.wav": b"RIFF\x24\x00\x00\x00WAVEfmt ",
+            "track.flac": b"fLaC\x00\x00\x00\x22",
+            "song.m4a": b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00",
+        }
+        for name, data in valid_cases.items():
+            f = tmp_path / name
+            f.write_bytes(data)
+            assert _has_audio_magic(f) is True, name
+
+        invalid_cases = {
+            "text.mp3": b"secret",
+            "webp.wav": b"RIFF\x24\x00\x00\x00WEBP",
+            "short.mp3": b"\xff",
+        }
+        for name, data in invalid_cases.items():
+            f = tmp_path / name
+            f.write_bytes(data)
+            assert _has_audio_magic(f) is False, name
+
+    async def test_backtick_code_span_protects_audio_and_image_markers(
+        self,
+        tmp_path,
+    ):
+        ch = _make_channel()
+        ch._media_dir = tmp_path / "media"
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_image = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        a_mp3 = tmp_path / "a.mp3"
+        a_mp3.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00mp3")
+        b_png = tmp_path / "b.png"
+        b_png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+        text = f"請用 `[Audio: {a_mp3}]` 或 `[Image: {b_png}]` 發送"
+        await ch.send("+85200000000", text, {})
+
+        ch._client.send_audio.assert_not_called()
+        ch._client.send_image.assert_not_called()
+        ch._client.send_message.assert_awaited_once()
+        assert ch._client.send_message.call_args[0][1] == text
+
+    async def test_mixed_backtick_code_span_and_real_audio_marker(
+        self,
+        tmp_path,
+    ):
+        ch = _make_channel()
+        ch._media_dir = tmp_path / "media"
+        ch._client.send_audio = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        a_mp3 = tmp_path / "a.mp3"
+        a_mp3.write_bytes(b"ID3\x04\x00\x00\x00\x00\x00\x00mp3")
+
+        text = f"語法 `[Audio: {a_mp3}]` 示範：[Audio: {a_mp3}]"
+        await ch.send("+85200000000", text, {})
+
+        ch._client.send_audio.assert_awaited_once()
+        ch._client.send_message.assert_awaited_once()
+        assert (
+            ch._client.send_message.call_args[0][1]
+            == f"語法 `[Audio: {a_mp3}]` 示範："
+        )
+
+
+# ===================================================================
+# TestInlineVideoAndBacktickGuard
+# ===================================================================
+
+
+class TestInlineVideoAndBacktickGuard:
+    """Inline ``[Video: /path]`` sending, security checks, and ```` guard."""
+
+    async def test_inline_mp4_in_tmp_copied_to_media_dir_and_sent(
+        self,
+        tmp_path,
+    ):
+        ch = _make_channel()
+        media_dir = tmp_path / "media"
+        ch._media_dir = media_dir
+        ch._client.send_video = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        mp4 = tmp_path / "clip.mp4"
+        payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        mp4.write_bytes(payload)
+
+        await ch.send(
+            "+85200000000",
+            f"Watch: [Video: {mp4}] done",
+            {},
+        )
+
+        ch._client.send_video.assert_awaited_once()
+        sent_path = Path(ch._client.send_video.call_args.args[1])
+        assert sent_path.parent.resolve() == media_dir.resolve()
+        assert sent_path.name.startswith("outbound_inline_")
+        assert sent_path.name.endswith("_clip.mp4")
+        assert sent_path.read_bytes() == payload
+
+        ch._client.send_message.assert_awaited_once()
+        sent_text = ch._client.send_message.call_args[0][1]
+        assert sent_text == "Watch:  done"
+        assert "[Video:" not in sent_text
+
+    async def test_inline_video_under_media_dir_direct_and_bad_suffix_blocked(
+        self,
+        tmp_path,
+    ):
+        from qwenpaw.app.channels.whatsapp.channel import (
+            _prepare_inline_video_for_whatsapp_send,
+        )
+
+        media_dir = tmp_path / "media"
+        media_dir.mkdir()
+        cached = media_dir / "cached.webm"
+        cached.write_bytes(b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01")
+        bad = media_dir / "notes.txt"
+        bad.write_bytes(b"secret")
+
+        ok_path, ok_reason = _prepare_inline_video_for_whatsapp_send(
+            str(cached),
+            media_dir,
+        )
+        assert ok_path == str(cached.resolve())
+        assert ok_reason is None
+
+        bad_path, bad_reason = _prepare_inline_video_for_whatsapp_send(
+            str(bad),
+            media_dir,
+        )
+        assert bad_path is None
+        assert "unsupported video suffix" in (bad_reason or "")
+
+        ch = _make_channel()
+        ch._media_dir = media_dir
+        ch._client.send_video = AsyncMock()
+        ch._client.send_message = AsyncMock()
+
+        await ch.send("+85200000000", f"[Video: file://{cached}]", {})
+
+        ch._client.send_video.assert_awaited_once()
+        assert ch._client.send_video.call_args.args[1] == str(
+            cached.resolve(),
+        )
+        assert not list(media_dir.glob("outbound_inline_*"))
+        ch._client.send_message.assert_not_called()
+
+    async def test_inline_video_blocks_outside_tmp_and_fake_magic_and_backtick(
+        self,
+        tmp_path,
+    ):
+        from qwenpaw.app.channels.whatsapp.channel import (
+            _has_video_magic,
+            _prepare_inline_video_for_whatsapp_send,
+        )
+
+        media_dir = tmp_path / "media"
+        fake = tmp_path / "fake.mp4"
+        fake.write_bytes(b"not-a-video")
+        assert _has_video_magic(fake) is False
+
+        p_fake, r_fake = _prepare_inline_video_for_whatsapp_send(
+            str(fake),
+            media_dir,
+        )
+        assert p_fake is None
+        assert r_fake == "file header is not a supported video format"
+
+        good = tmp_path / "good.mp4"
+        good.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")
+        assert _has_video_magic(good) is True
+
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as shm_dir:
+            outside = Path(shm_dir) / "outside.mp4"
+            outside.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00")
+
+            p_out, r_out = _prepare_inline_video_for_whatsapp_send(
+                str(outside),
+                media_dir,
+            )
+            assert p_out is None
+            assert "outside allowed roots" in (r_out or "")
+
+            ch = _make_channel()
+            ch._media_dir = media_dir
+            ch._client.send_video = AsyncMock()
+            ch._client.send_message = AsyncMock()
+
+            text = f"Keep `[Video: {good}]` but drop [Video: {outside}]"
+            await ch.send("+85200000000", text, {})
+
+            ch._client.send_video.assert_not_called()
+            ch._client.send_message.assert_awaited_once()
+            assert (
+                ch._client.send_message.call_args[0][1]
+                == f"Keep `[Video: {good}]` but drop"
+            )

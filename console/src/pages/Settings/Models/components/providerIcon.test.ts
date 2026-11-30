@@ -33,6 +33,7 @@ describe("providerIcon", () => {
       "aliyun-tokenplan",
       "deepseek",
       "gemini",
+      "agy-acp",
       "azure-openai",
       "anthropic",
       "ollama",

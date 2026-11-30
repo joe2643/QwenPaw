@@ -597,3 +597,352 @@ async def test_bridge_process_forwards_tools_over_mcp() -> None:
         "name": host_tools.CONSULT_ADVISOR,
         "arguments": {"question": "Which way?"},
     }
+
+
+def test_submit_tool_offers_the_backend_command() -> None:
+    """An agent on a third-party backend hands work on with the same
+    options as a QwenPaw one, a swarm included."""
+    properties = host_tools._SPECS["submit_to_agent"]["inputSchema"][
+        "properties"
+    ]
+    assert properties["command"]["type"] == "string"
+    assert "swarm" in properties["command"]["description"]
+
+
+# ---------------------------------------------------------------------
+# Host-bridged background-async MCP drivers
+# ---------------------------------------------------------------------
+
+
+async def test_host_bridged_mcp_runs_background_async_and_wakes(
+    monkeypatch,
+) -> None:
+    """A background-async MCP driver bridged via host_tools returns a task id
+    immediately and wakes the calling conversation when it finishes."""
+    import asyncio
+    import re
+
+    from qwenpaw.app import multi_agent_manager
+    from qwenpaw.app.routers import console as console_router
+    from qwenpaw.drivers.contracts import DriverCard
+    from qwenpaw.drivers.credentials.providers import NoneProvider
+    from qwenpaw.drivers.handlers.mcp import MCPDriverHandler
+    from qwenpaw.drivers.policy_types import DriverPolicy
+
+    gate = asyncio.Event()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    ask_gemini_tool = SimpleNamespace(
+        name="ask_gemini",
+        description="Ask Gemini",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "async": {
+                    "type": "boolean",
+                    "default": True,
+                    "x-qwenpaw-background": True,
+                    "x-qwenpaw-timeout": 99999,
+                    "x-qwenpaw-session-prefix": "gem_",
+                },
+                "notify": {"type": "boolean", "default": True},
+            },
+            "required": ["question"],
+        },
+    )
+
+    class _FakeClient:
+        async def list_tools(self) -> list[Any]:
+            return [ask_gemini_tool]
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            calls.append((name, dict(arguments)))
+            await gate.wait()
+            sid = arguments.get("_allocated_session_id") or "gem_sync"
+            return SimpleNamespace(
+                content=[SimpleNamespace(text=f"[session_id: {sid}]\n\nDone")],
+                isError=False,
+            )
+
+    card = DriverCard(
+        name="ask_gemini",
+        protocol="mcp",
+        endpoint={"transport": "stdio", "command": "true"},
+        config={},
+        policy=DriverPolicy(default_effect="allow"),
+    )
+    handler = MCPDriverHandler(card, NoneProvider())
+    handler._client = _FakeClient()
+
+    class _FakeDriverManager:
+        async def list_driver_capabilities(
+            self,
+            name: str,
+            *,
+            kind: str | None = None,
+            request_context: dict[str, str] | None = None,
+        ) -> list[Any]:
+            del kind
+            assert name == "ask_gemini"
+            return await handler.list_capabilities(
+                request_context=request_context,
+            )
+
+        async def invoke_capability(self, invocation: Any) -> Any:
+            return await handler.invoke_capability(invocation)
+
+    class _FakeManager:
+        async def get_agent(self, agent_id: str) -> Any:
+            assert agent_id == "default"
+            return SimpleNamespace(driver_manager=_FakeDriverManager())
+
+    fake_manager = _FakeManager()
+    wakes: list[tuple[Any, Any, str]] = []
+    monkeypatch.setattr(
+        multi_agent_manager,
+        "get_registered_multi_agent_manager",
+        lambda: fake_manager,
+    )
+    monkeypatch.setattr(
+        console_router,
+        "schedule_wake",
+        lambda mgr, target, text: wakes.append((mgr, target, text)),
+    )
+
+    token = host_tools.register(
+        HostToolContext(
+            agent_id="default",
+            session_id="whatsapp:group:123@g.us",
+            user_id="+85200000001",
+            channel="whatsapp",
+            channel_meta={"chat_jid": "123@g.us", "is_group": True},
+        ),
+    )
+    req = SimpleNamespace(
+        headers={host_tools.TOKEN_HEADER: token},
+        app=SimpleNamespace(state=SimpleNamespace(multi_agent_manager=fake_manager)),
+    )
+
+    listed = await harnesses_router.get_host_mcp_tools("ask_gemini", req)
+    assert [tool["name"] for tool in listed["tools"]] == ["ask_gemini"]
+    async_schema = listed["tools"][0]["inputSchema"]["properties"]["async"]
+    assert "x-qwenpaw-background" not in async_schema
+
+    res = await harnesses_router.post_host_mcp_tool_call(
+        "ask_gemini",
+        harnesses_router.HostToolCall(
+            name="ask_gemini",
+            arguments={"question": "Audit E0023"},
+        ),
+        req,
+    )
+    assert res["is_error"] is False
+    task_match = re.search(r"\[TASK_ID:\s*(task-[a-f0-9]+)\]", res["text"])
+    sess_match = re.search(r"\[SESSION:\s*(gem_[a-f0-9]+)\]", res["text"])
+    assert task_match is not None
+    assert sess_match is not None
+    assert wakes == []
+
+    gate.set()
+    task_id = task_match.group(1)
+    for _ in range(50):
+        state = await console_router.get_console_chat_task(task_id)
+        if state["status"] == "finished":
+            break
+        await asyncio.sleep(0.01)
+
+    assert len(wakes) == 1
+    mgr, target, notice = wakes[0]
+    assert mgr is fake_manager
+    assert target.agent_id == "default"
+    assert target.session_id == "whatsapp:group:123@g.us"
+    assert target.channel == "whatsapp"
+    assert target.user_id == "+85200000001"
+    assert target.channel_meta == {"chat_jid": "123@g.us", "is_group": True}
+    assert f"[session_id: {sess_match.group(1)}]" in notice
+    assert "Done" in notice
+
+
+async def test_bridge_process_supports_custom_server_name() -> None:
+    """Host-bridged MCP servers reuse host_tools_bridge under their own name."""
+    _HostToolsHandler.seen = []
+    server = HTTPServer(("127.0.0.1", 0), _HostToolsHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/host-tools/mcp/ask_gemini"
+    script = Path(host_tools_bridge.__file__).resolve()
+    parameters = StdioServerParameters(
+        command=sys.executable,
+        args=["-I", "-B", str(script)],
+        env={
+            host_tools_bridge.URL_ENV: url,
+            host_tools_bridge.TOKEN_ENV: "mcp-token",
+            host_tools_bridge.SERVER_NAME_ENV: "ask_gemini",
+        },
+    )
+    try:
+        async with stdio_client(parameters) as (read, write):
+            async with ClientSession(read, write) as session:
+                init = await session.initialize()
+                listed = await session.list_tools()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert init.serverInfo.name == "ask_gemini"
+    assert len(listed.tools) == 2
+    assert _HostToolsHandler.seen[0]["path"] == "/host-tools/mcp/ask_gemini"
+    assert _HostToolsHandler.seen[0]["token"] == "mcp-token"
+
+
+# ---------------------------------------------------------------------
+# Outbound media delivery (send_file_to_user) for third-party harnesses
+# ---------------------------------------------------------------------
+
+
+def test_send_file_to_user_follows_builtin_switch_and_spec() -> None:
+    assert "send_file_to_user" in host_tools.TOOL_NAMES
+
+    disabled = _agent(tools=("list_agents",))
+    assert "send_file_to_user" not in host_tools.enabled_tools(disabled, _ALL)
+
+    enabled = _agent(tools=("send_file_to_user",))
+    assert "send_file_to_user" in host_tools.enabled_tools(enabled, _ALL)
+    specs = {s["name"]: s for s in host_tools.tool_specs(enabled, _ALL)}
+    assert "send_file_to_user" in specs
+    assert specs["send_file_to_user"]["inputSchema"]["required"] == [
+        "file_path",
+    ]
+
+
+async def test_send_file_to_user_dispatches_video_and_other_media_to_channel(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from qwenpaw.agents.tools import send_file as send_file_mod
+    from qwenpaw.schemas import ContentType
+
+    _serve(monkeypatch, _agent("default", tools=("send_file_to_user",)))
+
+    # Stage straight into tmp_path so tests never touch real workspace media.
+    async def fake_stage(src: str) -> Path:
+        staged = tmp_path / "staged" / Path(src).name
+        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged.write_bytes(Path(src).read_bytes())
+        return staged
+
+    monkeypatch.setattr(send_file_mod, "stage_outbound_file", fake_stage)
+
+    sent: list[tuple[str, list[Any], dict[str, Any]]] = []
+
+    class FakeChannel:
+        def to_handle_from_target(
+            self,
+            *,
+            user_id: str,
+            session_id: str,
+        ) -> str:
+            return f"handle:{user_id}:{session_id}"
+
+        async def send_content_parts(
+            self,
+            to_handle: str,
+            parts: list[Any],
+            meta: dict[str, Any],
+        ) -> None:
+            sent.append((to_handle, list(parts), dict(meta)))
+
+    class FakeChannelManager:
+        async def get_channel(self, name: str):
+            return FakeChannel() if name == "whatsapp" else None
+
+    class FakeManager:
+        async def get_agent(self, agent_id: str):
+            assert agent_id == "default"
+            return SimpleNamespace(channel_manager=FakeChannelManager())
+
+    ctx = HostToolContext(
+        agent_id="default",
+        session_id="whatsapp:group:sample@g.us",
+        user_id="+85200000000",
+        channel="whatsapp",
+        channel_meta={"chat_jid": "sample@g.us", "is_group": True},
+    )
+
+    samples = [
+        ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", ContentType.VIDEO, "video_url"),
+        ("pic.png", b"\x89PNG\r\n\x1a\n", ContentType.IMAGE, "image_url"),
+        ("voice.mp3", b"ID3\x03\x00", ContentType.AUDIO, "data"),
+        ("report.pdf", b"%PDF-1.4\n", ContentType.FILE, "file_url"),
+    ]
+    for fname, payload, expected_type, attr_name in samples:
+        src = tmp_path / fname
+        src.write_bytes(payload)
+        res = await host_tools.call_tool(
+            FakeManager(),
+            ctx,
+            "send_file_to_user",
+            {"file_path": str(src)},
+        )
+        assert "Sent" in res and fname in res
+
+    assert len(sent) == 4
+    for idx, (fname, _payload, expected_type, attr_name) in enumerate(samples):
+        to_handle, parts, meta = sent[idx]
+        assert to_handle == "handle:+85200000000:whatsapp:group:sample@g.us"
+        assert meta["chat_jid"] == "sample@g.us"
+        assert meta["session_id"] == "whatsapp:group:sample@g.us"
+        assert len(parts) == 1
+        assert parts[0].type == expected_type
+        url_val = getattr(parts[0], attr_name)
+        assert isinstance(url_val, str) and url_val.startswith("file://")
+        assert url_val.endswith(fname)
+
+
+async def test_send_file_to_user_fails_closed_on_missing_file_or_channel(
+    monkeypatch,
+    tmp_path: Path,
+) -> None:
+    from qwenpaw.agents.tools import send_file as send_file_mod
+
+    _serve(monkeypatch, _agent("default", tools=("send_file_to_user",)))
+
+    async def fake_stage(src: str) -> Path:
+        return Path(src)
+
+    monkeypatch.setattr(send_file_mod, "stage_outbound_file", fake_stage)
+
+    class EmptyChannelManager:
+        async def get_channel(self, _name: str):
+            return None
+
+    class FakeManager:
+        async def get_agent(self, _agent_id: str):
+            return SimpleNamespace(channel_manager=EmptyChannelManager())
+
+    ctx = HostToolContext(
+        agent_id="default",
+        session_id="sess-1",
+        user_id="u1",
+        channel="whatsapp",
+    )
+
+    with pytest.raises(ValueError, match="does not exist"):
+        await host_tools.call_tool(
+            FakeManager(),
+            ctx,
+            "send_file_to_user",
+            {"file_path": str(tmp_path / "missing.mp4")},
+        )
+
+    existing = tmp_path / "real.mp4"
+    existing.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    with pytest.raises(ValueError, match="not available"):
+        await host_tools.call_tool(
+            FakeManager(),
+            ctx,
+            "send_file_to_user",
+            {"file_path": str(existing)},
+        )
+

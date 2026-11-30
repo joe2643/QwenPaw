@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Awaitable, Optional
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -188,3 +188,251 @@ async def send_message(
             status_code=500,
             detail=f"Failed to send message: {str(e)}",
         ) from e
+
+
+class SetGroupPhotoRequest(BaseModel):
+    """Request model for updating a channel group's photo/icon."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    channel: str = Field(
+        default="whatsapp",
+        description="Target channel (defaults to 'whatsapp')",
+    )
+    group_jid: str = Field(
+        ...,
+        description=(
+            "Target group JID (e.g., '12345@g.us' or 'group:12345@g.us')"
+        ),
+    )
+    image_path: str = Field(
+        ...,
+        description="Local path to the group photo image",
+    )
+
+
+class SetGroupPhotoResponse(BaseModel):
+    """Response model for set group photo endpoint."""
+
+    success: bool = Field(
+        ...,
+        description="Whether the group photo was updated successfully",
+    )
+    picture_id: str = Field(
+        ...,
+        description="Picture ID returned by the channel",
+    )
+    message: str = Field(
+        ...,
+        description="Status message",
+    )
+
+
+async def _resolve_agent_channel_manager(
+    http_request: Request,
+    x_agent_id: Optional[str],
+) -> Any:
+    """Resolve the ChannelManager for the requested agent."""
+    agent_id = x_agent_id or "default"
+    multi_agent_manager = _get_multi_agent_manager(http_request)
+
+    try:
+        workspace = await multi_agent_manager.get_agent(agent_id)
+    except (ValueError, AppBaseException) as e:
+        logger.error("Agent not found: %s", e)
+        raise HTTPException(
+            status_code=404,
+            detail=f"Agent not found: {agent_id}",
+        ) from e
+    except Exception as e:
+        logger.error("Failed to get agent workspace: %s", e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to get agent workspace: {str(e)}",
+        ) from e
+
+    channel_manager = workspace.channel_manager
+    if not channel_manager:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Channel manager not initialized for agent {agent_id}",
+        )
+    return channel_manager
+
+
+async def _execute_group_action(
+    *,
+    channel: str,
+    action_name: str,
+    action_noun: str,
+    coro: Awaitable[str],
+) -> str:
+    """Await a channel group-admin action and map exceptions to HTTP codes."""
+    try:
+        return await coro
+    except ValueError as e:
+        logger.warning(
+            "Invalid %s request for %s: %s",
+            action_name,
+            channel,
+            e,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=str(e),
+        ) from e
+    except KeyError as e:
+        logger.warning("Channel not found: %s", e)
+        raise HTTPException(
+            status_code=404,
+            detail=f"Channel not found: {channel}",
+        ) from e
+    except NotImplementedError as e:
+        logger.warning(
+            "%s not supported by %s: %s",
+            action_name,
+            channel,
+            e,
+        )
+        raise HTTPException(
+            status_code=501,
+            detail=(
+                str(e)
+                or f"Channel '{channel}' does not support setting {action_noun}"
+            ),
+        ) from e
+    except ConnectionError as e:
+        logger.warning(
+            "Channel %s not connected during %s: %s",
+            channel,
+            action_name,
+            e,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=str(e) or f"Channel '{channel}' is not connected",
+        ) from e
+    except Exception as e:
+        logger.error(
+            "Failed to set %s on %s: %s",
+            action_noun,
+            channel,
+            e,
+            exc_info=True,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to set {action_noun}: {str(e)}",
+        ) from e
+
+
+@router.post("/group-photo", response_model=SetGroupPhotoResponse)
+async def set_group_photo(
+    request: SetGroupPhotoRequest,
+    http_request: Request,
+    x_agent_id: Optional[str] = Header(None, alias="X-Agent-Id"),
+) -> SetGroupPhotoResponse:
+    """Update the profile photo (icon) of a group chat on a channel."""
+    channel_manager = await _resolve_agent_channel_manager(
+        http_request,
+        x_agent_id,
+    )
+
+    agent_info = f" (agent: {x_agent_id})" if x_agent_id else ""
+    logger.info(
+        "API set_group_photo%s: channel=%s group_jid=%s",
+        agent_info,
+        request.channel,
+        request.group_jid[:60] if request.group_jid else "",
+    )
+
+    picture_id = await _execute_group_action(
+        channel=request.channel,
+        action_name="set_group_photo",
+        action_noun="group photo",
+        coro=channel_manager.set_group_photo(
+            channel=request.channel,
+            group_jid=request.group_jid,
+            image_path=request.image_path,
+        ),
+    )
+    return SetGroupPhotoResponse(
+        success=True,
+        picture_id=picture_id,
+        message=f"Group photo updated successfully on {request.channel}",
+    )
+
+
+class SetGroupNameRequest(BaseModel):
+    """Request model for updating a channel group's name/subject."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    channel: str = Field(
+        default="whatsapp",
+        description="Target channel (defaults to 'whatsapp')",
+    )
+    group_jid: str = Field(
+        ...,
+        description=(
+            "Target group JID (e.g., '12345@g.us' or 'group:12345@g.us')"
+        ),
+    )
+    name: str = Field(
+        ...,
+        description="New group name (1-100 characters, no control chars)",
+    )
+
+
+class SetGroupNameResponse(BaseModel):
+    """Response model for set group name endpoint."""
+
+    success: bool = Field(
+        ...,
+        description="Whether the group name was updated successfully",
+    )
+    name: str = Field(
+        ...,
+        description="Updated group name",
+    )
+    message: str = Field(
+        ...,
+        description="Status message",
+    )
+
+
+@router.post("/group-name", response_model=SetGroupNameResponse)
+async def set_group_name(
+    request: SetGroupNameRequest,
+    http_request: Request,
+    x_agent_id: Optional[str] = Header(None, alias="X-Agent-Id"),
+) -> SetGroupNameResponse:
+    """Update the name (subject) of a group chat on a channel."""
+    channel_manager = await _resolve_agent_channel_manager(
+        http_request,
+        x_agent_id,
+    )
+
+    agent_info = f" (agent: {x_agent_id})" if x_agent_id else ""
+    logger.info(
+        "API set_group_name%s: channel=%s group_jid=%s",
+        agent_info,
+        request.channel,
+        request.group_jid[:60] if request.group_jid else "",
+    )
+
+    updated_name = await _execute_group_action(
+        channel=request.channel,
+        action_name="set_group_name",
+        action_noun="group name",
+        coro=channel_manager.set_group_name(
+            channel=request.channel,
+            group_jid=request.group_jid,
+            name=request.name,
+        ),
+    )
+    return SetGroupNameResponse(
+        success=True,
+        name=updated_name,
+        message=f"Group name updated successfully on {request.channel}",
+    )

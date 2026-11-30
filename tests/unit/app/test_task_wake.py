@@ -18,6 +18,7 @@ from qwenpaw.app.task_wake import (
     build_notification,
     current_wake_target,
     deliver_wake,
+    wake_target_for_request,
 )
 from qwenpaw.schemas import AgentRequest, Message, Role
 
@@ -141,6 +142,27 @@ def test_notification_carries_the_last_message_of_the_worker() -> None:
     assert "<worker-output>\nAll tests pass.\n</worker-output>" in text
     assert "Working on it" not in text
     assert "check_agent_task" not in text
+
+
+def test_notification_asks_for_a_report_to_the_conversation_first() -> None:
+    """Told to "continue the work or report it", an agent checked the
+    result, kept working and never said the task had finished; messages
+    that arrived during that turn then took over its reply."""
+    text = build_notification(
+        task_id="task-1",
+        worker_agent="coder",
+        result={"status": "completed", "output": []},
+        elapsed_seconds=5,
+    )
+
+    closing = text.split("</worker-output>")[1]
+    assert "First send the people in this conversation" in closing
+    assert "before any other step" in closing
+    assert "do not replace this report" in closing
+    # Reporting is no longer one of two choices.
+    assert "or report it" not in closing
+    # A report already made is not made twice.
+    assert "do not repeat it" in closing
 
 
 def test_notification_reports_a_failure_and_cuts_a_long_result() -> None:
@@ -449,3 +471,96 @@ async def test_a_busy_console_chat_starts_the_turn_after_the_running_one(
     await reader
     assert await delivery == "started a turn after the running turn ended"
     assert len(channel.started) == 1
+
+
+# ---------------------------------------------------------------------------
+# The conversation of a running turn, for waking it after the system stops it
+# ---------------------------------------------------------------------------
+
+
+def test_a_channel_request_names_the_conversation_to_wake() -> None:
+    request = SimpleNamespace(
+        session_id="whatsapp:group:1@g.us",
+        user_id="+100",
+        channel="whatsapp",
+        channel_meta={
+            "chat_jid": "1@g.us",
+            "is_group": True,
+            "client": object(),
+        },
+    )
+
+    target = wake_target_for_request("default", request)
+
+    assert target == WakeTarget(
+        agent_id="default",
+        session_id="whatsapp:group:1@g.us",
+        user_id="+100",
+        channel="whatsapp",
+        # What cannot be written down is left out.
+        channel_meta={"chat_jid": "1@g.us", "is_group": True},
+        depth=1,
+    )
+
+
+def test_waking_a_stopped_turn_keeps_its_place_in_a_chain() -> None:
+    request = SimpleNamespace(
+        session_id="s",
+        user_id="u",
+        channel="whatsapp",
+        channel_meta={WAKE_DEPTH_KEY: 3},
+    )
+
+    target = wake_target_for_request("default", request)
+
+    # Continuing a turn is not one more step of the chain.
+    assert target is not None and target.depth == 3
+
+
+def test_a_request_without_a_conversation_names_nothing() -> None:
+    request = SimpleNamespace(session_id="", user_id="u", channel="whatsapp")
+
+    assert wake_target_for_request("default", request) is None
+
+
+async def test_a_woken_console_turn_can_itself_be_woken_again() -> None:
+    tracker = TaskTracker()
+    seen: list[Any] = []
+
+    class _Channel(_ConsoleChannel):
+        async def stream_one(self, payload: Any):
+            runs = await tracker.snapshot_active_runs()
+            seen.extend(run.resume_target for run in runs.values())
+            yield "data: {}\n\n"
+
+    await deliver_wake(
+        _Manager(_workspace(_Channel(), tracker)),
+        _CONSOLE_TARGET,
+        "notice",
+    )
+
+    assert seen == [_CONSOLE_TARGET]
+
+
+async def test_a_notice_waits_while_the_agent_moves_onto_other_history() -> None:
+    workspace = _workspace(_Channel(), TaskTracker())
+    order: list[str] = []
+
+    class _SwitchingManager(_Manager):
+        async def wait_for_history_switch(self, agent_id: str) -> bool:
+            order.append(f"waited:{agent_id}")
+            return True
+
+        async def get_agent(self, agent_id: str) -> Any:
+            order.append("asked")
+            return await super().get_agent(agent_id)
+
+    how = await deliver_wake(
+        _SwitchingManager(workspace),
+        _GROUP_TARGET,
+        "notice",
+    )
+
+    # Asked first, the agent would have refused and the notice been lost.
+    assert order == ["waited:default", "asked"]
+    assert how == "queued on the channel"

@@ -586,11 +586,12 @@ async def test_workspace_cleanup_survives_repeated_cancellation(workspace):
 
 
 @pytest.mark.asyncio
-async def test_harness_memory_is_flushed_before_the_memory_manager_stops(
+async def test_harness_memory_is_handed_over_before_the_memory_manager_stops(
     workspace,
 ):
     # Turns of a third-party backend wait in memory for the auto-memory
-    # interval; a memory manager that is already stopping refuses them.
+    # interval; the memory manager writes them down for the next instance,
+    # which it can only do while it is still there.
     order: list[str] = []
 
     class Memory:
@@ -598,8 +599,8 @@ async def test_harness_memory_is_flushed_before_the_memory_manager_stops(
             order.append("memory closed")
 
     class Harness:
-        def flush_memory(self):
-            order.append("harness flushed")
+        async def hand_over_memory(self):
+            order.append("harness handed over")
 
         async def stop(self):
             order.append("harness stopped")
@@ -611,4 +612,8 @@ async def test_harness_memory_is_flushed_before_the_memory_manager_stops(
 
     await workspace.stop()
 
-    assert order == ["harness flushed", "memory closed", "harness stopped"]
+    assert order == [
+        "harness handed over",
+        "memory closed",
+        "harness stopped",
+    ]

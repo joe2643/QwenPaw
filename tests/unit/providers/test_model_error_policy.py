@@ -74,6 +74,22 @@ def test_context_overflow_does_not_fallback() -> None:
     assert decision.fallback_eligible is False
 
 
+def test_gemini_token_count_overflow_does_not_fallback() -> None:
+    """2026-10-17: Gemini's 400 overflow was replaced by the fallback
+    model's 429, so compact-and-retry never ran.  The chain must hand the
+    overflow back instead of trying the next model."""
+    decision = classify_model_error(
+        HttpError(
+            400,
+            "Error code: 400 - The input token count (1063000) exceeds "
+            "the maximum number of tokens allowed (1048576).",
+        ),
+    )
+
+    assert decision.retryable is False
+    assert decision.fallback_eligible is False
+
+
 def test_response_status_is_rate_limited() -> None:
     decision = classify_model_error(ResponseStatusError(429))
 

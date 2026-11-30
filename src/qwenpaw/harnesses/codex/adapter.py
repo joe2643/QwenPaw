@@ -679,6 +679,11 @@ class CodexAdapter(HarnessAdapter):
         )
         service = get_approval_service()
         agent_id = str(context.get("agent_id") or "default")
+        extra = {
+            k: context[k]
+            for k in ("channel_meta", "_channel_instance")
+            if context.get(k) is not None
+        }
         pending = await service.create_pending_summary(
             session_id=session_id,
             root_session_id=str(context.get("root_session_id") or session_id),
@@ -687,6 +692,7 @@ class CodexAdapter(HarnessAdapter):
             channel=str(context.get("channel") or "console"),
             agent_id=agent_id,
             summary=summary,
+            **({"extra": extra} if extra else {}),
         )
         decision = await service.wait_for_approval(
             pending,

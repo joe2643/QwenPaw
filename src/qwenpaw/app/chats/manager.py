@@ -472,6 +472,31 @@ class ChatManager:  # pylint: disable=too-many-public-methods
             await self._repo.upsert_chat(updated)
             return updated
 
+    async def clear_session_models(self) -> int:
+        """Drop every conversation's own model (and its thinking settings).
+
+        Used when the agent moves to another backend: the choice was made
+        for the backend it leaves.  Returns how many conversations had one.
+        """
+        cleared = 0
+        async with self._lock:
+            for existing in await self._repo.list_chats():
+                meta = dict(existing.meta or {})
+                runtime = dict(meta.get(f"runtime_context") or {})
+                if f"model" not in runtime and f"thinking" not in runtime:
+                    continue
+                runtime.pop(f"model", None)
+                runtime.pop(f"thinking", None)
+                if runtime:
+                    meta[f"runtime_context"] = runtime
+                else:
+                    meta.pop(f"runtime_context", None)
+                await self._repo.upsert_chat(
+                    existing.model_copy(update={f"meta": meta}),
+                )
+                cleared += 1
+        return cleared
+
     async def set_session_thinking(
         self,
         chat_id: str,

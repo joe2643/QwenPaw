@@ -261,6 +261,7 @@ def build_agent_chat_request(
     session_id: Optional[str] = None,
     from_agent: Optional[str] = None,
     root_session_id: Optional[str] = None,
+    command: Optional[str] = None,
 ) -> tuple[str, Dict[str, Any], bool]:
     """Build the inter-agent chat payload and resolve the final session ID.
 
@@ -270,6 +271,8 @@ def build_agent_chat_request(
         session_id: Optional session ID override
         from_agent: Calling agent ID (for identity prefix)
         root_session_id: Root session ID for cross-session approval routing
+        command: A command of the target's backend to run the message
+            with (see :func:`resolve_backend_command`)
 
     Returns:
         Tuple of (final_session_id, request_payload, text_was_prefixed)
@@ -281,6 +284,10 @@ def build_agent_chat_request(
         session_id,
     )
     final_text = ensure_agent_identity_prefix(text, caller_agent_id)
+    if command:
+        # A backend only takes its command from the very start of the
+        # message, so it goes in front of the identity prefix.
+        final_text = f"/{command} {final_text}"
     request_payload = {
         "session_id": final_session_id,
         "user_id": caller_agent_id,
@@ -300,6 +307,39 @@ def build_agent_chat_request(
         request_payload["root_session_id"] = root_session_id
 
     return final_session_id, request_payload, final_text != text
+
+
+def resolve_backend_command(to_agent: str, command: str) -> str:
+    """Check that ``to_agent``'s backend runs ``command`` from a message
+    and return its name.
+
+    Raises ``ValueError`` with a message the calling agent can act on.
+    """
+    from ...config.config import load_agent_config
+    from ...harnesses.registry import get_provider
+
+    name = str(command or "").strip().lstrip("/").lower()
+    if not name:
+        raise ValueError("'command' is empty")
+    backend = getattr(load_agent_config(to_agent), "backend", "") or "qwenpaw"
+    if backend == "qwenpaw":
+        raise ValueError(
+            f"Agent [{to_agent}] runs on QwenPaw's own runtime, which has "
+            f"no /{name} command; 'command' is for agents on a third-party "
+            "backend. Send the task without it.",
+        )
+    available = [
+        item.name
+        for item in get_provider(backend).capabilities.commands
+        if item.prompt
+    ]
+    if name not in available:
+        offered = ", ".join(available) or "none"
+        raise ValueError(
+            f"Agent [{to_agent}] runs on the {backend} backend, which has "
+            f"no /{name} command for tasks (available: {offered}).",
+        )
+    return name
 
 
 def _request_headers(
@@ -786,6 +826,7 @@ async def submit_to_agent(
     session_id: Optional[str] = None,
     task_timeout: float | int | str | None = None,
     notify: bool | str | None = True,
+    command: Optional[str] = None,
 ) -> ToolChunk:
     """Submit a background message to another configured agent.
 
@@ -815,6 +856,13 @@ async def submit_to_agent(
             Deliver the result to this conversation when the task finishes
             (default). Pass ``False`` to collect the result yourself with
             ``check_agent_task``.
+        command (`str`, optional):
+            Run the task with a command of the target agent's backend. An
+            agent on the Antigravity backend takes ``"swarm"``: it splits
+            the task over several agents that work in parallel and reports
+            when they are done. That uses much quota, so use it only for
+            work that divides into independent pieces. Leave out for an
+            ordinary task.
 
     Returns:
         `ToolChunk`:
@@ -853,6 +901,17 @@ async def submit_to_agent(
             f"Agent [{normalized_to_agent}] not exists",
         )
 
+    backend_command: Optional[str] = None
+    if command:
+        try:
+            backend_command = await asyncio.to_thread(
+                resolve_backend_command,
+                normalized_to_agent,
+                command,
+            )
+        except ValueError as exc:
+            return _tool_text_response(f"ERROR: {exc}")
+
     # Get root_session_id from current context for cross-session approval
     from ...app.agent_context import (
         get_current_session_id,
@@ -869,6 +928,7 @@ async def submit_to_agent(
         session_id=normalized_session_id,
         from_agent=None,
         root_session_id=final_root_session,
+        command=backend_command,
     )
 
     if _wants_notification(notify):

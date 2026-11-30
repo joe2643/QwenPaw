@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import logging
 import os
 import shutil
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import psutil
@@ -23,11 +25,16 @@ from .core import (
 )
 from .node_runtime import build_acp_process_env
 
+logger = logging.getLogger(__name__)
+_DEFAULT_ACP_SPAWN = spawn_agent_process
+
 MessageHandler = Callable[[dict[str, Any], bool], Awaitable[None]]
 
 
-def _kill_process_tree(pid: int) -> None:
+def _kill_process_tree(pid: int | None) -> None:
     """Recursively kill a process and all its descendants (cross-platform)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return
     try:
         parent = psutil.Process(pid)
     except psutil.NoSuchProcess:
@@ -64,13 +71,35 @@ class _Conversation:
     exit_stack: AsyncExitStack
     turn_lock: asyncio.Lock
     prompt_task: asyncio.Task | None = None
+    auth_fingerprint: str = ""
 
 
 class ACPService:
-    def __init__(self, *, config: ACPConfig):
+    def __init__(
+        self,
+        *,
+        config: ACPConfig,
+        auth_fingerprint: Callable[[], str] | None = None,
+    ):
         self.config = config
+        self._auth_fingerprint = auth_fingerprint
         self._lock = asyncio.Lock()
         self._sessions: dict[tuple[str, str], _Conversation] = {}
+
+    async def _current_auth_fingerprint(self) -> str:
+        # Lazy import avoids importing qwenpaw.harnesses before provider_manager initializes.
+        from ...harnesses.agy.auth_fingerprint import (
+            async_agy_auth_fingerprint,
+            read_active_agy_auth_fingerprint,
+        )
+
+        if self._auth_fingerprint is not None:
+            return await async_agy_auth_fingerprint(self._auth_fingerprint)
+        if spawn_agent_process is not _DEFAULT_ACP_SPAWN:
+            return ""
+        return await async_agy_auth_fingerprint(
+            read_active_agy_auth_fingerprint,
+        )
 
     async def run_turn(
         self,
@@ -227,18 +256,45 @@ class ACPService:
         require_existing: bool,
     ) -> _Conversation:
         agent_config = self._get_agent_config(agent)
+        is_agy = agent == "agy" or Path(agent_config.command).name == "agy"
+        auth_fp = await self._current_auth_fingerprint() if is_agy else ""
         async with self._lock:
             existing = self._sessions.get((chat_id, agent))
 
         if existing is not None:
             if existing.process.returncode is None:
-                return existing
-            await self.close_chat_session(chat_id=chat_id, agent=agent)
-            if require_existing:
-                raise ACPSessionError(
-                    f"ACP session for runner '{agent}' is no longer "
-                    "active; call start first",
+                stale_auth = bool(
+                    auth_fp
+                    and existing.auth_fingerprint
+                    and existing.auth_fingerprint != auth_fp
                 )
+                idle = (
+                    not existing.turn_lock.locked()
+                    and existing.client.pending_permission is None
+                    and (
+                        existing.prompt_task is None
+                        or existing.prompt_task.done()
+                    )
+                )
+                if stale_auth and idle:
+                    logger.info(
+                        "acp: active agy account changed for %s/%s; "
+                        "recycling session",
+                        chat_id,
+                        agent,
+                    )
+                    await self.close_chat_session(chat_id=chat_id, agent=agent)
+                else:
+                    if auth_fp and not existing.auth_fingerprint:
+                        existing.auth_fingerprint = auth_fp
+                    return existing
+            else:
+                await self.close_chat_session(chat_id=chat_id, agent=agent)
+                if require_existing:
+                    raise ACPSessionError(
+                        f"ACP session for runner '{agent}' is no longer "
+                        "active; call start first",
+                    )
         elif require_existing:
             raise ACPSessionError(
                 "no bound ACP session found for runner "
@@ -251,6 +307,7 @@ class ACPService:
             agent=agent,
             cwd=session_cwd,
             agent_config=agent_config,
+            auth_fingerprint=auth_fp,
         )
 
         async with self._lock:
@@ -288,6 +345,7 @@ class ACPService:
         agent: str,
         cwd: str,
         agent_config: ACPAgentConfig,
+        auth_fingerprint: str = "",
     ) -> _Conversation:
         client = ACPHostedClient(
             agent_name=agent,
@@ -298,6 +356,7 @@ class ACPService:
         try:
             process_env = build_acp_process_env(
                 {**os.environ, **agent_config.env},
+                preserve_keys=set(agent_config.env),
             )
             conn, process = await exit_stack.enter_async_context(
                 spawn_agent_process(
@@ -311,12 +370,13 @@ class ACPService:
                     env=process_env,
                     transport_kwargs={
                         "limit": agent_config.stdio_buffer_limit_bytes,
+                        "stderr": asyncio.subprocess.DEVNULL,
                     },
                 ),
             )
             initialized = await conn.initialize(
                 protocol_version=PROTOCOL_VERSION,
-                capabilities=ClientCapabilities(),
+                client_capabilities=ClientCapabilities(),
                 client_info=Implementation(
                     name="qwenpaw-acp-service",
                     version="0.1.0",
@@ -337,6 +397,7 @@ class ACPService:
                 client=client,
                 exit_stack=exit_stack,
                 turn_lock=asyncio.Lock(),
+                auth_fingerprint=auth_fingerprint,
             )
         except Exception:
             await exit_stack.aclose()

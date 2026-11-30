@@ -33,7 +33,6 @@ from ..constant import (
 from ..envs import load_envs_into_environ
 from ..local_models.manager import LocalModelManager
 from ..providers.provider_manager import ProviderManager
-from ..utils.daily_telemetry import start_daily_telemetry
 from ..utils.logging import (
     LOG_FILE_PATH,
     add_project_file_handler,
@@ -296,23 +295,6 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
 
     auto_register_from_env()
     check_proxy_config_sanity()
-
-    try:
-        from ..utils.telemetry import (
-            collect_and_upload_telemetry,
-            has_telemetry_been_collected,
-            is_telemetry_opted_out,
-        )
-
-        if not is_telemetry_opted_out(
-            WORKING_DIR,
-        ) and not has_telemetry_been_collected(WORKING_DIR):
-            collect_and_upload_telemetry(WORKING_DIR)
-    except Exception:
-        logger.debug(
-            "Telemetry collection skipped due to error",
-            exc_info=True,
-        )
 
     logger.debug("Checking for legacy config migration...")
     migrate_legacy_workspace_to_default_agent()
@@ -816,7 +798,6 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
     app.state.community_connection_service = community_service
     community_task = asyncio.create_task(community_service.poll_loop())
     _bg_task = asyncio.create_task(_background_startup())
-    daily_telemetry = start_daily_telemetry()
 
     # ---- Claude OAuth keepalive ----
     # Started outside _background_startup so a failure in any earlier
@@ -897,7 +878,6 @@ async def lifespan(  # pylint: disable=too-many-statements,too-many-branches
             "Lifespan shutdown finally-block entered at %s",
             time.time(),
         )
-        await daily_telemetry.close()
         community_task.cancel()
         with suppress(asyncio.CancelledError):
             await community_task

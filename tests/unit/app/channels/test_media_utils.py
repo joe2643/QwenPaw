@@ -204,3 +204,85 @@ async def test_sign_media_path_forwards_auth_when_given() -> None:
 @pytest.mark.asyncio
 async def test_sign_media_path_empty_path_returns_none() -> None:
     assert await media_utils.sign_media_path("") is None
+
+
+# ---------------------------------------------------------------- #
+# resolve_local_media_url — reverse lookup via token store          #
+# ---------------------------------------------------------------- #
+
+
+def test_resolve_local_media_url_maps_signed_token_to_existing_file(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    img = tmp_path / "photo.jpeg"
+    img.write_bytes(b"\xff\xd8\xff\xe0jpeg")
+    store = tmp_path / "media_token_store.json"
+    store.write_text(
+        json.dumps({"tok123": [str(img), 9999999999]}),
+        encoding="utf-8",
+    )
+
+    with patch.object(
+        media_utils,
+        "_media_token_store_path",
+        return_value=store,
+    ):
+        assert (
+            media_utils.resolve_local_media_url(
+                "https://media.example.com/media?t=tok123&exp=9999999999&sig=abc",
+            )
+            == str(img)
+        )
+        assert (
+            media_utils.resolve_local_media_url(
+                "http://127.0.0.1:8089/media?t=tok123&exp=9999999999&sig=abc",
+            )
+            == str(img)
+        )
+
+
+def test_resolve_local_media_url_rejects_unrelated_missing_or_stale_urls(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    gone = tmp_path / "deleted.jpg"
+    store = tmp_path / "media_token_store.json"
+    store.write_text(
+        json.dumps({"gone_tok": [str(gone), 9999999999]}),
+        encoding="utf-8",
+    )
+
+    with patch.object(
+        media_utils,
+        "_media_token_store_path",
+        return_value=store,
+    ):
+        assert (
+            media_utils.resolve_local_media_url(
+                "https://example.com/picture.png?t=gone_tok",
+            )
+            is None
+        )
+        assert (
+            media_utils.resolve_local_media_url(
+                "https://media.example.com/media?t=unknown",
+            )
+            is None
+        )
+        assert (
+            media_utils.resolve_local_media_url(
+                "https://media.example.com/media?t=gone_tok",
+            )
+            is None
+        )
+        assert (
+            media_utils.resolve_local_media_url(
+                "https://media.example.com/media?exp=123",
+            )
+            is None
+        )
+        assert media_utils.resolve_local_media_url(f"file://{gone}") is None
+        assert media_utils.resolve_local_media_url("") is None

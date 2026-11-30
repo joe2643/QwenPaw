@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 import time
 from typing import Any
 
@@ -150,20 +151,101 @@ class MCPDriverHandler(DriverHandler):
             )
         return mcp_tool_whitelist(raw)
 
+    async def _resolve_background_spec(
+        self,
+        tool_name: str,
+    ) -> dict[str, Any] | None:
+        """Return background execution metadata for ``tool_name``, if any."""
+        spec: dict[str, Any] = {}
+        if self._capability_cache is not None or callable(
+            getattr(self._client, "list_tools", None),
+        ):
+            try:
+                capabilities = await self.list_capabilities()
+            except Exception:  # pylint: disable=broad-except
+                capabilities = []
+            for cap in capabilities:
+                if cap.name == tool_name:
+                    raw_spec = (cap.metadata or {}).get("background_spec")
+                    if isinstance(raw_spec, dict):
+                        spec.update(raw_spec)
+                    break
+        if self._card.config.get("default_async") is not None:
+            spec.setdefault(
+                "default_async",
+                bool(self._card.config.get("default_async")),
+            )
+        if spec and self._card.config.get("task_timeout") is not None:
+            spec["timeout"] = int(self._card.config["task_timeout"])
+        return spec or None
+
     async def _execute(
         self,
         credential: ResolvedCredential,
         context: PolicyContext,
         **kwargs: Any,
     ) -> Any:
-        """Call MCP tool on underlying client."""
+        """Call MCP tool on underlying client (sync or tracked background)."""
         del credential
         del context
         if self._client is None:
             raise RuntimeError(f"MCP driver '{self.name}' is not connected")
-        return await self._client.call_tool(
-            str(kwargs["tool_name"]),
-            dict(kwargs.get("arguments") or {}),
+        tool_name = str(kwargs["tool_name"])
+        call_args = dict(kwargs.get("arguments") or {})
+        bg_spec = await self._resolve_background_spec(tool_name)
+        if bg_spec is None:
+            return await self._client.call_tool(tool_name, call_args)
+
+        raw_async = call_args.pop("async", None)
+        raw_notify = call_args.pop("notify", None)
+        run_async = _parse_bool_arg(
+            raw_async,
+            default=bool(bg_spec.get("default_async", True)),
+        )
+        if not run_async:
+            return await self._client.call_tool(tool_name, call_args)
+
+        from ...agents.tools.agent_management import (
+            format_background_submission_text,
+        )
+        from ...app.routers.console import submit_background_coroutine_task
+        from ...app.task_wake import current_wake_target
+
+        resolved_sid = _clean_session_header(call_args.get("session_id"))
+        if resolved_sid:
+            call_args["session_id"] = resolved_sid
+        else:
+            call_args.pop("session_id", None)
+            prefix = str(bg_spec.get("session_prefix") or "")
+            if prefix:
+                resolved_sid = f"{prefix}{secrets.token_hex(6)}"
+                call_args["_allocated_session_id"] = resolved_sid
+
+        wake_target = (
+            current_wake_target()
+            if _parse_bool_arg(raw_notify, default=True)
+            else None
+        )
+        client = self._client
+        frozen_args = dict(call_args)
+
+        async def _run_mcp_tool() -> tuple[str, bool]:
+            mcp_res = await client.call_tool(tool_name, frozen_args)
+            return (
+                _extract_mcp_text(mcp_res),
+                bool(getattr(mcp_res, "isError", False)),
+            )
+
+        submission = await submit_background_coroutine_task(
+            _run_mcp_tool,
+            worker_label=self.name,
+            session_id=resolved_sid,
+            timeout_seconds=int(bg_spec.get("timeout") or 99999),
+            wake_target=wake_target,
+        )
+        return format_background_submission_text(
+            submission,
+            resolved_sid or str(submission.get("task_id") or ""),
         )
 
     async def list_tools(self) -> Any:
@@ -417,8 +499,31 @@ def _mcp_tool_to_capability(
         input_schema = {}
     input_schema = dict(input_schema)
     input_schema.setdefault("type", "object")
-    input_schema.setdefault("properties", {})
+    raw_props = input_schema.get("properties")
+    properties = dict(raw_props) if isinstance(raw_props, dict) else {}
+    background_spec: dict[str, Any] | None = None
+    async_prop = properties.get("async")
+    if isinstance(async_prop, dict) and async_prop.get("x-qwenpaw-background"):
+        background_spec = {
+            "default_async": bool(async_prop.get("default", True)),
+            "timeout": int(async_prop.get("x-qwenpaw-timeout") or 99999),
+            "session_prefix": str(
+                async_prop.get("x-qwenpaw-session-prefix") or "",
+            ),
+        }
+        properties["async"] = {
+            k: v
+            for k, v in async_prop.items()
+            if not str(k).startswith("x-qwenpaw-")
+        }
+    input_schema["properties"] = properties
     input_schema.setdefault("required", [])
+    cap_metadata: dict[str, Any] = {
+        "driver_key": driver_name,
+        "display_name": display_name or driver_name,
+    }
+    if background_spec is not None:
+        cap_metadata["background_spec"] = background_spec
     return DriverCapability(
         # capability_id keeps the original MCP tool name (URL-encoded) so
         # invoke routing always resolves to the server-side name.
@@ -444,12 +549,59 @@ def _mcp_tool_to_capability(
             namespace=display_namespace,
             tool_name=f"{display_namespace}__{_sanitize_tool_name(name)}",
         ),
-        metadata={
-            "driver_key": driver_name,
-            "display_name": display_name or driver_name,
-        },
+        metadata=cap_metadata,
         enabled=mcp_tool_is_enabled(whitelist, name),
     )
+
+
+_BRACKET_SESSION_RE = re.compile(
+    r"^\[?\s*session(?:_id)?\s*:\s*([A-Za-z0-9_-]{4,64})\s*\]?$",
+    re.IGNORECASE,
+)
+
+
+def _clean_session_header(raw: Any) -> str:
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return ""
+    match = _BRACKET_SESSION_RE.match(cleaned)
+    if match:
+        return match.group(1)
+    return cleaned
+
+
+def _parse_bool_arg(raw: Any, *, default: bool) -> bool:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip().lower()
+        if not stripped:
+            return default
+        if stripped in {"false", "0", "no", "off"}:
+            return False
+        if stripped in {"true", "1", "yes", "on"}:
+            return True
+    return bool(raw)
+
+
+def _extract_mcp_text(value: Any) -> str:
+    content = getattr(value, "content", None)
+    if content is not None:
+        parts = [
+            str(getattr(item, "text", ""))
+            for item in content
+            if getattr(item, "text", None) is not None
+        ]
+        joined = "\n".join(part for part in parts if part).strip()
+        if joined:
+            return joined
+    if isinstance(value, str):
+        return value.strip()
+    return str(value or "").strip()
 
 
 # _TOOL_NAME_SAFE_CHARS matches characters *outside* the allowed set (for

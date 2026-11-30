@@ -394,6 +394,33 @@ async def test_cached_agent_lookup_refuses_unavailable_instance(unavailable):
             await stopping
 
 
+async def test_live_instance_picks_up_memory_work_the_retired_one_left():
+    # On a reload the new instance is already running when the old one
+    # stops and writes its unfinished auto-memory work down.
+    mgr = MultiAgentManager()
+    old, new = _fake_workspace(), _fake_workspace()
+    new.memory_manager.resume_saved_auto_memory = AsyncMock(return_value=1)
+    old.memory_manager.resume_saved_auto_memory = AsyncMock(return_value=0)
+    mgr.agents["agent"] = new
+
+    assert await mgr._stop_retired_instance(old, "agent") is True
+
+    new.memory_manager.resume_saved_auto_memory.assert_awaited_once_with()
+    old.memory_manager.resume_saved_auto_memory.assert_not_awaited()
+
+
+async def test_no_memory_work_is_started_while_everything_stops():
+    mgr = MultiAgentManager()
+    old, new = _fake_workspace(), _fake_workspace()
+    new.memory_manager.resume_saved_auto_memory = AsyncMock(return_value=1)
+    mgr.agents["agent"] = new
+    mgr._closing = True
+
+    assert await mgr._stop_retired_instance(old, "agent") is True
+
+    new.memory_manager.resume_saved_auto_memory.assert_not_awaited()
+
+
 async def test_parallel_shutdown_retains_failed_current_and_retired():
     from qwenpaw.plugins.lifecycle import QuiescenceError
 
