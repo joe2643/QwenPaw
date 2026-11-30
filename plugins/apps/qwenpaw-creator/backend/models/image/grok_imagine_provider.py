@@ -23,7 +23,10 @@ from urllib.parse import urlparse
 import httpx
 
 from models import config as model_config
-from models.media_transport import read_reference_media, validate_reference_image_bytes
+from models.media_transport import (
+    read_reference_media,
+    validate_reference_image_bytes,
+)
 from utils.exceptions import ModelError
 from utils.logger import setup_logger
 from utils.paths import media_url_for, unique_task_work_path
@@ -122,7 +125,10 @@ class GrokImagineImageModel(BaseImageModel):
                 "XAI_IMAGE_API_KEY",
                 os.environ.get(
                     "XAI_IMAGE_API_KEY",
-                    os.environ.get("XAI_API_KEY", os.environ.get("IMAGE_API_KEY", "")),
+                    os.environ.get(
+                        "XAI_API_KEY",
+                        os.environ.get("IMAGE_API_KEY", ""),
+                    ),
                 ),
             ),
             base_url=_configured_value(
@@ -190,7 +196,10 @@ class GrokImagineImageModel(BaseImageModel):
             ) from exc
         media_type = _mime_type_for_reference(filename, content)
         encoded = base64.b64encode(content).decode("ascii")
-        return {"type": "image_url", "url": f"data:{media_type};base64,{encoded}"}
+        return {
+            "type": "image_url",
+            "url": f"data:{media_type};base64,{encoded}",
+        }
 
     async def _request(
         self,
@@ -214,7 +223,9 @@ class GrokImagineImageModel(BaseImageModel):
         if clean_reference_urls:
             unique_refs = [
                 item
-                for item in dict.fromkeys(raw.strip() for raw in clean_reference_urls)
+                for item in dict.fromkeys(
+                    raw.strip() for raw in clean_reference_urls
+                )
                 if item
             ]
             if len(unique_refs) > MAX_REFERENCE_IMAGES:
@@ -222,7 +233,9 @@ class GrokImagineImageModel(BaseImageModel):
                     f"Grok Imagine image edit accepts at most {MAX_REFERENCE_IMAGES} reference images, got {len(unique_refs)}",
                     model_name=self.model_name,
                 )
-            image_inputs = [await self._image_input(ref) for ref in unique_refs]
+            image_inputs = [
+                await self._image_input(ref) for ref in unique_refs
+            ]
             if len(image_inputs) == 1:
                 body["image"] = image_inputs[0]
             else:
@@ -283,7 +296,10 @@ class GrokImagineImageModel(BaseImageModel):
                 str(item.get("mime_type") or "image/png"),
             )
         if item.get("url"):
-            return await download_remote_image(str(item["url"]), self.model_name)
+            return await download_remote_image(
+                str(item["url"]),
+                self.model_name,
+            )
         raise ModelError(
             f"No b64_json or url in response item: {item}",
             model_name=self.model_name,

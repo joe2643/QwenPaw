@@ -501,7 +501,10 @@ class ChatLogTracker:
             mid = items[i][1]
             taken = claimed[mid]
             known_first = self._positional[mid]
-            part = next((p for p in sorted(known_first) if p not in taken), None)
+            part = next(
+                (p for p in sorted(known_first) if p not in taken),
+                None,
+            )
             if part is None:
                 part = self._new_part(mid)
             parts[i] = part
@@ -956,7 +959,7 @@ def collect_unpersisted(
         entries = [
             e
             for e in entries
-            if not (e.get("ts") and e.get("ts") <= watermark_iso)
+            if not ((ts := e.get("ts")) and ts <= watermark_iso)
         ]
 
     unpersisted: list[Msg] = []

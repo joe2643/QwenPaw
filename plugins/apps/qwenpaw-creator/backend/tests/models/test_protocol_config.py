@@ -77,7 +77,8 @@ def test_text_protocol_reads_request_tool_config():
 
 
 def test_vlm_protocol_reuses_text_protocol_when_configured(
-    tmp_path, monkeypatch
+    tmp_path,
+    monkeypatch,
 ):
     config_path = tmp_path / "model_config.json"
     config_path.write_text(

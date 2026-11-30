@@ -1444,7 +1444,11 @@ async def post_console_chat_task(
     will_notify = wake_target is not None and agent_manager is not None
 
     def _notify_submitter(_task: asyncio.Task) -> None:
-        if bg.status != "finished":
+        if (
+            bg.status != "finished"
+            or wake_target is None
+            or agent_manager is None
+        ):
             # The server is shutting down mid-task: there is no result.
             return
         elapsed = (

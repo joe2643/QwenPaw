@@ -155,7 +155,7 @@ class QwenPawLocalWorkspace(AgentScopeLocalWorkspace):
                         d.func,
                         governor=self._governor,
                         request_context=request_context,
-                    )
+                    ),
                 )
             except Exception:  # noqa: BLE001 - one bad tool must not
                 # break the whole agent (e.g. unresolvable string

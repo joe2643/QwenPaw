@@ -190,9 +190,9 @@ class ExpectedCapabilityRegistry:
         snapshot: dict[tuple[str, str], ExpectedCapability] = {}
         for item in entries.values():
             capability = ExpectedCapability(**item)
-            snapshot[(capability.provider_id, capability.model_id)] = (
-                capability
-            )
+            snapshot[
+                (capability.provider_id, capability.model_id)
+            ] = capability
         return snapshot
 
 

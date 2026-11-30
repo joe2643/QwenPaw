@@ -2661,7 +2661,8 @@ def test_codex_image2_probe_does_not_require_http_credentials(
     script.chmod(0o755)
     codex = tmp_path / "codex"
     codex.write_text(
-        "#!/usr/bin/env bash\necho codex-cli 0.151.0\n", encoding="utf-8"
+        "#!/usr/bin/env bash\necho codex-cli 0.151.0\n",
+        encoding="utf-8",
     )
     codex.chmod(0o755)
     monkeypatch.setenv("CREATOR_DATA_ROOT", str(tmp_path / "creator-data"))

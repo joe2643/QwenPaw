@@ -384,7 +384,7 @@ async def create_conversation(
             )
             if conversation.title != request.title.strip():
                 raise ConflictError(
-                    "Idempotency-Key 已用于不同的 Conversation 请求"
+                    "Idempotency-Key 已用于不同的 Conversation 请求",
                 )
         except RuntimeConversationNotFound:
             conversation = await asyncio.to_thread(

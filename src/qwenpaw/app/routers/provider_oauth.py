@@ -267,8 +267,7 @@ async def complete_oauth(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Login session expired or invalid — start the login "
-                "again."
+                "Login session expired or invalid — start the login " "again."
             ),
         )
 

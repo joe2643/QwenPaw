@@ -225,9 +225,7 @@ async def _describe_via_openai_compat(
     if isinstance(text, list):
         # some providers return content as a list of parts
         text = "".join(
-            part.get("text", "")
-            for part in text
-            if isinstance(part, dict)
+            part.get("text", "") for part in text if isinstance(part, dict)
         )
     text = (text or "").strip()
     if not text:

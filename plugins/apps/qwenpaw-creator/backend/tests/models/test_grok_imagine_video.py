@@ -278,7 +278,8 @@ def test_grok_video_edit_uses_edit_endpoint_and_model(monkeypatch) -> None:
 def test_grok_r2v_validates_reference_limits(monkeypatch) -> None:
     _bind_grok_video(monkeypatch)
     with pytest.raises(
-        ModelError, match="requires at least 1 reference image"
+        ModelError,
+        match="requires at least 1 reference image",
     ):
         asyncio.run(
             video_model.submit_video_task(

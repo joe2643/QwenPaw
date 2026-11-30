@@ -667,6 +667,7 @@ class WhatsAppChannel(BaseChannel):
         config: Union[WhatsAppConfig, dict],
         on_reply_sent: OnReplySent = None,
         display_config: "ChannelDisplayConfig | None" = None,
+        no_text_debounce: bool = True,
         workspace_dir: Path | None = None,
         **kwargs,
     ) -> "WhatsAppChannel":
@@ -1313,9 +1314,9 @@ class WhatsAppChannel(BaseChannel):
         # onto a real (non-live-location) message.  Skipped when
         # sender info is unavailable — keeps test calls pure.
         if sender_str and chat_str and (body or content_parts):
-            cached = self._live_location_cache.get((chat_str, sender_str))
-            if cached:
-                cached_text, ts = cached
+            cached_loc = self._live_location_cache.get((chat_str, sender_str))
+            if cached_loc:
+                cached_text, ts = cached_loc
                 age_s = time.monotonic() - ts
                 if age_s <= LIVE_LOCATION_PIGGYBACK_TTL_S:
                     note = f"[Live location {int(age_s)}s ago]\n" + cached_text
@@ -1546,8 +1547,10 @@ class WhatsAppChannel(BaseChannel):
             # ``.<ext>`` — the extension constraint silently
             # missed nameless docs because ``Path("wa_doc_x").suffix``
             # is ``""`` and never matches ``".bin"``.
-            cached = self._lookup_inbound_media(chat_str, stanza_id)
-            doc_path = cached[0] if cached else await _try_download(ext)
+            cached_media = self._lookup_inbound_media(chat_str, stanza_id)
+            doc_path = (
+                cached_media[0] if cached_media else await _try_download(ext)
+            )
             media_types.append(
                 f"{base_label} ({doc_path})" if doc_path else base_label,
             )
@@ -1561,10 +1564,14 @@ class WhatsAppChannel(BaseChannel):
             # same ID (shouldn't happen for non-album), the image
             # path would shadow it, so prefer file names that
             # actually contain ``sticker`` to disambiguate.
-            cached = self._lookup_inbound_media(chat_str, stanza_id)
+            cached_media = self._lookup_inbound_media(chat_str, stanza_id)
             st_path = (
                 next(
-                    (p for p in cached if "sticker" in Path(p).stem.lower()),
+                    (
+                        p
+                        for p in cached_media
+                        if "sticker" in Path(p).stem.lower()
+                    ),
                     None,
                 )
                 or _cached_quote_path({".webp"})

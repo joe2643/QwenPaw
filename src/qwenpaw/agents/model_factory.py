@@ -979,6 +979,8 @@ def _declared_multimodal(model_info: ModelInfo | None) -> bool | None:
     if model_info.supports_image or model_info.supports_video:
         return True
     return model_info.supports_multimodal
+
+
 def _normalize_messages_for_formatter(
     msgs: list,
     base_formatter_class: Type[FormatterBase],
@@ -1049,6 +1051,7 @@ def _normalize_messages_for_formatter(
     # per-type flags so the normalizer can strip video/audio while
     # keeping image.  ``None`` falls back to ``supports_multimodal``
     # inside the normalizer (legacy all-or-nothing behaviour).
+    media: dict[str, Optional[bool]]
     if not supports_multimodal:
         # Kill-switch: supports_multimodal=False (either really
         # probed as False, or ``_qwenpaw_force_strip_media`` forced
@@ -2078,7 +2081,8 @@ def _resolve_local_media_token(url_str: str) -> Optional[str]:
     token is unknown, or the file is gone.
     """
     try:
-        token = (parse_qs(urlparse(url_str).query).get("t") or [None])[0]
+        tokens = parse_qs(urlparse(url_str).query).get("t")
+        token = tokens[0] if tokens else None
         if not token:
             return None
         store_file = os.path.join(

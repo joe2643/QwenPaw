@@ -190,7 +190,12 @@ class CodexImage2Model(BaseImageModel):
         timeout = _configured_int(
             "timeout",
             "CODEX_IMAGE2_TIMEOUT",
-            int(os.environ.get("CODEX_IMAGE2_TIMEOUT", DEFAULT_TIMEOUT_SECONDS)),
+            int(
+                os.environ.get(
+                    "CODEX_IMAGE2_TIMEOUT",
+                    DEFAULT_TIMEOUT_SECONDS,
+                ),
+            ),
         )
         return cls(
             model_name=_configured_value(
@@ -352,7 +357,9 @@ class CodexImage2Model(BaseImageModel):
         mode: str = "generate",
     ) -> httpx.Response:
         del client, prompt, aspect_ratio, clean_reference_urls, mode
-        raise NotImplementedError("CodexImage2Model does not use HTTP requests")
+        raise NotImplementedError(
+            "CodexImage2Model does not use HTTP requests",
+        )
 
     async def _decode(self, data: dict | list) -> str:
         del data

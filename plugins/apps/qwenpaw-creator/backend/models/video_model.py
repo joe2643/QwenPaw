@@ -144,7 +144,7 @@ def _uses_token_plan_video_transport() -> bool:
         return False
     host = host.casefold()
     return host.startswith("token-plan.") and host.endswith(
-        ".maas.aliyuncs.com"
+        ".maas.aliyuncs.com",
     )
 
 
@@ -882,7 +882,8 @@ def _grok_video_body(
 ) -> dict:
     if mode == "video_edit":
         video_ref = next(
-            (item for item in media if item["type"] == "video"), None
+            (item for item in media if item["type"] == "video"),
+            None,
         )
         return {
             "model": model_name,

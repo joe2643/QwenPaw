@@ -50,7 +50,7 @@ GROK_IMAGINE_VIDEO_EDIT_MODEL = "grok-imagine-video"
 GROK_IMAGINE_MAX_REFERENCE_IMAGES = 7
 GROK_IMAGINE_R2V_MAX_DURATION_SECONDS = 15
 _GROK_IMAGINE_PROTOCOLS = frozenset(
-    {"grok", "xai", "grok_imagine", "xai_grok"}
+    {"grok", "xai", "grok_imagine", "xai_grok"},
 )
 
 # Wan3.0 All-in-One request and reference-video duration contract.
@@ -1274,8 +1274,7 @@ def _family_constraint_guidance(
     if backend == "grok_imagine":
         return "\n".join(
             [
-                "- Grok Imagine / xAI：video prompt 用自然语言描述主体、动作、"
-                "镜头和节奏。",
+                "- Grok Imagine / xAI：video prompt 用自然语言描述主体、动作、" "镜头和节奏。",
                 f"- reference-to-video 最多 {GROK_IMAGINE_MAX_REFERENCE_IMAGES} 张"
                 "参考图（仅图片），最高 720p，最长 "
                 f"{GROK_IMAGINE_R2V_MAX_DURATION_SECONDS} 秒；t2v/i2v 支持 "
@@ -1323,8 +1322,7 @@ def _family_constraint_guidance(
             ]
             if is_kling_omni_model(model_name):
                 lines += [
-                    "- 时长 duration 为 3–15 秒的整数；分辨率仅支持"
-                    + " 720p/1080p/4k。",
+                    "- 时长 duration 为 3–15 秒的整数；分辨率仅支持" + " 720p/1080p/4k。",
                     "- r2v 参考图最多 7 张；可额外携带 1 个特征参考视频，"
                     + "此时参考图最多 4 张且 audio 必须为 off。video prompt"
                     + " 用 @image_N 按参考顺序引用图片（视频用 @video_1）。",
@@ -1844,10 +1842,7 @@ def video_model_duration_guidance(
         )
     if backend == "kling":
         if is_kling_omni_model(normalized):
-            return (
-                f"当前视频模型 `{normalized}` 支持 3–15 秒整数；携带特征"
-                "参考视频时上限降为 10 秒。"
-            )
+            return f"当前视频模型 `{normalized}` 支持 3–15 秒整数；携带特征" "参考视频时上限降为 10 秒。"
         return f"当前视频模型 `{normalized}` 只支持 5 或 10 秒。"
     if backend == "minimax":
         return (
@@ -1903,9 +1898,7 @@ def video_model_delegator_guidance(
         else "该模型是单模型能力声明，提交时保持原模型 ID。"
     )
     rejected_note = (
-        " 不得创建这些视频类型：" + "、".join(rejected) + "。"
-        if rejected
-        else ""
+        " 不得创建这些视频类型：" + "、".join(rejected) + "。" if rejected else ""
     )
     constraints = _family_constraint_guidance(normalized, protocol_backend)
     guidance = (

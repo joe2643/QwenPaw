@@ -126,9 +126,7 @@ class _History:
             # placeholder (written last when the context was compacted
             # mid-turn): the same message twice would look like a reply
             # split in two, and no page could start between its copies.
-            held = {
-                msg.id for msg in session_msgs if getattr(msg, "id", None)
-            }
+            held = {msg.id for msg in session_msgs if getattr(msg, "id", None)}
             self._unsaved = [
                 key
                 for key in (

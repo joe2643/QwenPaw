@@ -34,8 +34,14 @@ PROJECT_ID = "project-1"
 SESSION_ID = "session-1"
 
 
-def _create_project(tmp_path: Path, *, initial_goal: str) -> CreatorFileServices:
-    services = CreatorFileServices.create((tmp_path / "creator-data").resolve())
+def _create_project(
+    tmp_path: Path,
+    *,
+    initial_goal: str,
+) -> CreatorFileServices:
+    services = CreatorFileServices.create(
+        (tmp_path / "creator-data").resolve(),
+    )
 
     def initialize(staged_root: Path) -> None:
         services.sessions.initialize_staged_project(
@@ -219,7 +225,10 @@ def test_driver_exposes_and_invokes_external_workspace_tool(
         return AgentModelTurn(content="已读取 external workspace。")
 
     async def scenario():
-        services = _create_project(tmp_path, initial_goal="read external files")
+        services = _create_project(
+            tmp_path,
+            initial_goal="read external files",
+        )
         driver = FileCreatorAgentRuntime(
             services,
             model_client=CallbackAgentChatClient(callback),
@@ -292,7 +301,10 @@ def test_driver_executes_multiple_external_workspace_tools_in_one_turn(
         return AgentModelTurn(content="已读取 external workspace。")
 
     async def scenario():
-        services = _create_project(tmp_path, initial_goal="read external files")
+        services = _create_project(
+            tmp_path,
+            initial_goal="read external files",
+        )
         driver = FileCreatorAgentRuntime(
             services,
             model_client=CallbackAgentChatClient(callback),
@@ -318,17 +330,15 @@ def test_driver_executes_multiple_external_workspace_tools_in_one_turn(
     messages, events, runs = asyncio.run(scenario())
     assert runs[0].status is AgentRunStatus.SUCCEEDED
     assert runs[0].tool_call_count == 2
-    assistant_turn = next(item for item in messages if item.role == "assistant")
+    assistant_turn = next(
+        item for item in messages if item.role == "assistant"
+    )
     assert assistant_turn.metadata["openActionIds"] == ["list-1", "read-1"]
     assert [
-        item.metadata["toolCallId"]
-        for item in messages
-        if item.role == "tool"
+        item.metadata["toolCallId"] for item in messages if item.role == "tool"
     ] == ["list-1", "read-1"]
     completed = [
-        item
-        for item in events
-        if item.event_type == "agent.tool_completed"
+        item for item in events if item.event_type == "agent.tool_completed"
     ]
     assert [item.payload["toolCallId"] for item in completed] == [
         "list-1",

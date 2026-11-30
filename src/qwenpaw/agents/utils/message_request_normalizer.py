@@ -188,7 +188,6 @@ def _omit_rejected_media(msgs: list[Msg]) -> None:
                     )
 
 
-
 def _clean_provider_specific_fields(
     msgs: list[Msg],
     target_family: str,
@@ -774,7 +773,8 @@ def _strip_historical_media_blocks_in_place(msgs: list[Msg]) -> int:
                 else getattr(block, "output", None)
             )
             if _block_type(block) == "tool_result" and isinstance(
-                output, list
+                output,
+                list,
             ):
                 new_output, replaced = _replace_media_in_tool_result_output(
                     output,
@@ -972,12 +972,13 @@ def _strip_media_blocks_in_place(
                 else getattr(block, "output", None)
             )
             if btype == "tool_result" and isinstance(output, list):
-                new_output, local_stripped = (
-                    _replace_media_in_tool_result_output(
-                        output,
-                        historical=False,
-                        support=support,
-                    )
+                (
+                    new_output,
+                    local_stripped,
+                ) = _replace_media_in_tool_result_output(
+                    output,
+                    historical=False,
+                    support=support,
                 )
                 total_stripped += local_stripped
                 stripped_this_message += local_stripped

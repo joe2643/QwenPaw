@@ -187,7 +187,9 @@ class RefusalFallbackChatModel(ChatModelBase):
             # never dicts.  The 1.x dict path is kept for defensiveness.
             is_dict = isinstance(msg, dict)
             content = (
-                msg.get("content") if is_dict else getattr(msg, "content", None)
+                msg.get("content")
+                if is_dict
+                else getattr(msg, "content", None)
             )
             if isinstance(content, str):
                 # Only reachable for the legacy dict shape (a pydantic Msg

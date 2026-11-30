@@ -164,8 +164,8 @@ async def generate_image_grok(
 
         model = (model or cfg.get("model") or DEFAULT_MODEL).strip()
         endpoint = (
-            (cfg.get("endpoint") or "").strip() or DEFAULT_ENDPOINT_GENERATE
-        )
+            cfg.get("endpoint") or ""
+        ).strip() or DEFAULT_ENDPOINT_GENERATE
         timeout = _coerce_timeout(cfg.get("timeout"))
 
         bearer, source = await _resolve_bearer(cfg)
@@ -283,9 +283,7 @@ async def edit_image_grok(
 
         cfg = _get_tool_config("edit_image_grok") or {}
         model = (model or cfg.get("model") or DEFAULT_MODEL).strip()
-        endpoint = (
-            (cfg.get("endpoint") or "").strip() or DEFAULT_ENDPOINT_EDIT
-        )
+        endpoint = (cfg.get("endpoint") or "").strip() or DEFAULT_ENDPOINT_EDIT
         timeout = _coerce_timeout(cfg.get("timeout"))
 
         bearer, source = await _resolve_bearer(cfg)
@@ -377,7 +375,11 @@ def _resolve_aspect_ratio(raw: str) -> Optional[str]:
     return None
 
 
-def _apply_quality(payload: dict, model: str, quality: Optional[str]) -> Optional[str]:
+def _apply_quality(
+    payload: dict,
+    model: str,
+    quality: Optional[str],
+) -> Optional[str]:
     """Attach Image 2.0 ``quality`` or return an error string.
 
     Official docs (2026-08): ``quality`` is only supported on

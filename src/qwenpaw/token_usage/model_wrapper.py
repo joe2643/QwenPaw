@@ -221,7 +221,10 @@ def _dump_wire_shape(
                     indent=2,
                 )
             logger.info(
-                "wire-dump-full[%s/%s] → %s", provider_id, model_name, path
+                "wire-dump-full[%s/%s] → %s",
+                provider_id,
+                model_name,
+                path,
             )
         except Exception as e:  # pragma: no cover
             logger.debug("wire-dump-full failed: %s", e)
@@ -492,9 +495,9 @@ class TokenRecordingModelWrapper(ChatModelBase):
                 session_id,
             )
             if previous is None:
-                TokenRecordingModelWrapper._usage_by_session[session_id] = (
-                    usage
-                )
+                TokenRecordingModelWrapper._usage_by_session[
+                    session_id
+                ] = usage
                 return
             for key in (
                 "prompt_tokens",

@@ -306,7 +306,10 @@ async def generate_video_grok(
 
         model = _resolve_model(cfg.get("model"))
 
-        if mode == "reference-to-video" and model not in _MODELS_ALLOWING_1080P:
+        if (
+            mode == "reference-to-video"
+            and model not in _MODELS_ALLOWING_1080P
+        ):
             # ref2v is a 1.5 feature; fail fast if user forced legacy model.
             return _text_error(
                 "reference-to-video requires grok-imagine-video-1.5 "
@@ -486,7 +489,13 @@ async def _poll_for_video(
             return body["video"]["url"]
         if body.get("url"):
             return body["url"]
-        if status in ("pending", "processing", "queued", "running", "in_progress"):
+        if status in (
+            "pending",
+            "processing",
+            "queued",
+            "running",
+            "in_progress",
+        ):
             continue
         if status in ("completed", "succeeded", "done", "success"):
             raise RuntimeError(

@@ -292,7 +292,7 @@ class ProviderInfo(BaseModel):
             "Claude Code fast-mode opt-in: when true and the provider is "
             "in OAuth mode against an Opus 4.6/4.7 model, requests carry "
             "`anthropic-beta: fast-mode-2026-02-01` plus body field "
-            "`speed: \"fast\"`. Off by default — fast mode requires Extra "
+            '`speed: "fast"`. Off by default — fast mode requires Extra '
             "usage enabled on the Anthropic account and bills at 6x rate."
         ),
     )

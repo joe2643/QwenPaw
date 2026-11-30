@@ -254,6 +254,7 @@ class PlanNotebook:
                 "deleted successfully.",
             )
 
+        assert parsed is not None
         if action == "add":
             plan.subtasks.insert(idx, parsed)
             await self._trigger_plan_change_hooks()

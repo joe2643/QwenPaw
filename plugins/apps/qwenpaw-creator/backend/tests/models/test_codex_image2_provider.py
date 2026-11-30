@@ -136,7 +136,9 @@ def test_codex_image2_probe_finds_user_local_codex_when_path_omits_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from models.image.codex_image2_provider import probe_codex_image2_environment
+    from models.image.codex_image2_provider import (
+        probe_codex_image2_environment,
+    )
 
     script_path = _fake_gen_script(tmp_path / "gen.sh")
     codex_bin = tmp_path / ".npm-global" / "bin" / "codex"
@@ -186,7 +188,9 @@ def test_codex_image2_provider_adds_user_local_codex_to_script_path(
 
     generated = media_path_from_url(result)
     assert generated.stat().st_size > 10000
-    assert json.loads(log_path.read_text(encoding="utf-8"))["prompt"].startswith(
+    assert json.loads(log_path.read_text(encoding="utf-8"))[
+        "prompt"
+    ].startswith(
         "draw a clean product badge",
     )
 

@@ -21,7 +21,9 @@ from services.project_files.models import (
 )
 
 
-def test_compose_uses_selected_storyboard_when_generated_video_is_missing() -> None:
+def test_compose_uses_selected_storyboard_when_generated_video_is_missing() -> (
+    None
+):
     """A provider failure should not make a storyboarded Element unrenderable."""
 
     now = datetime(2026, 1, 1, tzinfo=UTC)

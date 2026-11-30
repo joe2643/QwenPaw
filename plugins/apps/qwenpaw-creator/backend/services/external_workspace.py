@@ -138,7 +138,9 @@ def _config_path() -> Path | None:
     if configured:
         return Path(configured).expanduser().resolve(strict=False)
     try:
-        return require_creator_data_root() / "config" / "external_workspace.json"
+        return (
+            require_creator_data_root() / "config" / "external_workspace.json"
+        )
     except Exception:
         return None
 
@@ -187,11 +189,16 @@ def load_external_workspace_config() -> ExternalWorkspaceConfig | None:
 def _require_config() -> ExternalWorkspaceConfig:
     config = load_external_workspace_config()
     if config is None:
-        raise ExternalWorkspaceError("external workspace root is not configured")
+        raise ExternalWorkspaceError(
+            "external workspace root is not configured",
+        )
     return config
 
 
-def _resolve_workspace_path(config: ExternalWorkspaceConfig, value: str) -> Path:
+def _resolve_workspace_path(
+    config: ExternalWorkspaceConfig,
+    value: str,
+) -> Path:
     raw = str(value or "").strip()
     candidate = Path(raw).expanduser()
     if not candidate.is_absolute():
@@ -274,10 +281,15 @@ def list_external_workspace(
         raise ExternalWorkspaceError(
             f"external workspace path is not a directory: {request.path}",
         )
-    iterator = directory.rglob("*") if request.recursive else directory.iterdir()
+    iterator = (
+        directory.rglob("*") if request.recursive else directory.iterdir()
+    )
     entries: list[dict[str, Any]] = []
     overflow = False
-    for child in sorted(iterator, key=lambda item: (not item.is_dir(), item.name)):
+    for child in sorted(
+        iterator,
+        key=lambda item: (not item.is_dir(), item.name),
+    ):
         try:
             resolved = child.resolve(strict=True)
             resolved.relative_to(config.root)
@@ -315,7 +327,9 @@ def read_external_workspace_file(
         )
     stat = target.stat()
     if request.offset > stat.st_size:
-        raise ExternalWorkspaceError("read_external_workspace_file offset exceeds file size")
+        raise ExternalWorkspaceError(
+            "read_external_workspace_file offset exceeds file size",
+        )
     media_type = _media_type(target)
     media_kind = _media_kind(media_type, target)
     base: dict[str, Any] = {
@@ -433,7 +447,9 @@ def import_external_workspace_file(
         )
     display_name = (request.name or target.name).strip()
     if not display_name or "/" in display_name or "\\" in display_name:
-        raise ExternalWorkspaceError("import_external_workspace_file name must be a file name")
+        raise ExternalWorkspaceError(
+            "import_external_workspace_file name must be a file name",
+        )
     media_type = _media_type(Path(display_name))
     max_bytes = _import_max_bytes()
     if target.stat().st_size > max_bytes:

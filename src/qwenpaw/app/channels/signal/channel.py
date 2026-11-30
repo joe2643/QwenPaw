@@ -424,6 +424,7 @@ class SignalChannel(BaseChannel):
         config: Union[SignalConfig, dict],
         on_reply_sent: OnReplySent = None,
         display_config: "ChannelDisplayConfig | None" = None,
+        no_text_debounce: bool = True,
         workspace_dir: Optional[Path] = None,
         **kwargs,
     ) -> "SignalChannel":

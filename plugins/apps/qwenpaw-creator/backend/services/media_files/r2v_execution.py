@@ -292,9 +292,11 @@ class R2VProvider(Protocol):
         first_frame_url: str | None = None,
         video_url: str | None = None,
         reference_voice_urls: Sequence[str] = (),
-    ) -> str: ...
+    ) -> str:
+        ...
 
-    async def poll(self, provider_task_id: str) -> Mapping[str, Any]: ...
+    async def poll(self, provider_task_id: str) -> Mapping[str, Any]:
+        ...
 
     async def submit_s2v(
         self,
@@ -302,9 +304,11 @@ class R2VProvider(Protocol):
         image_url: str,
         audio_url: str,
         resolution: str,
-    ) -> str: ...
+    ) -> str:
+        ...
 
-    async def poll_s2v(self, provider_task_id: str) -> Mapping[str, Any]: ...
+    async def poll_s2v(self, provider_task_id: str) -> Mapping[str, Any]:
+        ...
 
 
 class ExistingR2VProvider:
@@ -1359,7 +1363,7 @@ def _resolve_request(
             )
         if storyboard.owner_ref != f"element:{element_id}":
             raise StorageIntegrityError(
-                "selected storyboard 不属于目标 Element"
+                "selected storyboard 不属于目标 Element",
             )
 
     prompt = str(arguments.get("prompt") or creation.video_prompt).strip()
@@ -1813,7 +1817,7 @@ class FileR2VExecutionService:
         )
         if not expected or fingerprint != expected:
             raise StorageIntegrityError(
-                "R2V frozen request fingerprint 不一致"
+                "R2V frozen request fingerprint 不一致",
             )
         if (
             request.get("inputGeneration") != run.input_generation
@@ -1821,7 +1825,7 @@ class FileR2VExecutionService:
             or request.get("targetRef") not in run.target_refs
         ):
             raise StorageIntegrityError(
-                "R2V frozen request 与 Run input 不一致"
+                "R2V frozen request 与 Run input 不一致",
             )
         if task is not None and (
             task.run_id != run.run_id
@@ -4111,7 +4115,7 @@ class FileR2VExecutionService:
             )
         except (TypeError, ValueError) as error:
             raise ValidationError(
-                "R2V provider durationSeconds 非法"
+                "R2V provider durationSeconds 非法",
             ) from error
         if duration <= 0:
             raise ValidationError("R2V provider durationSeconds 必须为正数")
