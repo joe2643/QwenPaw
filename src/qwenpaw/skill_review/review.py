@@ -6,16 +6,25 @@ level) so it can be invoked directly from crontab without loading the full app.
 """
 import json
 import logging
+import os
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
-# Notification target — hardcoded, personal WhatsApp for skill review alerts.
-# To change, edit here and redeploy.
-NOTIFICATION_CHANNEL = "whatsapp"
-NOTIFICATION_TARGET_USER = "+85200000001"
-NOTIFICATION_TARGET_SESSION = "whatsapp--+85200000001"
+# Notification target — configured via env vars for skill review alerts.
+NOTIFICATION_CHANNEL = os.environ.get(
+    "QWENPAW_SKILL_REVIEW_CHANNEL",
+    "whatsapp",
+)
+NOTIFICATION_TARGET_USER = os.environ.get(
+    "QWENPAW_SKILL_REVIEW_TARGET_USER",
+    "+85200000001",
+)
+NOTIFICATION_TARGET_SESSION = os.environ.get(
+    "QWENPAW_SKILL_REVIEW_TARGET_SESSION",
+    f"{NOTIFICATION_CHANNEL}--{NOTIFICATION_TARGET_USER}",
+)
 
 logger = logging.getLogger(__name__)
 

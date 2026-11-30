@@ -306,7 +306,9 @@ def _prepare_inline_image_for_whatsapp_send(
         return None, "file header is not a supported image"
 
     media_dir.mkdir(parents=True, exist_ok=True)
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", resolved.name) or f"image{suffix}"
+    safe_name = (
+        re.sub(r"[^A-Za-z0-9_.-]+", "_", resolved.name) or f"image{suffix}"
+    )
     dest = media_dir / f"outbound_inline_{uuid.uuid4().hex[:8]}_{safe_name}"
     try:
         shutil.copy2(resolved, dest)
@@ -435,9 +437,9 @@ def _str_to_jid(s: str):
     """
     s = s.strip()
     if s.startswith("group:"):
-        s = s[len("group:"):]
+        s = s[len("group:") :]
     elif s.startswith("dm:"):
-        s = s[len("dm:"):]
+        s = s[len("dm:") :]
     if "@" in s:
         user, server = s.split("@", 1)
         return build_jid(user, server)
@@ -513,9 +515,7 @@ class WhatsAppChannel(BaseChannel):
         self._clef_group_gate: bool = bool(
             kwargs.get("clef_group_gate", False),
         )
-        self._clef_model: str = (
-            kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
-        )
+        self._clef_model: str = kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
         self._clef_threshold: float = float(
             kwargs.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
         )
@@ -529,7 +529,7 @@ class WhatsAppChannel(BaseChannel):
         self._lid_cache: Dict[
             str,
             Dict[str, str],
-        ] = {}  # lid -> {"phone": "+852...", "name": "Bob"}
+        ] = {}  # lid -> {"phone": "+852...", "name": "Alice"}
         # phone digits -> "<lid>@lid", filled from the device store when
         # the inbound LID cache has no entry (see _prefer_lid_jid).
         self._pn_lid_cache: Dict[str, str] = {}
@@ -640,7 +640,9 @@ class WhatsAppChannel(BaseChannel):
         import os
 
         allow_from_env = os.getenv("WHATSAPP_ALLOW_FROM", "")
-        allow_from = [s.strip() for s in allow_from_env.split(",") if s.strip()]
+        allow_from = [
+            s.strip() for s in allow_from_env.split(",") if s.strip()
+        ]
         groups_env = os.getenv("WHATSAPP_GROUPS", "")
         groups = [s.strip() for s in groups_env.split(",") if s.strip()]
         return cls(
@@ -1316,9 +1318,7 @@ class WhatsAppChannel(BaseChannel):
                 cached_text, ts = cached
                 age_s = time.monotonic() - ts
                 if age_s <= LIVE_LOCATION_PIGGYBACK_TTL_S:
-                    note = (
-                        f"[Live location {int(age_s)}s ago]\n" + cached_text
-                    )
+                    note = f"[Live location {int(age_s)}s ago]\n" + cached_text
                     content_parts.append(
                         TextContent(type=ContentType.TEXT, text=note),
                     )
@@ -1562,10 +1562,14 @@ class WhatsAppChannel(BaseChannel):
             # path would shadow it, so prefer file names that
             # actually contain ``sticker`` to disambiguate.
             cached = self._lookup_inbound_media(chat_str, stanza_id)
-            st_path = next(
-                (p for p in cached if "sticker" in Path(p).stem.lower()),
-                None,
-            ) or _cached_quote_path({".webp"}) or await _try_download("webp")
+            st_path = (
+                next(
+                    (p for p in cached if "sticker" in Path(p).stem.lower()),
+                    None,
+                )
+                or _cached_quote_path({".webp"})
+                or await _try_download("webp")
+            )
             media_types.append(f"sticker: {st_path}" if st_path else "sticker")
 
         # Location quote: surface coords + place metadata so the agent
@@ -1841,9 +1845,7 @@ class WhatsAppChannel(BaseChannel):
         # signed-URL substitution, and os.path.isfile would silently drop
         # them otherwise. Keep only the paths that still exist on disk
         # right now.
-        media_paths = [
-            p for p in media_local_paths if p and os.path.isfile(p)
-        ]
+        media_paths = [p for p in media_local_paths if p and os.path.isfile(p)]
         history = self._group_history.setdefault(chat_str, [])
         history.append(
             {
@@ -2287,7 +2289,7 @@ class WhatsAppChannel(BaseChannel):
             # about "when was this sent" without guessing —
             # particularly useful when the user replies hours after
             # an earlier turn.
-            # Group:  [2026-04-25 19:40 JST] [WhatsApp group {chat_jid}] Bob Li (+85200000001): text
+            # Group:  [2026-04-25 19:40 JST] [WhatsApp group {chat_jid}] Alice Smith (+85200000001): text
             # DM:     [2026-04-25 19:40 JST] [WhatsApp DM] +85200000001: text
             sender_label = friendly_sender
             if resolved_name:
@@ -2405,7 +2407,8 @@ class WhatsAppChannel(BaseChannel):
                 envelope_prefix = f"{envelope}: "
                 for i, part in enumerate(content_parts):
                     if not hasattr(part, "text") or not isinstance(
-                        part.text, str,
+                        part.text,
+                        str,
                     ):
                         continue
                     # We wrapped the user's text with the exact
@@ -2915,7 +2918,7 @@ class WhatsAppChannel(BaseChannel):
         """
         s = (target or "").strip()
         if s.startswith("dm:"):
-            s = s[len("dm:"):]
+            s = s[len("dm:") :]
         user, _, server = s.partition("@")
         if server and server != "s.whatsapp.net":
             return target
@@ -2937,7 +2940,11 @@ class WhatsAppChannel(BaseChannel):
                 build_jid(phone, "s.whatsapp.net"),
             )
         except Exception as e:  # pylint: disable=broad-exception-caught
-            logger.debug("whatsapp: get_lid_from_pn failed for %s: %s", phone, e)
+            logger.debug(
+                "whatsapp: get_lid_from_pn failed for %s: %s",
+                phone,
+                e,
+            )
             return target
         lid_user = getattr(lid_jid, "User", "")
         if not (isinstance(lid_user, str) and lid_user.isdigit()):
@@ -2948,7 +2955,7 @@ class WhatsAppChannel(BaseChannel):
         return lid_str
 
     def _format_sender(self, lid_str: str) -> str:
-        """Format sender for display: +85200000001 (Bob) or fallback to LID.
+        """Format sender for display: +85200000001 (Alice) or fallback to LID.
 
         Bot's own LID maps to ``name="bot"`` in the cache; render
         that as ``(You)`` instead — clearer from the agent's own
@@ -3380,7 +3387,7 @@ class WhatsAppChannel(BaseChannel):
                     record_clef_group_turn(
                         "whatsapp",
                         target_jid_str,
-                        "BotA (BotA1)",
+                        "assistant",
                         chunk,
                         role="assistant",
                         addressed_to=(meta or {}).get("sender_phone")
@@ -3522,7 +3529,11 @@ class WhatsAppChannel(BaseChannel):
                         "whatsapp: send_media → sticker path=%s",
                         file_path,
                     )
-                    await self._client.send_sticker(jid, file_path, passthrough=True)
+                    await self._client.send_sticker(
+                        jid,
+                        file_path,
+                        passthrough=True,
+                    )
                 else:
                     await self._client.send_image(jid, file_path)
             elif t == ContentType.VIDEO:

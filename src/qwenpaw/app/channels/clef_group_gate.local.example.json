@@ -1,0 +1,33 @@
+{
+  "owner_identifiers": [
+    "+85200000001",
+    "85200000001",
+    "10000000000001@lid"
+  ],
+  "peer_bot_identifiers": [
+    "819000000001",
+    "818000000002"
+  ],
+  "bot_name": "Assistant (ExampleBot)",
+  "assistant_speaker_label": "ExampleBot (assistant)",
+  "bot_aliases": [
+    "ExampleBot",
+    "examplebot",
+    "BotAlias"
+  ],
+  "bot_call_pattern": "examplebot|botalias",
+  "other_bot_name_pattern": "\\bpeerbot1\\b|peerbot2|examplehost",
+  "other_bots_in_group": [
+    "PeerBot1 (+819000000001, host: examplehost)",
+    "PeerBot2 (+818000000002)"
+  ],
+  "reaction_emoji_criteria_overrides": {
+    "🦀": "Signature crab mark: teasing the bot or crab reference."
+  },
+  "prompt_overrides": {
+    "should_reply_instructions": "Decide whether the AI assistant (ExampleBot) should reply to current_message in a multi-human, multi-bot group chat.",
+    "should_reply_true": "current_message directly addresses or calls THIS assistant by any of its own aliases ('ExampleBot', 'BotAlias'), EVEN IF the command is short or imperative without a question mark, OR continues an active turn with THIS assistant, OR asks a concrete technical, factual, translation, or practical question meant for the assistant rather than a specific human peer.",
+    "should_reply_false": "current_message is replying to or instructing ANOTHER bot in the group ([other_bot], PeerBot1, PeerBot2, or examplehost), OR is a human asking another human peer about that peer's own PR/plugin/status, OR mentions the assistant only in third-person commentary to another human, OR is casual human banter, status remarks, or pasted snippets where an unprompted bot reply would be intrusive.",
+    "should_react_true": "current_message shares a status update or achievement, vents about work/life/exhaustion, tells a joke or blunder, talks about hobbies, expresses thanks, or mentions the bot/tech in third person where a single emoji reaction feels natural, expressive, and socially warm."
+  }
+}

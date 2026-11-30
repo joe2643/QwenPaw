@@ -120,7 +120,7 @@ def test_live_video_call(glm5v_active) -> None:
         next(
             iter(
                 sorted(
-                    Path("/tmp/demo/.qwenpaw/media/whatsapp").glob(
+                    Path("/tmp/example/.qwenpaw/media/whatsapp").glob(
                         "wa_vid_*.mp4",
                     ),
                     key=lambda p: p.stat().st_size,
@@ -140,7 +140,7 @@ def test_live_video_call(glm5v_active) -> None:
     )
 
     provider_json = Path(
-        "/tmp/demo/.qwenpaw.secret/providers/builtin/"
+        "/tmp/example/.qwenpaw.secret/providers/builtin/"
         "zhipu-intl-codingplan.json",
     )
     cfg = json.loads(provider_json.read_text())

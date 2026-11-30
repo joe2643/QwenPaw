@@ -7,7 +7,7 @@
 - ✓ Create + update paths (`action: "create"` / `action: "update"`)
 - ✓ Auto-enable on create (Hermes style — skills are immediately usable)
 - ✓ Update preserves existing `enabled` state (via manifest `entry.get("enabled", enable)`)
-- ✓ WhatsApp notification to Bob (create vs update template)
+- ✓ WhatsApp notification to owner (create vs update template)
 - ✓ `authored_by: "skill_review"` in manifest for audit trail
 
 ## Phase 2 (TODO): Skill = living document

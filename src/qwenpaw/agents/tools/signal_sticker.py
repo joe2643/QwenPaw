@@ -858,7 +858,7 @@ async def signal_create_sticker_pack(
     transcode_notes: list[str] = []
     # Content-hash dedup: WhatsApp exports + bulk migrations often
     # repeat the same sticker bytes under different emojis (observed
-    # 2026-05-12 on the BotA1 Reactions pack — 25 entries → 16 unique).
+    # 2026-05-12 on a sample Reactions pack — 25 entries → 16 unique).
     # Signal's picker shows duplicates as redundant tiles; the user
     # rarely wants that.  Keep the first occurrence's emoji and log
     # which entries were dropped so the agent can surface the dedup

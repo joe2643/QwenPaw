@@ -270,13 +270,13 @@ class TestPayloadText:
             {"type": "text", "text": "look at"},
             {
                 "type": "resource_link",
-                "uri": "file:///tmp/demo/.copaw/media/abc.jpg",
+                "uri": "file:///tmp/example/.copaw/media/abc.jpg",
             },
         ])
         assert "look at" in out
         # The file:// URI is unwrapped to a plain local path so Read
         # can take it directly.
-        assert "/tmp/demo/.copaw/media/abc.jpg" in out
+        assert "/tmp/example/.copaw/media/abc.jpg" in out
         assert "Read tool" in out
 
 

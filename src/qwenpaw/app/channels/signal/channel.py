@@ -284,9 +284,7 @@ class SignalChannel(BaseChannel):
         self._clef_group_gate: bool = bool(
             kwargs.get("clef_group_gate", False),
         )
-        self._clef_model: str = (
-            kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
-        )
+        self._clef_model: str = kwargs.get("clef_model") or DEFAULT_CLEF_MODEL
         self._clef_threshold: float = float(
             kwargs.get("clef_threshold", DEFAULT_CLEF_THRESHOLD),
         )
@@ -556,9 +554,7 @@ class SignalChannel(BaseChannel):
             "text_chunk_limit",
             SIGNAL_MAX_TEXT_LENGTH,
         )
-        self._ack_reaction_thinking = (
-            c.get("ack_reaction_thinking", "🤔") or ""
-        )
+        self._ack_reaction_thinking = c.get("ack_reaction_thinking", "🤔") or ""
         self._ack_reaction_done = c.get("ack_reaction_done", "👀") or ""
         self._ack_reaction_error = c.get("ack_reaction_error", "⚠️") or ""
         self._groups = list(c.get("groups") or [])
@@ -1092,7 +1088,7 @@ class SignalChannel(BaseChannel):
                 hint_line = (
                     f"[Signal bot {bot_id}. "
                     f"To mention someone, write @+phone (name) or @uuid:xxxxxxxx (name) "
-                    f"(e.g. @+85200000001 (Bob) or @uuid:00000001 (Bob)). "
+                    f"(e.g. @+85200000001 (Alice) or @uuid:00000001 (Alice)). "
                     f"The (name) part is optional but helpful for readability.]"
                 )
                 content_parts.insert(
@@ -1442,9 +1438,9 @@ class SignalChannel(BaseChannel):
         # UUID prefix → full UUID MUST be recorded unconditionally so that
         # outbound mentions can resolve short-form uuids from older history.
         if source_uuid:
-            self._uuid_prefix_lookup[source_uuid[:8].lower()] = (
-                source_uuid.lower()
-            )
+            self._uuid_prefix_lookup[
+                source_uuid[:8].lower()
+            ] = source_uuid.lower()
         if not name or _looks_like_uuid(name):
             return
         if source:
@@ -1598,7 +1594,9 @@ class SignalChannel(BaseChannel):
             phone_str = (
                 number
                 if number.startswith("+")
-                else f"+{number}" if number else ""
+                else f"+{number}"
+                if number
+                else ""
             )
             id_str = (
                 phone_str
@@ -1915,7 +1913,7 @@ class SignalChannel(BaseChannel):
             record_clef_group_turn(
                 "signal",
                 to_handle,
-                "BotA (BotA1)",
+                "assistant",
                 text,
                 role="assistant",
                 addressed_to=meta.get("source") or meta.get("source_uuid"),

@@ -1,5 +1,18 @@
 # -*- coding: utf-8 -*-
-"""System One (Cloudflare Clef / Gemini Decision) group-message reply & reaction gate."""
+"""System One (Cloudflare Clef / Gemini Decision) group-message reply & reaction gate.
+
+Owner identifiers, peer bot identifiers, bot persona aliases, and optional
+prompt/emoji overrides are loaded from local configuration so no private
+identities live in source code:
+
+- Local JSON file: ``QWENPAW_CLEF_LOCAL_CONFIG`` (default:
+  ``~/.qwenpaw/clef_group_gate.local.json``; set to ``""`` / ``off`` /
+  ``none`` to disable). See ``clef_group_gate.local.example.json``.
+- Environment overrides (merged with local JSON): ``QWENPAW_CLEF_OWNER_IDS``,
+  ``QWENPAW_CLEF_PEER_BOTS``, ``QWENPAW_CLEF_BOT_NAME``,
+  ``QWENPAW_CLEF_ASSISTANT_LABEL``, ``QWENPAW_CLEF_BOT_ALIASES``,
+  ``QWENPAW_CLEF_OTHER_BOT_NAMES``.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +23,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
 
@@ -23,6 +36,9 @@ DEFAULT_CLEF_REACT_THRESHOLD = 0.58
 DEFAULT_GEMINI_REACT_THRESHOLD = 0.58
 DEFAULT_CLEF_TIMEOUT_S = 3.5
 
+DEFAULT_BOT_NAME = "AI Assistant"
+DEFAULT_ASSISTANT_SPEAKER_LABEL = "Assistant (assistant)"
+
 REACTION_EMOJI_CRITERIA: Dict[str, str] = {
     "👍": "Agreement, confirmation, or task working ('駁左了', '收到', 'Can').",
     "🫡": "Salute, arrival/departure report ('歸家了', '出發'), or taking on duty.",
@@ -32,7 +48,7 @@ REACTION_EMOJI_CRITERIA: Dict[str, str] = {
     "🔥": "Impressive tech feat, fast benchmark, merged PR, or hype.",
     "🎉": "Celebration, milestone reached, or congratulations.",
     "👀": "Mentioning the bot/AI in third person, gossip, or 'I see you'.",
-    "🦀": "Signature BotA1 crab mark: teasing the tsundere bot or crab reference.",
+    "🦀": "Signature crab mark: teasing the bot or crab reference.",
     "🤔": "Weighing options, puzzling trade-off, or debugging mystery.",
     "🫠": "Work pain, blocked setup, sudden bans/outages, or melting from stress.",
     "💀": "Dead from exhaustion, doomed deadline, feeling old, or 'RIP'.",
@@ -62,14 +78,9 @@ REACTION_EMOJI_CRITERIA: Dict[str, str] = {
     "❄️": "Skiing, snow trip, or cold weather.",
 }
 
-OWNER_IDENTIFIERS = {"+85200000001", "85200000001", "10000000000001@lid"}
-
-# Known peer bots sharing the same WhatsApp/Signal group so we never trigger
-# bot-to-bot reply loops or mistake commands meant for another bot as ours.
-DEFAULT_PEER_BOT_IDENTIFIERS = {
-    "819000000001",  # Peer1 / Peer1
-    "818000000002",  # Peer2 bot
-}
+# Neutral defaults; real identities are loaded at runtime from env / local JSON.
+OWNER_IDENTIFIERS: set[str] = set()
+DEFAULT_PEER_BOT_IDENTIFIERS: set[str] = set()
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _SHORT_ACK_RE = re.compile(
@@ -84,14 +95,6 @@ _QUESTION_RE = re.compile(
     r"[?？]|係唔係|係咪|好唔好|得唔得|有冇|有無|點解|點樣|點算|點睇|點諗|邊隻|幾多|幾時|邊個|邊度|嗎\s*$|呢\s*$",
     re.IGNORECASE,
 )
-_BOT_CALL_RE = re.compile(
-    r"BotA|bota1|helper|BotP1|BotP|BotPersona|BotP2|botperson|BotP3",
-    re.IGNORECASE,
-)
-_OTHER_BOT_NAME_RE = re.compile(
-    r"\bhimi\b|Peer1|peer2|host001",
-    re.IGNORECASE,
-)
 _BOT_BANNER_RE = re.compile(
     r"^(?:Cronjob Response:|♻️ Recovered reply|⚠️ Model fallback:)",
 )
@@ -99,6 +102,9 @@ _BOT_BANNER_RE = re.compile(
 _CACHED_API_KEY: Optional[str] = None
 _CACHED_API_KEY_MTIME: float = -1.0
 _CACHED_API_KEY_PATH: str = ""
+_CACHED_LOCAL_CFG_KEY: Optional[Tuple[str, int, int]] = None
+_CACHED_LOCAL_CFG: Dict[str, Any] = {}
+_CACHED_REGEX: Dict[str, Optional[re.Pattern[str]]] = {}
 _ROLLING_GROUP_TURNS: Dict[str, List[Dict[str, Any]]] = {}
 _LAST_BOT_REPLY_META: Dict[str, Dict[str, Any]] = {}
 _MAX_ROLLING_TURNS = 8
@@ -116,6 +122,93 @@ class ClefGateDecision:
     elapsed_ms: float = 0.0
     reaction: Optional[str] = None
     react_score: float = 0.0
+
+
+def _split_csv_env(env_name: str) -> List[str]:
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _string_list(val: Any) -> List[str]:
+    if not isinstance(val, list):
+        return []
+    out: List[str] = []
+    for item in val:
+        s = str(item or "").strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _resolve_local_config_path() -> Optional[Path]:
+    if "QWENPAW_CLEF_LOCAL_CONFIG" in os.environ:
+        raw = os.environ.get("QWENPAW_CLEF_LOCAL_CONFIG", "").strip()
+        if raw.lower() in ("", "0", "none", "off", "false"):
+            return None
+        return Path(raw).expanduser()
+    return Path.home() / ".qwenpaw" / "clef_group_gate.local.json"
+
+
+def _load_local_config() -> Dict[str, Any]:
+    """Load optional local identity/persona JSON config with mtime caching."""
+    global _CACHED_LOCAL_CFG_KEY, _CACHED_LOCAL_CFG
+
+    cfg_path = _resolve_local_config_path()
+    if cfg_path is None:
+        return {}
+    try:
+        st = cfg_path.stat()
+    except OSError:
+        return {}
+
+    cache_key = (str(cfg_path), st.st_mtime_ns, st.st_size)
+    if _CACHED_LOCAL_CFG_KEY == cache_key:
+        return _CACHED_LOCAL_CFG
+
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            logger.warning(
+                "clef_group_gate: local config %s must be a JSON object",
+                cfg_path,
+            )
+            parsed: Dict[str, Any] = {}
+        else:
+            parsed = raw
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "clef_group_gate: failed to load local config %s (%s)",
+            cfg_path,
+            exc,
+        )
+        parsed = {}
+
+    _CACHED_LOCAL_CFG_KEY = cache_key
+    _CACHED_LOCAL_CFG = parsed
+    return parsed
+
+
+def _compile_cached_regex(pattern: str) -> Optional[re.Pattern[str]]:
+    if not pattern:
+        return None
+    if pattern in _CACHED_REGEX:
+        return _CACHED_REGEX[pattern]
+    try:
+        compiled: Optional[re.Pattern[str]] = re.compile(
+            pattern,
+            re.IGNORECASE,
+        )
+    except re.error as exc:
+        logger.warning(
+            "clef_group_gate: invalid regex %r in local config (%s)",
+            pattern,
+            exc,
+        )
+        compiled = None
+    _CACHED_REGEX[pattern] = compiled
+    return compiled
 
 
 def _compact_turn_text(text: str, role: str = "user") -> str:
@@ -137,16 +230,212 @@ def _norm_sender_key(sender: str) -> str:
     return s.lower()
 
 
+def _owner_identifier_set() -> set[str]:
+    cfg = _load_local_config()
+    merged = set(OWNER_IDENTIFIERS)
+    for item in _string_list(cfg.get("owner_identifiers")):
+        merged.add(item)
+    for item in _split_csv_env("QWENPAW_CLEF_OWNER_IDS"):
+        merged.add(item)
+    return merged
+
+
 def _peer_bot_set() -> set[str]:
-    extra = os.environ.get("QWENPAW_CLEF_PEER_BOTS", "").strip()
-    if not extra:
-        return DEFAULT_PEER_BOT_IDENTIFIERS
-    merged = set(DEFAULT_PEER_BOT_IDENTIFIERS)
-    for item in extra.split(","):
+    cfg = _load_local_config()
+    merged = {_norm_sender_key(x) for x in DEFAULT_PEER_BOT_IDENTIFIERS if x}
+    for item in _string_list(cfg.get("peer_bot_identifiers")):
+        norm = _norm_sender_key(item)
+        if norm:
+            merged.add(norm)
+    for item in _split_csv_env("QWENPAW_CLEF_PEER_BOTS"):
         norm = _norm_sender_key(item)
         if norm:
             merged.add(norm)
     return merged
+
+
+def _bot_name() -> str:
+    env_val = os.environ.get("QWENPAW_CLEF_BOT_NAME", "").strip()
+    if env_val:
+        return env_val
+    cfg = _load_local_config()
+    val = str(cfg.get("bot_name") or "").strip()
+    return val or DEFAULT_BOT_NAME
+
+
+def _assistant_speaker_label() -> str:
+    env_val = os.environ.get("QWENPAW_CLEF_ASSISTANT_LABEL", "").strip()
+    if env_val:
+        return env_val
+    cfg = _load_local_config()
+    val = str(cfg.get("assistant_speaker_label") or "").strip()
+    if val:
+        return val
+    name = _bot_name()
+    if name != DEFAULT_BOT_NAME:
+        return f"{name} (assistant)"
+    return DEFAULT_ASSISTANT_SPEAKER_LABEL
+
+
+def _bot_aliases() -> List[str]:
+    cfg = _load_local_config()
+    aliases: List[str] = []
+    seen: set[str] = set()
+    for item in _string_list(cfg.get("bot_aliases")) + _split_csv_env(
+        "QWENPAW_CLEF_BOT_ALIASES",
+    ):
+        if item not in seen:
+            seen.add(item)
+            aliases.append(item)
+    return aliases
+
+
+def _other_bots_in_group() -> List[str]:
+    cfg = _load_local_config()
+    return _string_list(cfg.get("other_bots_in_group"))
+
+
+def _bot_call_regex() -> Optional[re.Pattern[str]]:
+    cfg = _load_local_config()
+    parts: List[str] = []
+    raw_pattern = str(cfg.get("bot_call_pattern") or "").strip()
+    if raw_pattern:
+        parts.append(f"(?:{raw_pattern})")
+    env_aliases = _split_csv_env("QWENPAW_CLEF_BOT_ALIASES")
+    extra_aliases = env_aliases if raw_pattern else _bot_aliases()
+    for alias in extra_aliases:
+        parts.append(re.escape(alias))
+    if not parts:
+        return None
+    return _compile_cached_regex("|".join(parts))
+
+
+def _other_bot_name_regex() -> Optional[re.Pattern[str]]:
+    cfg = _load_local_config()
+    parts: List[str] = []
+    raw_pattern = str(cfg.get("other_bot_name_pattern") or "").strip()
+    if raw_pattern:
+        parts.append(f"(?:{raw_pattern})")
+    names = _string_list(cfg.get("other_bot_names")) + _split_csv_env(
+        "QWENPAW_CLEF_OTHER_BOT_NAMES",
+    )
+    for name in names:
+        parts.append(re.escape(name))
+    if not parts:
+        return None
+    return _compile_cached_regex("|".join(parts))
+
+
+def _reaction_emoji_criteria() -> Dict[str, str]:
+    criteria = dict(REACTION_EMOJI_CRITERIA)
+    cfg = _load_local_config()
+    overrides = cfg.get("reaction_emoji_criteria_overrides")
+    if isinstance(overrides, dict):
+        for emoji, desc in overrides.items():
+            e_str = str(emoji or "").strip()
+            d_str = str(desc or "").strip()
+            if e_str and d_str:
+                criteria[e_str] = d_str
+    return criteria
+
+
+def _build_prompt_texts(
+    bot_name: str,
+    bot_aliases: List[str],
+    other_bots: List[str],
+) -> Dict[str, str]:
+    cfg = _load_local_config()
+    raw_overrides = cfg.get("prompt_overrides")
+    overrides = raw_overrides if isinstance(raw_overrides, dict) else {}
+
+    if bot_name != DEFAULT_BOT_NAME:
+        default_reply_instructions = (
+            f"Decide whether the AI assistant ({bot_name}) "
+            "should reply to current_message in a multi-human, multi-bot "
+            "group chat."
+        )
+    else:
+        default_reply_instructions = (
+            "Decide whether the AI assistant "
+            "should reply to current_message in a multi-human, multi-bot "
+            "group chat."
+        )
+
+    if bot_aliases:
+        alias_list = ", ".join(f"'{a}'" for a in bot_aliases)
+        alias_clause = (
+            f"current_message directly addresses or calls THIS assistant "
+            f"by any of its own aliases ({alias_list}), "
+        )
+    else:
+        alias_clause = (
+            "current_message directly addresses or calls THIS assistant "
+            "by name or alias, "
+        )
+    default_reply_true = (
+        f"{alias_clause}"
+        "EVEN IF the command is short or imperative without a question mark, "
+        "OR continues an active turn with THIS assistant, "
+        "OR asks a concrete technical, factual, translation, or practical "
+        "question meant for the assistant rather than a specific human peer."
+    )
+
+    other_bot_names = _string_list(
+        cfg.get("other_bot_names"),
+    ) + _split_csv_env(
+        "QWENPAW_CLEF_OTHER_BOT_NAMES",
+    )
+    peer_refs = other_bot_names or other_bots
+    if peer_refs:
+        peer_hint = ", ".join(peer_refs)
+        other_clause = f"([other_bot], {peer_hint})"
+    else:
+        other_clause = "([other_bot])"
+    default_reply_false = (
+        f"current_message is replying to or instructing ANOTHER bot in the "
+        f"group {other_clause}, OR is a human asking another "
+        "human peer about that peer's own PR/plugin/status using "
+        "second-person '你' during human-to-human chat, OR mentions the "
+        "assistant only in third-person commentary to another human, OR is "
+        "casual human banter, status remarks, or pasted snippets where an "
+        "unprompted bot reply would be intrusive."
+    )
+
+    default_react_true = (
+        "current_message shares a status update or achievement ('駁左了', "
+        "'merged', '搞掂', '歸家了'), vents about work/life/exhaustion "
+        "('連環境都未開到', '老了老了', '貴咗', '好煩', '去瞓先'), tells a "
+        "joke, blunder, or spicy remark ('笑死', '18+'), talks about hobbies "
+        "('睇戲', '打cod'), expresses thanks ('多謝', '唔該'), or mentions "
+        "the bot/tech in third person ('個 bot 反應仲快過我') "
+        "where a single emoji reaction feels natural, expressive, and "
+        "socially warm."
+    )
+
+    default_react_false = (
+        "current_message is routine mundane logistics between humans "
+        "('幾點食飯', '我行去車站緊', '喺邊'), a dry pasted "
+        "changelog/commit/log line without commentary, a neutral "
+        "conversational pointer ('我個問題係...', '無錯...'), "
+        "or directed at another bot — where reacting would be noisy."
+    )
+
+    def _pick(key: str, default: str) -> str:
+        val = overrides.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+        return default
+
+    return {
+        "should_reply_instructions": _pick(
+            "should_reply_instructions",
+            default_reply_instructions,
+        ),
+        "should_reply_true": _pick("should_reply_true", default_reply_true),
+        "should_reply_false": _pick("should_reply_false", default_reply_false),
+        "should_react_true": _pick("should_react_true", default_react_true),
+        "should_react_false": _pick("should_react_false", default_react_false),
+    }
 
 
 def _is_peer_bot(sender: str, body: str = "") -> bool:
@@ -160,18 +449,25 @@ def _is_peer_bot(sender: str, body: str = "") -> bool:
 
 
 def _is_owner_sender(sender: str) -> bool:
+    owners = _owner_identifier_set()
+    if not owners:
+        return False
     s = str(sender or "")
     norm = _norm_sender_key(s)
     return (
-        norm in OWNER_IDENTIFIERS
-        or f"+{norm}" in OWNER_IDENTIFIERS
-        or any(tok in s for tok in OWNER_IDENTIFIERS)
+        norm in owners
+        or f"+{norm}" in owners
+        or any(tok in s for tok in owners)
     )
 
 
-def _format_speaker_label(sender: str, role: str = "user", body: str = "") -> str:
+def _format_speaker_label(
+    sender: str,
+    role: str = "user",
+    body: str = "",
+) -> str:
     if role == "assistant":
-        return "BotA (BotA1, assistant)"
+        return _assistant_speaker_label()
     if role == "other_bot" or _is_peer_bot(sender, body):
         s = str(sender or "").strip()[:40] or "bot"
         return f"{s} [other_bot]" if "[other_bot]" not in s else s
@@ -210,7 +506,11 @@ def record_clef_group_turn(
 ) -> None:
     """Append a group message (human, peer bot, or assistant) to the rolling context window."""
     raw_body = body or ""
-    eff_role = "other_bot" if role == "user" and _is_peer_bot(sender, raw_body) else role
+    eff_role = (
+        "other_bot"
+        if role == "user" and _is_peer_bot(sender, raw_body)
+        else role
+    )
     text = _compact_turn_text(raw_body, role=eff_role)
     if not text or not group_id:
         return
@@ -229,12 +529,16 @@ def record_clef_group_turn(
     else:
         buf.append(
             {
-                "sender": _format_speaker_label(sender, role=eff_role, body=raw_body),
+                "sender": _format_speaker_label(
+                    sender,
+                    role=eff_role,
+                    body=raw_body,
+                ),
                 "sender_key": _norm_sender_key(sender),
                 "role": eff_role,
                 "body": text,
                 "ts": now,
-            }
+            },
         )
     if len(buf) > _MAX_ROLLING_TURNS:
         _ROLLING_GROUP_TURNS[key] = buf[-_MAX_ROLLING_TURNS:]
@@ -275,7 +579,10 @@ def _resolve_agy_api_key() -> str:
                 and st.st_mtime == _CACHED_API_KEY_MTIME
             ):
                 return _CACHED_API_KEY
-            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in env_path.read_text(
+                encoding="utf-8",
+                errors="replace",
+            ).splitlines():
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
                     continue
@@ -302,7 +609,12 @@ def _post_systemone_sync(
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers=headers,
+        method="POST",
+    )
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
@@ -342,7 +654,8 @@ async def evaluate_group_message_with_clef(
         float(threshold)
         if threshold is not None
         else float(
-            os.environ.get("QWENPAW_CLEF_THRESHOLD", "") or DEFAULT_CLEF_THRESHOLD
+            os.environ.get("QWENPAW_CLEF_THRESHOLD", "")
+            or DEFAULT_CLEF_THRESHOLD,
         )
     )
     eff_url = (
@@ -371,7 +684,7 @@ async def evaluate_group_message_with_clef(
             reason="empty_body",
         )
 
-    # Never reply to or react to another bot in the same group (prevents bot-to-bot loops).
+    # Never reply to or react to another bot in the same group (prevents loops).
     if _is_peer_bot(sender, text):
         return ClefGateDecision(
             should_reply=False,
@@ -445,7 +758,11 @@ async def evaluate_group_message_with_clef(
             "text": h.get("body", ""),
         }
         ts_val = h.get("ts")
-        if isinstance(ts_val, (int, float)) and ts_val > 1_000_000_000 and now >= ts_val:
+        if (
+            isinstance(ts_val, (int, float))
+            and ts_val > 1_000_000_000
+            and now >= ts_val
+        ):
             item["ts_ago_s"] = int(round(now - ts_val))
         history_items.append(item)
 
@@ -459,7 +776,11 @@ async def evaluate_group_message_with_clef(
         for idx in range(len(source_history) - 1, -1, -1):
             if source_history[idx].get("role") == "assistant":
                 t_val = source_history[idx].get("ts")
-                last_bot_ts = float(t_val) if isinstance(t_val, (int, float)) else now - 30.0
+                last_bot_ts = (
+                    float(t_val)
+                    if isinstance(t_val, (int, float))
+                    else now - 30.0
+                )
                 for j in range(idx - 1, -1, -1):
                     if source_history[j].get("role") == "user":
                         last_bot_target = source_history[j].get("sender_key")
@@ -470,7 +791,9 @@ async def evaluate_group_message_with_clef(
         int(max(0.0, now - last_bot_ts)) if last_bot_ts is not None else None
     )
     same_speaker_as_bot_turn = bool(
-        cur_sender_key and last_bot_target and cur_sender_key == last_bot_target
+        cur_sender_key
+        and last_bot_target
+        and cur_sender_key == last_bot_target,
     )
     other_humans_spoke = False
     if last_bot_ts is not None:
@@ -478,15 +801,26 @@ async def evaluate_group_message_with_clef(
             if h.get("role") == "assistant":
                 break
             sk = h.get("sender_key")
-            if h.get("role") == "user" and sk and cur_sender_key and sk != cur_sender_key:
+            if (
+                h.get("role") == "user"
+                and sk
+                and cur_sender_key
+                and sk != cur_sender_key
+            ):
                 other_humans_spoke = True
                 break
 
     last_turn_was_other_bot = bool(
-        source_history and source_history[-1].get("role") == "other_bot"
+        source_history and source_history[-1].get("role") == "other_bot",
     )
-    mentions_other_bot = bool(_OTHER_BOT_NAME_RE.search(text))
-    calls_bot_by_name = bool(_BOT_CALL_RE.search(text))
+    other_bot_re = _other_bot_name_regex()
+    bot_call_re = _bot_call_regex()
+    mentions_other_bot = (
+        bool(other_bot_re.search(text)) if other_bot_re else False
+    )
+    calls_bot_by_name = (
+        bool(bot_call_re.search(text)) if bot_call_re else False
+    )
     is_question = _is_genuine_question(text)
 
     session_signals: Dict[str, Any] = {
@@ -501,34 +835,32 @@ async def evaluate_group_message_with_clef(
         "has_media": bool(has_media),
     }
     if reply_to_sender:
-        session_signals["reply_to_sender"] = _format_speaker_label(reply_to_sender)
+        session_signals["reply_to_sender"] = _format_speaker_label(
+            reply_to_sender,
+        )
+
+    bot_name = _bot_name()
+    bot_aliases = _bot_aliases()
+    other_bots = _other_bots_in_group()
+    prompts = _build_prompt_texts(bot_name, bot_aliases, other_bots)
+    emoji_criteria = _reaction_emoji_criteria()
 
     payload: Dict[str, Any] = {
         "model": eff_model,
         "state": {
-            "bot_name": "BotA (BotA1 / BotPersona)",
-            "bot_aliases": [
-                "BotA",
-                "BotA1",
-                "bota1",
-                "Helper",
-                "BotP1",
-                "BotP",
-                "BotPersona",
-                "BotP2",
-                "BotPerson",
-                "BotP3",
-            ],
-            "other_bots_in_group": [
-                "Peer1 / Peer1 (+819000000001, host: host001)",
-                "Peer2 (+818000000002)",
-            ],
+            "bot_name": bot_name,
+            "bot_aliases": bot_aliases,
+            "other_bots_in_group": other_bots,
             "channel": channel,
             "group_id": str(group_id)[:40],
             "session_signals": session_signals,
             "recent_messages": history_items,
             "current_message": {
-                "sender": _format_speaker_label(sender, role="user", body=text),
+                "sender": _format_speaker_label(
+                    sender,
+                    role="user",
+                    body=text,
+                ),
                 "role": "user",
                 "text": _compact_turn_text(text, role="user"),
             },
@@ -536,61 +868,33 @@ async def evaluate_group_message_with_clef(
         "questions": {
             "should_reply": {
                 "type": "noul",
-                "instructions": (
-                    "Decide whether the AI assistant (BotA / BotA1 / BotPersona) "
-                    "should reply to current_message in a multi-human, multi-bot group chat."
-                ),
+                "instructions": prompts["should_reply_instructions"],
                 "criteria": {
-                    "true": (
-                        "current_message directly addresses or calls THIS assistant by any of "
-                        "its own aliases ('BotA', 'BotA1', 'bota1', 'Helper', 'BotP1', 'BotP', "
-                        "'BotPersona', 'BotP2', 'BotPerson'), EVEN IF the command is short or "
-                        "imperative without a question mark (e.g. 'BotA 試試佢', 'BotA1搞搞佢', "
-                        "'BotPersona 快幫'), OR continues an active turn with THIS assistant, "
-                        "OR asks a concrete technical, factual, translation, or practical "
-                        "question meant for the assistant rather than a specific human peer."
-                    ),
-                    "false": (
-                        "current_message is replying to or instructing ANOTHER bot in the group "
-                        "([other_bot], Peer1/Peer1, Peer2, or host001), OR is a human asking another "
-                        "human peer about that peer's own PR/plugin/status using second-person '你' "
-                        "during human-to-human chat, OR mentions the assistant only in third-person "
-                        "commentary to another human, OR is casual human banter, status remarks, "
-                        "or pasted snippets where an unprompted bot reply would be intrusive."
-                    ),
+                    "true": prompts["should_reply_true"],
+                    "false": prompts["should_reply_false"],
                 },
             },
             "should_react": {
                 "type": "noul",
                 "instructions": (
-                    "If the assistant does NOT send a text reply, should it put a lightweight "
-                    "emoji reaction on current_message like a human group member would?"
+                    "If the assistant does NOT send a text reply, should it "
+                    "put a lightweight emoji reaction on current_message like "
+                    "a human group member would?"
                 ),
                 "criteria": {
-                    "true": (
-                        "current_message shares a status update or achievement ('駁左了', "
-                        "'merged', '搞掂', '歸家了'), vents about work/life/exhaustion ('連環境都未開到', "
-                        "'老了老了', '貴咗', '好煩', '去瞓先'), tells a joke, blunder, or spicy remark "
-                        "('笑死', '18+'), talks about hobbies ('睇戲', '打cod'), expresses thanks "
-                        "('多謝', '唔該'), or mentions the bot/tech in third person ('BotA1 反應仲快過我') "
-                        "where a single emoji reaction feels natural, expressive, and socially warm."
-                    ),
-                    "false": (
-                        "current_message is routine mundane logistics between humans ('幾點食飯', "
-                        "'我行去車站緊', '喺邊'), a dry pasted changelog/commit/log line without "
-                        "commentary, a neutral conversational pointer ('我個問題係...', '無錯...'), "
-                        "or directed at another bot — where reacting would be noisy."
-                    ),
+                    "true": prompts["should_react_true"],
+                    "false": prompts["should_react_false"],
                 },
             },
             "reaction_emoji": {
                 "type": "choice",
                 "instructions": (
-                    "Pick the single most expressive, context-fitting emoji reaction for "
-                    "current_message. Prefer specific situational emojis (e.g. 🫠/💀/💸/🎬/🎮/🙈/🙄/🫡/🤷/🤦/😴/🦀) "
+                    "Pick the single most expressive, context-fitting emoji "
+                    "reaction for current_message. Prefer specific situational "
+                    "emojis (e.g. 🫠/💀/💸/🎬/🎮/🙈/🙄/🫡/🤷/🤦/😴/🦀) "
                     "over generic 👍 when a specific one fits."
                 ),
-                "criteria": REACTION_EMOJI_CRITERIA,
+                "criteria": emoji_criteria,
             },
         },
     }
@@ -608,10 +912,11 @@ async def evaluate_group_message_with_clef(
                 timeout_s,
             )
         except Exception as primary_exc:
-            # Automatic fallback to clef-flash if gemini-decision hits rate limit or timeout
+            # Automatic fallback to clef-flash on rate limit or timeout
             if allow_fallback and "gemini-decision" in eff_model.lower():
                 logger.warning(
-                    "%s: clef_group_gate primary model=%s failed (%s), retrying with clef-flash",
+                    "%s: clef_group_gate primary model=%s failed (%s), "
+                    "retrying with clef-flash",
                     channel,
                     eff_model,
                     str(primary_exc)[:120],
@@ -642,7 +947,9 @@ async def evaluate_group_message_with_clef(
 
         ans_react = answers.get("should_react")
         if isinstance(ans_react, dict):
-            react_score = float(ans_react.get("noul", ans_react.get("probability", 0.0)))
+            react_score = float(
+                ans_react.get("noul", ans_react.get("probability", 0.0)),
+            )
         elif isinstance(ans_react, (int, float)):
             react_score = float(ans_react)
         else:
@@ -672,7 +979,9 @@ async def evaluate_group_message_with_clef(
                 reaction = chosen_emoji
 
         logger.info(
-            "%s: clef_group_gate group=%s sender=%s model=%s score=%.4f threshold=%.2f reply=%s react=%s(%.2f/%.2f) (%.0fms) sigs=%s body=%r",
+            "%s: clef_group_gate group=%s sender=%s model=%s score=%.4f "
+            "threshold=%.2f reply=%s react=%s(%.2f/%.2f) (%.0fms) sigs=%s "
+            "body=%r",
             channel,
             str(group_id)[:20],
             _format_speaker_label(sender)[:28],
@@ -709,7 +1018,8 @@ async def evaluate_group_message_with_clef(
         if api_key:
             err_msg = err_msg.replace(api_key, "[redacted]")
         logger.warning(
-            "%s: clef_group_gate error after %.0fms (%s), falling back to no-reply",
+            "%s: clef_group_gate error after %.0fms (%s), "
+            "falling back to no-reply",
             channel,
             elapsed_ms,
             err_msg[:160],
